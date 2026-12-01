@@ -1,10 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { FolderOpen, HardDrive, Loader2, ShieldCheck, Upload, X } from 'lucide-react';
-import {
-  connectDriveAccountOAuth,
-  getExplicitDriveOAuthForAccount,
-  subscribeDriveOAuthTokens,
-} from '../firebase';
+import { FolderOpen, HardDrive, Loader2, Upload, X } from 'lucide-react';
 import type { AccountStorageInfo, DriveAccountConfig } from '../types/drive';
 import { formatBytes } from '../utils/formatters';
 
@@ -63,16 +58,6 @@ export function UploadTargetModal({
     return best ? `acc:${best.id}` : '';
   });
 
-  const [, setOAuthVersion] = useState(0);
-  const [connectingAccId, setConnectingAccId] = useState<string | null>(null);
-  const [oauthError, setOAuthError] = useState<string | null>(null);
-
-  useEffect(() => {
-    return subscribeDriveOAuthTokens(() => {
-      setOAuthVersion((v) => v + 1);
-    });
-  }, []);
-
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
@@ -80,21 +65,6 @@ export function UploadTargetModal({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
-
-  const handleConnectRow = async (acc: DriveAccountConfig) => {
-    setConnectingAccId(acc.id);
-    setOAuthError(null);
-    try {
-      await connectDriveAccountOAuth(acc.id, acc.email);
-      setSelectedChoice(`acc:${acc.id}`);
-    } catch (err) {
-      setOAuthError(
-        err instanceof Error ? err.message : 'Nie udało się połączyć konta Google Drive.'
-      );
-    } finally {
-      setConnectingAccId(null);
-    }
-  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -128,7 +98,7 @@ export function UploadTargetModal({
         <div className="flex items-center justify-between border-b border-[#E1E3E1] px-5 py-4">
           <div className="flex items-center gap-2.5">
             <Upload className="h-5 w-5 text-[#0B57D0]" />
-            <h2 className="text-[15px] font-semibold text-[#1F1F1F]">Wybierz konto docelowe</h2>
+            <h2 className="text-[15px] font-semibold text-[#1F1F1F]">Wybierz folder docelowy</h2>
           </div>
           <button
             type="button"
@@ -185,7 +155,7 @@ export function UploadTargetModal({
           <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
             {validAccounts.length === 0 ? (
               <p className="py-4 text-center text-xs text-[#444746]">
-                Brak skonfigurowanych kont. Dodaj konto w Ustawieniach.
+                Brak skonfigurowanych folderów. Dodaj je w Ustawieniach.
               </p>
             ) : (
               validAccounts.map((acc, idx) => {
@@ -200,9 +170,6 @@ export function UploadTargetModal({
                 const notEnoughSpace = info && !info.loading && totalUploadBytes > freeBytes;
                 const readOnlyHint = info && !info.loading && info.canUpload === false && !info.error;
                 const isSelected = selectedChoice === `acc:${acc.id}`;
-
-                const oauthEntry = getExplicitDriveOAuthForAccount(acc.id, acc.email);
-                const isConnectingThis = connectingAccId === acc.id;
 
                 return (
                   <div
@@ -285,25 +252,6 @@ export function UploadTargetModal({
                         ) : readOnlyHint ? (
                           <span className="font-mono text-[#E37400]">Sprawdź uprawnienia</span>
                         ) : null}
-                        {oauthEntry ? (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-[#E6F4EA] px-2 py-0.5 text-[10px] font-medium text-[#137333]">
-                            <ShieldCheck className="h-3 w-3 text-[#188038]" />
-                            {oauthEntry.email || 'Połączono'}
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={Boolean(connectingAccId)}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleConnectRow(acc);
-                            }}
-                            className="inline-flex items-center gap-1 rounded-full border border-[#0B57D0] bg-white px-2.5 py-0.5 text-[10px] font-medium text-[#0B57D0] hover:bg-[#EDF2FA] disabled:opacity-50"
-                          >
-                            {isConnectingThis && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
-                            Połącz Google
-                          </button>
-                        )}
                       </div>
                     </div>
                   </div>
@@ -311,12 +259,6 @@ export function UploadTargetModal({
               })
             )}
           </div>
-
-          {oauthError && (
-            <p className="rounded-lg border border-[#F4C7C3] bg-[#FCE8E6] px-3 py-2 text-xs text-[#D93025]">
-              {oauthError}
-            </p>
-          )}
 
           <div className="flex items-center justify-end gap-2 border-t border-[#E1E3E1] pt-3.5">
             <button

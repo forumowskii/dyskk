@@ -19,11 +19,10 @@ import {
 import {
   authorizedFetch,
   connectDriveAccountOAuth,
-  disconnectDriveAccountOAuth,
   getAllConnectedDriveOAuthTokens,
-  getExplicitDriveOAuthForAccount,
+  getDefaultDriveOAuthToken,
+  readJsonSafe,
   subscribeDriveOAuthTokens,
-  translateAuthError,
 } from '../firebase';
 import type {
   AccountStorageInfo,
@@ -32,6 +31,7 @@ import type {
   ServiceStatus,
 } from '../types/drive';
 import { extractFolderIdFromInput, formatBytes } from '../utils/formatters';
+import { DriveApiHelpBanner, isDriveApiDisabledError } from './DriveApiHelpBanner';
 import { PWAInstallButton } from './PWAInstallButton';
 
 const GIB = 1024 * 1024 * 1024;
@@ -81,9 +81,10 @@ export function SetupModal({
   const [detecting, setDetecting] = useState(false);
   const [detectedFolders, setDetectedFolders] = useState<DriveFile[]>([]);
   const [detectError, setDetectError] = useState<string | null>(null);
-  const [, setOAuthVersion] = useState(0);
-  const [connectingAccountId, setConnectingAccountId] = useState<string | null>(null);
-  const [oauthErrors, setOAuthErrors] = useState<Record<string, string>>({});
+  const [oauthVersion, setOAuthVersion] = useState(0);
+  const [refreshingSessionOAuth, setRefreshingSessionOAuth] = useState(false);
+
+  const defaultDriveOAuth = getDefaultDriveOAuthToken();
 
   useEffect(() => {
     return subscribeDriveOAuthTokens(() => {
@@ -99,23 +100,14 @@ export function SetupModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
-  const handleConnectAccountOAuth = async (acc: DriveAccountConfig) => {
-    setConnectingAccountId(acc.id);
-    setOAuthErrors((prev) => {
-      const next = { ...prev };
-      delete next[acc.id];
-      return next;
-    });
+  const handleRefreshDriveSession = async () => {
+    setRefreshingSessionOAuth(true);
     try {
-      const entry = await connectDriveAccountOAuth(acc.id, acc.email);
-      if (entry.email && !acc.email.trim()) {
-        updateAccountField(acc.id, 'email', entry.email);
-      }
-    } catch (err) {
-      const translated = translateAuthError(err);
-      setOAuthErrors((prev) => ({ ...prev, [acc.id]: translated.message }));
+      await connectDriveAccountOAuth(undefined, userEmail);
+    } catch {
+      // Errors surface via Drive status banner if needed
     } finally {
-      setConnectingAccountId(null);
+      setRefreshingSessionOAuth(false);
     }
   };
 
@@ -124,7 +116,10 @@ export function SetupModal({
     setDetectError(null);
     try {
       const res = await authorizedFetch('/api/drive/roots');
-      const data = (await res.json()) as { folders?: DriveFile[]; error?: string };
+      const data = await readJsonSafe<{ folders?: DriveFile[]; error?: string }>(
+        res,
+        'Nie udało się przeskanować folderów.'
+      );
       if (!res.ok) {
         throw new Error(data.error || 'Nie udało się przeskanować folderów.');
       }
@@ -143,7 +138,7 @@ export function SetupModal({
     ) {
       void handleDetectFolders();
     }
-  }, [status?.configured, status?.mode]);
+  }, [status?.configured, status?.mode, oauthVersion]);
 
   const handleCopyEmail = async () => {
     if (!status?.clientEmail) return;
@@ -272,22 +267,44 @@ export function SetupModal({
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    const detectedNameById = new Map(detectedFolders.map((f) => [f.id, f.name]));
+
     const cleanedRaw = draftAccounts
       .map((acc, idx) => {
+        const cleanMainId = extractFolderIdFromInput(acc.folderId);
+        const detectedMainName = cleanMainId ? detectedNameById.get(cleanMainId) : undefined;
         const cleanLinked = (acc.additionalFolders || [])
-          .map((lf, li) => ({
-            id: lf.id || `lf-${li + 1}`,
-            name: lf.name.trim() || 'Folder',
-            folderId: extractFolderIdFromInput(lf.folderId),
-          }))
+          .map((lf, li) => {
+            const cleanSubId = extractFolderIdFromInput(lf.folderId);
+            const detectedSubName = cleanSubId ? detectedNameById.get(cleanSubId) : undefined;
+            const rawSubName = lf.name.trim();
+            const resolvedSubName =
+              detectedSubName && (!rawSubName || /^(Konto\s+\d+|Folder)$/i.test(rawSubName))
+                ? detectedSubName
+                : rawSubName || detectedSubName || 'Folder';
+            return {
+              id: lf.id || `lf-${li + 1}`,
+              name: resolvedSubName,
+              folderId: cleanSubId,
+            };
+          })
           .filter((lf) => lf.folderId.length > 0);
+
+        const rawName = acc.name.trim();
+        const resolvedName =
+          detectedMainName && (!rawName || /^Konto\s+\d+$/i.test(rawName))
+            ? detectedMainName
+            : rawName || detectedMainName || `Konto ${idx + 1}`;
+        const rawPath = acc.pathLabel.trim();
+        const resolvedPath =
+          rawPath || (detectedMainName ? `/${detectedMainName}` : '');
 
         return {
           ...acc,
-          name: acc.name.trim() || `Konto ${idx + 1}`,
+          name: resolvedName,
           email: acc.email.trim(),
-          folderId: extractFolderIdFromInput(acc.folderId),
-          pathLabel: acc.pathLabel.trim(),
+          folderId: cleanMainId,
+          pathLabel: resolvedPath,
           quotaLimitGb:
             typeof acc.quotaLimitGb === 'number' &&
             Number.isFinite(acc.quotaLimitGb) &&
@@ -425,6 +442,21 @@ export function SetupModal({
                 <span className="block truncate font-mono text-xs text-[#1F1F1F]">
                   {userEmail || 'Użytkownik'}
                 </span>
+                {defaultDriveOAuth ? (
+                  <span className="mt-0.5 block truncate text-[11px] font-medium text-[#137333]">
+                    Dostęp do Dysku Google aktywny
+                  </span>
+                ) : status?.mode === 'browser-oauth' ? (
+                  <button
+                    type="button"
+                    disabled={refreshingSessionOAuth}
+                    onClick={() => void handleRefreshDriveSession()}
+                    className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-medium text-[#0B57D0] hover:underline disabled:opacity-50"
+                  >
+                    {refreshingSessionOAuth && <Loader2 className="h-3 w-3 animate-spin" />}
+                    Odśwież dostęp do Dysku
+                  </button>
+                ) : null}
               </div>
               <button
                 type="button"
@@ -658,63 +690,6 @@ export function SetupModal({
                         </div>
                       </div>
 
-                      {/* Per-Account Google Drive Upload OAuth Connection */}
-                      <div className="flex flex-col gap-2 rounded-xl border border-[#E1E3E1] bg-white px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
-                        {(() => {
-                          const oauthEntry = getExplicitDriveOAuthForAccount(acc.id, acc.email);
-                          const isConnecting = connectingAccountId === acc.id;
-                          return (
-                            <>
-                              <div className="min-w-0 flex-1">
-                                {oauthEntry ? (
-                                  <div className="flex items-center gap-1.5 text-[11px] text-[#137333]">
-                                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#188038]" />
-                                    <span className="truncate font-medium">
-                                      Wysyłanie aktywne: {oauthEntry.email || 'Konto Google'}
-                                    </span>
-                                  </div>
-                                ) : (
-                                  <span className="block text-[11px] text-[#5F6368]">
-                                    Połącz to konto Google, aby wysyłać pliki z jego miejsca
-                                    dyskowego
-                                  </span>
-                                )}
-                                {oauthErrors[acc.id] && (
-                                  <p className="mt-0.5 text-[11px] text-[#D93025]">
-                                    {oauthErrors[acc.id]}
-                                  </p>
-                                )}
-                              </div>
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <button
-                                  type="button"
-                                  disabled={Boolean(connectingAccountId)}
-                                  onClick={() => void handleConnectAccountOAuth(acc)}
-                                  className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                                    oauthEntry
-                                      ? 'border-[#C4C7C5] bg-[#F8FAFD] text-[#1F1F1F] hover:bg-[#EDF2FA]'
-                                      : 'border-[#0B57D0] bg-[#E8F0FE] text-[#0B57D0] hover:bg-[#D2E3FC]'
-                                  } disabled:opacity-50`}
-                                >
-                                  {isConnecting && <Loader2 className="h-3 w-3 animate-spin" />}
-                                  {oauthEntry ? 'Zmień konto Google' : 'Połącz Google Drive'}
-                                </button>
-                                {oauthEntry && (
-                                  <button
-                                    type="button"
-                                    onClick={() => disconnectDriveAccountOAuth(acc.id, acc.email)}
-                                    title="Rozłącz w tej sesji"
-                                    className="rounded-full p-1 text-[#5F6368] hover:bg-[#FCE8E6] hover:text-[#D93025]"
-                                  >
-                                    <X className="h-3.5 w-3.5" />
-                                  </button>
-                                )}
-                              </div>
-                            </>
-                          );
-                        })()}
-                      </div>
-
                       {acc.additionalFolders && acc.additionalFolders.length > 0 && (
                         <div className="rounded-xl border border-[#C2E7FF] bg-[#EDF2FA] px-3 py-2">
                           <p className="text-[11px] font-medium text-[#001D35]">
@@ -770,7 +745,17 @@ export function SetupModal({
                 </button>
               </div>
 
-              {detectError && <p className="mt-2 text-xs text-[#D93025]">{detectError}</p>}
+              {detectError &&
+                (isDriveApiDisabledError(detectError) ? (
+                  <DriveApiHelpBanner
+                    compact
+                    message={detectError}
+                    onRetry={() => void handleDetectFolders()}
+                    retryLabel="Skanuj ponownie"
+                  />
+                ) : (
+                  <p className="mt-2 break-words text-xs text-[#D93025]">{detectError}</p>
+                ))}
 
               {!status?.configured ? (
                 <p className="mt-2 text-xs text-[#5F6368]">Konto usługi niepołączone.</p>

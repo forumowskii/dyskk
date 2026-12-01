@@ -7,3 +7,9 @@ coverage/
 *.log
 .env*
 !.env.example
+*service-account*.json
+*-firebase-adminsdk-*.json
+*.pem
+*.key
+public/assets/aistudio/
+

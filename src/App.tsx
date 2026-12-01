@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  LogOut,
   Menu,
   RefreshCw,
   Search,
@@ -8,6 +7,7 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
+import { AccountMenuPopover } from './components/AccountMenuPopover';
 import {
   ConfirmTrashModal,
   DriveOAuthConnectModal,
@@ -36,17 +36,22 @@ import {
   getExplicitDriveOAuthForAccount,
   getSavedRtdbUrl,
   isBrowserOnlyDriveMode,
+  readJsonSafe,
   removeFolderFromRtdb,
+  removeStarredFromRtdb,
   resolveApiUrl,
   saveAccountsToRtdb,
   saveCachedAuthUser,
   saveShareToRtdb,
+  saveStarredToRtdb,
   signOutFirebase,
   subscribeAccountsFromRtdb,
   subscribeAuthState,
   subscribeDriveOAuthTokens,
   subscribeFoldersFromRtdb,
   subscribeSharedWithMeFromRtdb,
+  subscribeStarredFromRtdb,
+  translateAuthError,
   upsertFolderInRtdb,
 } from './firebase';
 import { uploadFileDirectlyToGoogleDrive } from './utils/driveBrowserApi';
@@ -63,7 +68,7 @@ import type {
   TransferProgressItem,
   ViewMode,
 } from './types/drive';
-import { formatBytes } from './utils/formatters';
+import { extractFolderIdFromInput, formatBytes } from './utils/formatters';
 
 interface UnifiedBreadcrumb extends BreadcrumbItem {
   accountId: string;
@@ -117,6 +122,9 @@ export default function App() {
   const [calculatingFolderId, setCalculatingFolderId] = useState<string | null>(null);
 
   const [sharedFiles, setSharedFiles] = useState<DriveFile[]>([]);
+  const [starredFiles, setStarredFiles] = useState<DriveFile[]>([]);
+  const starredFilesRef = useRef<DriveFile[]>([]);
+  starredFilesRef.current = starredFiles;
 
   const [rtdbUrl] = useState<string>(getSavedRtdbUrl);
   const [rtdbError, setRtdbError] = useState<string | null>(null);
@@ -133,7 +141,7 @@ export default function App() {
   const [unifiedSearchQuery, setUnifiedSearchQuery] = useState('');
   const unifiedSearchRef = useRef(unifiedSearchQuery);
   unifiedSearchRef.current = unifiedSearchQuery;
-  const [unifiedNav, setUnifiedNav] = useState<UnifiedNavTab>('drive');
+  const [unifiedNav, setUnifiedNav] = useState<UnifiedNavTab>('home');
   const [unifiedAccountFilter, setUnifiedAccountFilter] = useState<string>('all');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
@@ -169,7 +177,10 @@ export default function App() {
     retry: (oauthToken: string) => void;
   } | null>(null);
   const [oauthConnectBusy, setOAuthConnectBusy] = useState(false);
-  const [oauthConnectError, setOAuthConnectError] = useState<string | null>(null);
+  const [oauthConnectError, setOAuthConnectError] = useState<{
+    code: string;
+    message: string;
+  } | null>(null);
 
   const [transfers, setTransfers] = useState<TransferProgressItem[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -247,6 +258,7 @@ export default function App() {
         setStatus(null);
         setSavedFolders([]);
         setSharedFiles([]);
+        setStarredFiles([]);
         setSetupOpen(false);
         return;
       }
@@ -259,14 +271,11 @@ export default function App() {
         try {
           if (!isBrowserOnlyDriveMode()) {
             const idToken = await user.getIdToken();
-            const apiBase = getConfiguredApiBaseUrl();
-            await fetch(resolveApiUrl('/api/auth/session'), {
+            await authorizedFetch('/api/auth/session', {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
-                'X-Requested-With': 'DualDrive',
               },
-              credentials: apiBase ? 'omit' : 'same-origin',
               body: JSON.stringify({ idToken }),
             });
           }
@@ -301,6 +310,7 @@ export default function App() {
       setAccountStorageMap({});
       setSavedFolders([]);
       setSharedFiles([]);
+      setStarredFiles([]);
       setUnifiedBreadcrumbs([]);
       setUnifiedFiles([]);
       await signOutFirebase();
@@ -351,17 +361,25 @@ export default function App() {
         })
       : () => {};
 
+    const unsubStarred = subscribeStarredFromRtdb(rtdbUrl, authUserUid, (items) => {
+      setStarredFiles(items);
+    });
+
     return () => {
       unsubAccounts();
       unsubFolders();
       unsubShared();
+      unsubStarred();
     };
   }, [authUserUid, authUserEmail, sessionReady, rtdbUrl]);
 
   const fetchStatus = useCallback(async () => {
     try {
       const res = await authorizedFetch('/api/drive/status');
-      const data = (await res.json()) as ServiceStatus;
+      const data = await readJsonSafe<ServiceStatus>(
+        res,
+        'Nie udało się odczytać statusu połączenia Google Drive.'
+      );
       setStatus(data);
     } catch {
       setStatus({
@@ -439,7 +457,10 @@ export default function App() {
           })),
         }),
       });
-      const data = (await res.json()) as { storage?: AccountStorageInfo[] };
+      const data = await readJsonSafe<{ storage?: AccountStorageInfo[] }>(
+        res,
+        'Nie udało się odczytać zajętości miejsca.'
+      );
       if (res.ok && Array.isArray(data.storage)) {
         const nextMap: Record<string, AccountStorageInfo> = {};
         for (const item of data.storage) {
@@ -493,11 +514,11 @@ export default function App() {
           params.set('scope', 'folder');
         }
         const res = await authorizedFetch(`/api/drive/files?${params.toString()}`);
-        const data = (await res.json()) as {
+        const data = await readJsonSafe<{
           files?: DriveFile[];
           error?: string;
           code?: string;
-        };
+        }>(res, 'Nie udało się wczytać folderu.');
         if (!res.ok) {
           if (data.code === 'DRIVE_OAUTH_REQUIRED') {
             setUnifiedNeedsOAuth(true);
@@ -528,11 +549,11 @@ export default function App() {
             search: query,
           }),
         });
-        const data = (await res.json()) as {
+        const data = await readJsonSafe<{
           files?: DriveFile[];
           error?: string;
           code?: string;
-        };
+        }>(res, 'Nie udało się połączyć plików z kont.');
         if (!res.ok) {
           if (data.code === 'DRIVE_OAUTH_REQUIRED') {
             setUnifiedNeedsOAuth(true);
@@ -562,16 +583,15 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [status?.configured, accountsStorageKey, unifiedCrumbKey, unifiedSearchQuery, fetchUnifiedFiles]);
 
-  // Refresh file list & storage whenever a Drive OAuth token is connected/changed in browser mode
+  // Refresh file list, status & storage whenever a Drive OAuth token is connected/changed
   useEffect(() => {
-    if (!status?.configured) return;
+    if (!authUserUid || !sessionReady) return;
     return subscribeDriveOAuthTokens(() => {
-      if (status.mode === 'browser-oauth') {
-        void fetchUnifiedFiles();
-        void refreshAccountsStorage();
-      }
+      void fetchStatus();
+      void fetchUnifiedFiles();
+      void refreshAccountsStorage();
     });
-  }, [status?.configured, status?.mode, fetchUnifiedFiles, refreshAccountsStorage]);
+  }, [authUserUid, sessionReady, fetchStatus, fetchUnifiedFiles, refreshAccountsStorage]);
 
   const calculateAndSaveFolderToRtdb = useCallback(
     async (
@@ -590,7 +610,10 @@ export default function App() {
         const res = await authorizedFetch(
           `/api/drive/folder-stats/${encodeURIComponent(folderId)}`
         );
-        const data = (await res.json()) as FolderStatsResponse & { error?: string };
+        const data = await readJsonSafe<FolderStatsResponse & { error?: string }>(
+          res,
+          'Nie udało się obliczyć rozmiaru folderu.'
+        );
         if (!res.ok) {
           throw new Error(data.error || 'Nie udało się obliczyć rozmiaru folderu.');
         }
@@ -635,6 +658,56 @@ export default function App() {
     [authUserUid, rtdbUrl, addToast]
   );
 
+  const autoResolvedFolderIdsRef = useRef<Set<string>>(new Set());
+
+  const resolveGenericRootFolderNames = useCallback(() => {
+    if (!authUserUid || !status?.configured) return;
+    if (isBrowserOnlyDriveMode() && !getDefaultDriveOAuthToken()) return;
+
+    const isGeneric = (label: string) => {
+      const t = label.trim();
+      return !t || /^(Konto\s+\d+|Folder)$/i.test(t);
+    };
+
+    for (const acc of accountsRef.current) {
+      const mainId = extractFolderIdFromInput(acc.folderId);
+      const mainLabel = acc.pathLabel?.replace(/^\//, '').trim() || acc.name;
+      if (
+        mainId &&
+        isGeneric(mainLabel) &&
+        !autoResolvedFolderIdsRef.current.has(mainId) &&
+        !savedFoldersRef.current.some((f) => f.id === mainId)
+      ) {
+        autoResolvedFolderIdsRef.current.add(mainId);
+        void calculateAndSaveFolderToRtdb(mainId, mainLabel, '', acc.pathLabel || '', acc.id, true);
+      }
+
+      for (const lf of acc.additionalFolders || []) {
+        const subId = extractFolderIdFromInput(lf.folderId);
+        if (
+          subId &&
+          isGeneric(lf.name || '') &&
+          !autoResolvedFolderIdsRef.current.has(subId) &&
+          !savedFoldersRef.current.some((f) => f.id === subId)
+        ) {
+          autoResolvedFolderIdsRef.current.add(subId);
+          void calculateAndSaveFolderToRtdb(subId, lf.name || 'Folder', '', '', acc.id, true);
+        }
+      }
+    }
+  }, [authUserUid, status?.configured, calculateAndSaveFolderToRtdb]);
+
+  useEffect(() => {
+    resolveGenericRootFolderNames();
+  }, [accountsStorageKey, resolveGenericRootFolderNames]);
+
+  useEffect(() => {
+    if (!authUserUid || !sessionReady) return;
+    return subscribeDriveOAuthTokens(() => {
+      resolveGenericRootFolderNames();
+    });
+  }, [authUserUid, sessionReady, resolveGenericRootFolderNames]);
+
   const refreshSavedFolderStatsQuietly = useCallback(
     async (folderId: string) => {
       if (!authUserUid || !folderId) return;
@@ -658,7 +731,7 @@ export default function App() {
       await removeFolderFromRtdb(authUserUid, folderId, rtdbUrl);
       addToast({
         type: 'info',
-        title: 'Usunięto folder z oznaczonych',
+        title: 'Usunięto folder z obliczonych',
       });
     } catch (err) {
       addToast({
@@ -668,6 +741,35 @@ export default function App() {
       });
     }
   };
+
+  const handleToggleStar = useCallback(
+    async (file: DriveFile) => {
+      if (!authUserUid) return;
+      const alreadyStarred = starredFilesRef.current.some((f) => f.id === file.id);
+      try {
+        if (alreadyStarred) {
+          await removeStarredFromRtdb(authUserUid, file.id, rtdbUrl);
+          addToast({
+            type: 'info',
+            title: `Usunięto gwiazdkę: ${file.name}`,
+          });
+        } else {
+          await saveStarredToRtdb(authUserUid, file, rtdbUrl);
+          addToast({
+            type: 'success',
+            title: `Dodano gwiazdkę: ${file.name}`,
+          });
+        }
+      } catch (err) {
+        addToast({
+          type: 'error',
+          title: 'Nie udało się zapisać gwiazdki',
+          description: err instanceof Error ? err.message : 'Błąd Firebase RTDB.',
+        });
+      }
+    },
+    [authUserUid, rtdbUrl, addToast]
+  );
 
   const handleSaveAccountsFromModal = (newAccounts: DriveAccountConfig[]) => {
     void persistAccounts(newAccounts);
@@ -684,6 +786,18 @@ export default function App() {
             true
           );
         }
+        (acc.additionalFolders || []).forEach((lf) => {
+          if (lf.folderId && !savedFoldersRef.current.some((f) => f.id === lf.folderId)) {
+            void calculateAndSaveFolderToRtdb(
+              lf.folderId,
+              lf.name || acc.name,
+              '',
+              lf.name ? `/${lf.name}` : '',
+              acc.id,
+              true
+            );
+          }
+        });
       });
     }
 
@@ -1097,8 +1211,8 @@ export default function App() {
     setPendingUpload(null);
 
     const accInfo = resolveAccountInfo(accountId);
-    if (accInfo.explicitToken) {
-      uploadFilesDirectly(filesToSend, targetFolderId, targetLabel, accountId, accInfo.explicitToken);
+    if (accInfo.token) {
+      uploadFilesDirectly(filesToSend, targetFolderId, targetLabel, accountId, accInfo.token);
       return;
     }
 
@@ -1186,12 +1300,12 @@ export default function App() {
         }),
       });
 
-      const data = (await res.json()) as {
+      const data = await readJsonSafe<{
         file?: DriveFile;
         moveStatus?: 'copied' | 'trashed' | 'unlinked' | 'copy_only_permission_denied';
         error?: string;
         code?: string;
-      };
+      }>(res, 'Transfer nie powiodł się.');
 
       if (!res.ok) {
         if (data.code === 'DRIVE_OAUTH_REQUIRED') {
@@ -1349,7 +1463,10 @@ export default function App() {
           name: `Kopia - ${file.name}`,
         }),
       });
-      const data = (await res.json()) as { file?: DriveFile; error?: string; code?: string };
+      const data = await readJsonSafe<{ file?: DriveFile; error?: string; code?: string }>(
+        res,
+        'Nie udało się utworzyć kopii.'
+      );
       if (!res.ok) {
         if (data.code === 'DRIVE_OAUTH_REQUIRED') {
           setOAuthConnectError(null);
@@ -1463,7 +1580,10 @@ export default function App() {
           driveOAuthToken,
           body: JSON.stringify({ name, parentId }),
         });
-        const data = (await res.json()) as { file?: DriveFile; error?: string };
+        const data = await readJsonSafe<{ file?: DriveFile; error?: string }>(
+          res,
+          'Nie udało się utworzyć folderu.'
+        );
         if (!res.ok) throw new Error(data.error || 'Nie udało się utworzyć folderu.');
 
         if (authUserUid && data.file?.id) {
@@ -1505,7 +1625,10 @@ export default function App() {
             body: JSON.stringify({ name }),
           }
         );
-        const data = (await res.json()) as { error?: string };
+        const data = await readJsonSafe<{ error?: string }>(
+          res,
+          'Nie udało się zmienić nazwy.'
+        );
         if (!res.ok) throw new Error(data.error || 'Nie udało się zmienić nazwy.');
 
         addToast({
@@ -1553,7 +1676,10 @@ export default function App() {
             )}`,
             { method: 'DELETE', driveOAuthToken }
           );
-          const data = (await res.json()) as { method?: 'trashed' | 'unlinked'; error?: string };
+          const data = await readJsonSafe<{ method?: 'trashed' | 'unlinked'; error?: string }>(
+            res,
+            'Nie udało się usunąć elementu.'
+          );
           if (!res.ok) {
             lastError = data.error || 'Nie udało się usunąć elementu.';
             continue;
@@ -1562,6 +1688,9 @@ export default function App() {
           if (data.method) lastMethod = data.method;
           if (authUserUid && savedFoldersRef.current.some((f) => f.id === file.id)) {
             void removeFolderFromRtdb(authUserUid, file.id, rtdbUrl).catch(() => {});
+          }
+          if (authUserUid && starredFilesRef.current.some((f) => f.id === file.id)) {
+            void removeStarredFromRtdb(authUserUid, file.id, rtdbUrl).catch(() => {});
           }
         } catch (err) {
           lastError = err instanceof Error ? err.message : 'Błąd żądania.';
@@ -1617,11 +1746,6 @@ export default function App() {
     );
   }
 
-  const userInitial = (authUser.displayName || authUser.email || 'U')
-    .trim()
-    .charAt(0)
-    .toUpperCase();
-
   const copyItemsLinks = (itemsToCopy: DriveFile[]) => {
     const links = itemsToCopy
       .map((f) => f.webViewLink || `https://drive.google.com/file/d/${f.id}/view`)
@@ -1644,7 +1768,11 @@ export default function App() {
   };
 
   const activePreviewPool =
-    unifiedNav === 'shared' && unifiedBreadcrumbs.length === 0 ? sharedFiles : unifiedFiles;
+    unifiedNav === 'shared' && unifiedBreadcrumbs.length === 0
+      ? sharedFiles
+      : unifiedNav === 'saved' && unifiedBreadcrumbs.length === 0
+      ? starredFiles
+      : unifiedFiles;
 
   return (
     <div className="flex min-h-[100dvh] flex-col bg-[#F8FAFD] pb-[env(safe-area-inset-bottom)] text-[#1F1F1F]">
@@ -1663,7 +1791,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
-              setUnifiedNav('drive');
+              setUnifiedNav('home');
               setUnifiedAccountFilter('all');
               setUnifiedBreadcrumbs([]);
               setUnifiedSearchQuery('');
@@ -1741,28 +1869,23 @@ export default function App() {
             <Settings className="h-4 w-4 sm:h-5 sm:w-5" />
           </button>
 
-          <button
-            type="button"
-            onClick={() => void handleLogout()}
-            title={`Wyloguj (${authUser.email || authUser.uid})`}
-            aria-label="Wyloguj"
-            className="inline-flex items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white py-1 pl-1.5 pr-2.5 text-[13px] font-medium text-[#1F1F1F] transition-colors hover:bg-[#E9EEF6] whitespace-nowrap shrink-0"
-          >
-            {authUser.photoURL ? (
-              <img
-                src={authUser.photoURL}
-                alt={authUser.displayName || authUser.email || 'Profil'}
-                referrerPolicy="no-referrer"
-                className="h-6 w-6 rounded-full object-cover"
-              />
-            ) : (
-              <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#0B57D0] text-[11px] font-semibold text-white">
-                {userInitial}
-              </span>
-            )}
-            <LogOut className="h-3.5 w-3.5 text-[#444746]" />
-            <span className="hidden md:inline">Wyloguj</span>
-          </button>
+          <AccountMenuPopover
+            authUser={authUser}
+            accounts={accounts}
+            storageMap={accountStorageMap}
+            onOpenSetup={() => setSetupOpen(true)}
+            onOpenStorage={() => {
+              setUnifiedNav('storage');
+              setUnifiedAccountFilter('all');
+              setUnifiedBreadcrumbs([]);
+            }}
+            onSelectAccount={(accountId) => {
+              setUnifiedNav('drive');
+              setUnifiedAccountFilter(accountId);
+              setUnifiedBreadcrumbs([]);
+            }}
+            onLogout={() => void handleLogout()}
+          />
         </div>
       </header>
 
@@ -1788,20 +1911,32 @@ export default function App() {
 
         <UnifiedDriveView
           serviceConfigured={Boolean(status?.configured)}
+          userEmail={authUser.email}
           needsDriveOAuth={unifiedNeedsOAuth}
           onConnectDriveOAuth={() => {
             const firstAcc = accounts.find((a) => a.folderId.trim().length > 0) || accounts[0];
-            setOAuthConnectError(null);
-            setPendingOAuthAction({
-              accountId: firstAcc?.id || '',
-              accountName: firstAcc?.name || 'Dysk Google',
-              accountEmail: firstAcc?.email || '',
-              actionSummary: 'Połącz konto Google Drive, aby wczytać pliki i foldery',
-              retry: () => {
+            const hintEmail = authUserEmail || firstAcc?.email || '';
+            void connectDriveAccountOAuth(undefined, hintEmail)
+              .then(() => {
+                void fetchStatus();
                 void fetchUnifiedFiles();
                 void refreshAccountsStorage();
-              },
-            });
+              })
+              .catch((err) => {
+                const translated = translateAuthError(err);
+                setOAuthConnectError(translated);
+                setPendingOAuthAction({
+                  accountId: '',
+                  accountName: 'Konto Google Drive',
+                  accountEmail: hintEmail,
+                  actionSummary: 'Potwierdź dostęp do Dysku Google w tej karcie',
+                  retry: () => {
+                    void fetchStatus();
+                    void fetchUnifiedFiles();
+                    void refreshAccountsStorage();
+                  },
+                });
+              });
           }}
           viewMode={viewMode}
           accounts={accounts}
@@ -1809,6 +1944,7 @@ export default function App() {
           storageLoading={storageLoading}
           files={unifiedFiles}
           sharedFiles={sharedFiles}
+          starredFiles={starredFiles}
           loading={unifiedLoading}
           error={unifiedError}
           breadcrumbs={unifiedBreadcrumbs}
@@ -1821,11 +1957,7 @@ export default function App() {
           onCloseMobileSidebar={() => setMobileSidebarOpen(false)}
           onChangeNav={(nav) => {
             setUnifiedNav(nav);
-            if (nav !== 'drive' && nav !== 'shared') {
-              setUnifiedBreadcrumbs([]);
-            } else if (nav === 'shared') {
-              setUnifiedBreadcrumbs([]);
-            }
+            setUnifiedBreadcrumbs([]);
           }}
           onSelectAccountFilter={(accId) => {
             setUnifiedAccountFilter(accId);
@@ -1877,6 +2009,7 @@ export default function App() {
           onRequestCreateFolder={() => setPromptModal({ mode: 'create-folder' })}
           onOpenSetupModal={() => setSetupOpen(true)}
           onPreviewItem={(file) => setPreviewTarget(file)}
+          onToggleStar={(file) => void handleToggleStar(file)}
           onRenameItem={(file) => setPromptModal({ mode: 'rename', targetFile: file })}
           onDuplicateItem={(file) => void handleDuplicateItem(file)}
           onShareItem={(file) => setShareTarget(file)}
@@ -2025,7 +2158,8 @@ export default function App() {
               actionSummary={pendingOAuthAction.actionSummary}
               fallbackConnectedEmail={defaultEntry?.email || null}
               busy={oauthConnectBusy}
-              error={oauthConnectError}
+              error={oauthConnectError?.message || null}
+              errorCode={oauthConnectError?.code || null}
               onConnectAccount={async () => {
                 setOAuthConnectBusy(true);
                 setOAuthConnectError(null);
@@ -2038,11 +2172,7 @@ export default function App() {
                   setPendingOAuthAction(null);
                   retryFn(entry.accessToken);
                 } catch (err) {
-                  setOAuthConnectError(
-                    err instanceof Error
-                      ? err.message
-                      : 'Nie udało się połączyć z Dyskiem Google.'
-                  );
+                  setOAuthConnectError(translateAuthError(err));
                 } finally {
                   setOAuthConnectBusy(false);
                 }
@@ -2084,6 +2214,8 @@ export default function App() {
           return (
             <PreviewModal
               file={previewTarget}
+              isStarred={starredFiles.some((f) => f.id === previewTarget.id)}
+              onToggleStar={() => void handleToggleStar(previewTarget)}
               hasPrev={hasPrev}
               hasNext={hasNext}
               prevFileId={hasPrev ? previewableFiles[currentIdx - 1].id : null}

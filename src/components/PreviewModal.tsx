@@ -10,6 +10,7 @@ import {
   Printer,
   Search,
   Sparkles,
+  Star,
   X,
 } from 'lucide-react';
 import type { DriveFile } from '../types/drive';
@@ -31,6 +32,8 @@ const AUTO_LOAD_ORIGINAL_MAX_BYTES = 15 * 1024 * 1024; // 15 MB
 
 interface PreviewModalProps {
   file: DriveFile;
+  isStarred?: boolean;
+  onToggleStar?: () => void;
   hasPrev: boolean;
   hasNext: boolean;
   prevFileId?: string | null;
@@ -44,6 +47,8 @@ interface PreviewModalProps {
 
 export function PreviewModal({
   file,
+  isStarred = false,
+  onToggleStar,
   hasPrev,
   hasNext,
   prevFileId,
@@ -435,6 +440,20 @@ export function PreviewModal({
         {/* Floating Action Capsule */}
         <div className="mt-2 flex items-center gap-2 overflow-x-auto no-scrollbar">
           <div className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-[#1E1F22]/95 px-2.5 py-1 shadow-lg">
+            {onToggleStar && (
+              <button
+                type="button"
+                onClick={onToggleStar}
+                title={isStarred ? 'Usuń z oznaczonych gwiazdką' : 'Dodaj do oznaczonych gwiazdką'}
+                aria-label={isStarred ? 'Usuń gwiazdkę' : 'Dodaj gwiazdkę'}
+                className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors hover:bg-white/10 ${
+                  isStarred ? 'text-[#F29900]' : 'text-slate-200 hover:text-white'
+                }`}
+              >
+                <Star className={`h-4 w-4 ${isStarred ? 'fill-[#F29900]' : ''}`} />
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => void downloadAuthorizedFile(downloadUrl, file.name)}

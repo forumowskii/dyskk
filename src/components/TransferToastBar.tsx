@@ -1,5 +1,6 @@
-import { AlertCircle, ArrowRightLeft, CheckCircle2, Info, Loader2, UploadCloud, X } from 'lucide-react';
+import { AlertCircle, ArrowRightLeft, CheckCircle2, ExternalLink, Info, Loader2, UploadCloud, X } from 'lucide-react';
 import type { ToastMessage, TransferProgressItem } from '../types/drive';
+import { extractDriveConsoleUrl, isDriveApiDisabledError } from './DriveApiHelpBanner';
 
 interface TransferToastBarProps {
   transfers: TransferProgressItem[];
@@ -112,6 +113,17 @@ export function TransferToastBar({
               <p className="text-xs font-semibold text-[#1F1F1F]">{toast.title}</p>
               {toast.description && (
                 <p className="mt-0.5 break-words text-xs text-[#444746]">{toast.description}</p>
+              )}
+              {toast.type === 'error' && isDriveApiDisabledError(toast.description) && (
+                <a
+                  href={extractDriveConsoleUrl(toast.description)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-[#0B57D0] px-3 py-1 text-[11px] font-medium text-white hover:bg-[#0842A0]"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  Włącz Google Drive API
+                </a>
               )}
             </div>
           </div>

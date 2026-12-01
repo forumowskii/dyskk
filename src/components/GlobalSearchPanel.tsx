@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Copy, Download, Eye, Loader2, Search, X } from 'lucide-react';
-import { authorizedFetch } from '../firebase';
+import { authorizedFetch, readJsonSafe } from '../firebase';
 import type { DriveAccountConfig, DriveFile, SavedFolderRecord } from '../types/drive';
 import { downloadAuthorizedFile } from '../utils/authorizedMedia';
 import {
@@ -10,6 +10,7 @@ import {
   isFolder,
   isPreviewable,
 } from '../utils/formatters';
+import { DriveApiHelpBanner, isDriveApiDisabledError } from './DriveApiHelpBanner';
 
 interface GlobalSearchPanelProps {
   configured: boolean;
@@ -83,7 +84,10 @@ export function GlobalSearchPanel({
       setError(null);
       try {
         const res = await authorizedFetch(`/api/drive/search-global?q=${encodeURIComponent(trimmed)}`);
-        const data = (await res.json()) as { files?: DriveFile[]; error?: string };
+        const data = await readJsonSafe<{ files?: DriveFile[]; error?: string }>(
+          res,
+          'Globalne wyszukiwanie nie powiodło się.'
+        );
         if (!res.ok) {
           throw new Error(data.error || 'Globalne wyszukiwanie nie powiodło się.');
         }
@@ -169,7 +173,14 @@ export function GlobalSearchPanel({
         </div>
       </div>
 
-      {error && <div className="px-4 py-3 text-xs text-[#D93025]">{error}</div>}
+      {error &&
+        (isDriveApiDisabledError(error) ? (
+          <div className="px-4 pb-3">
+            <DriveApiHelpBanner compact message={error} />
+          </div>
+        ) : (
+          <div className="px-4 py-3 text-xs text-[#D93025]">{error}</div>
+        ))}
 
       {!query.trim() ? (
         <div className="px-4 py-3 text-xs text-[#5F6368]">

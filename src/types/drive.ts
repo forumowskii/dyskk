@@ -99,6 +99,7 @@ export interface DriveFile {
   sharedByName?: string;
   sharedRole?: 'reader' | 'writer';
   sharedAt?: number;
+  starredAt?: number;
 }
 
 export interface SharedItemRecord {

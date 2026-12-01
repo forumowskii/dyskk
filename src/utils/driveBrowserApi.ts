@@ -118,19 +118,46 @@ function oauthRequiredResponse(message: string): Response {
 }
 
 async function parseDriveApiError(res: Response, fallback: string): Promise<string> {
+  let rawMessage = '';
   try {
     const text = await res.text();
     const parsed = JSON.parse(text) as { error?: { message?: string } | string; message?: string };
-    if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim();
-    if (parsed.error && typeof parsed.error === 'object' && parsed.error.message) {
-      return parsed.error.message.trim();
+    if (typeof parsed.error === 'string' && parsed.error.trim()) rawMessage = parsed.error.trim();
+    else if (parsed.error && typeof parsed.error === 'object' && parsed.error.message) {
+      rawMessage = parsed.error.message.trim();
+    } else if (typeof parsed.message === 'string' && parsed.message.trim()) {
+      rawMessage = parsed.message.trim();
+    } else if (text.trim()) {
+      rawMessage = text.trim().slice(0, 220);
     }
-    if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
-    if (text.trim()) return text.trim().slice(0, 220);
   } catch {
     // Ignore parse error
   }
+
+  if (rawMessage) {
+    const lower = rawMessage.toLowerCase();
+    if (lower.includes('has not been used in project') || lower.includes('is disabled')) {
+      return 'Google Drive API nie jest jeszcze włączone w projekcie dysk-googl (707910673363). Włącz API w Google Cloud Console: https://console.developers.google.com/apis/api/drive.googleapis.com/overview?project=707910673363';
+    }
+    return rawMessage;
+  }
   return `${fallback} (HTTP ${res.status})`;
+}
+
+async function parseResponseJsonSafe<T>(res: Response, fallback: string): Promise<T> {
+  if (res.status === 204) {
+    return {} as T;
+  }
+  const text = await res.text();
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return {} as T;
+  }
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    throw new Error(`${fallback} (nieprawidłowa odpowiedź JSON)`);
+  }
 }
 
 async function driveFetchJson<T>(
@@ -148,10 +175,7 @@ async function driveFetchJson<T>(
     err.status = res.status;
     throw err;
   }
-  if (res.status === 204) {
-    return {} as T;
-  }
-  return (await res.json()) as T;
+  return parseResponseJsonSafe<T>(res, 'Błąd parsowania odpowiedzi Google Drive API');
 }
 
 function resolveBestToken(
@@ -168,6 +192,8 @@ function resolveBestToken(
     const byAcc = ctx.getExplicitTokenForAccount(accountId, accountEmail);
     if (byAcc?.accessToken) return byAcc.accessToken;
   }
+  const def = ctx.getDefaultToken();
+  if (def?.accessToken) return def.accessToken;
   if (fileOrFolderId) {
     const cachedFile = getCachedMeta(fileOrFolderId);
     if (cachedFile?.accessToken) return cachedFile.accessToken;
@@ -178,8 +204,6 @@ function resolveBestToken(
     const fallbackAcc = ctx.getTokenForAccount(accountId, accountEmail);
     if (fallbackAcc?.accessToken) return fallbackAcc.accessToken;
   }
-  const def = ctx.getDefaultToken();
-  if (def?.accessToken) return def.accessToken;
   const all = ctx.getAllTokens();
   return all[0]?.accessToken || null;
 }
@@ -355,6 +379,8 @@ export async function handleBrowserDriveApi(
 
       const seen = new Set<string>();
       const combined: DriveFile[] = [];
+      let firstError: (Error & { status?: number }) | null = null;
+      let successCount = 0;
 
       await Promise.all(
         tokens.map(async (tok) => {
@@ -375,6 +401,8 @@ export async function handleBrowserDriveApi(
                 tok.accessToken
               ).catch(() => ({ drives: [] })),
             ]);
+
+            successCount += 1;
 
             for (const sd of drivesData.drives || []) {
               if (!sd.id || seen.has(sd.id)) continue;
@@ -397,11 +425,17 @@ export async function handleBrowserDriveApi(
               cacheFilesMeta([f], tok.accessToken);
               combined.push(f);
             }
-          } catch {
-            // Skip failed token
+          } catch (err) {
+            if (!firstError && err instanceof Error) {
+              firstError = err as Error & { status?: number };
+            }
           }
         })
       );
+
+      if (successCount === 0 && firstError) {
+        throw firstError;
+      }
 
       return jsonResponse({ folders: combined });
     }
@@ -496,6 +530,9 @@ export async function handleBrowserDriveApi(
         }
       }
 
+      let firstError: (Error & { status?: number }) | null = null;
+      let successCount = 0;
+
       const results = await Promise.all(
         folderQueries.map(async ({ acc, fId, token }) => {
           const queryParts = ['trashed = false', `'${fId}' in parents`];
@@ -516,6 +553,7 @@ export async function handleBrowserDriveApi(
               `/files?${params.toString()}`,
               token
             );
+            successCount += 1;
             const listed = (listRes.files || []).map((f) => ({
               ...f,
               sourceAccountId: acc.id,
@@ -524,11 +562,18 @@ export async function handleBrowserDriveApi(
             }));
             cacheFilesMeta(listed, token, acc.id);
             return listed;
-          } catch {
+          } catch (err) {
+            if (!firstError && err instanceof Error) {
+              firstError = err as Error & { status?: number };
+            }
             return [];
           }
         })
       );
+
+      if (folderQueries.length > 0 && successCount === 0 && firstError) {
+        throw firstError;
+      }
 
       const seen = new Set<string>();
       const merged = results
@@ -1111,7 +1156,7 @@ async function uploadBlobToGoogleDrive(
   if (!putRes.ok) {
     throw new Error(await parseDriveApiError(putRes, 'Wysyłanie pliku do Google Drive nie powiodło się.'));
   }
-  return (await putRes.json()) as DriveFile;
+  return parseResponseJsonSafe<DriveFile>(putRes, 'Błąd odpowiedzi po wysłaniu pliku.');
 }
 
 export async function uploadFileDirectlyToGoogleDrive(params: {

@@ -15,7 +15,6 @@ import {
 import type { Auth, User } from 'firebase/auth';
 import { get, getDatabase, onValue, ref, remove, set } from 'firebase/database';
 import type { Database } from 'firebase/database';
-import firebaseAppletConfig from '../firebase-applet-config.json';
 import type {
   DriveAccountConfig,
   DriveFile,
@@ -108,66 +107,88 @@ export function subscribeDriveOAuthTokens(listener: () => void): () => void {
   };
 }
 
-function getOrCreateDriveOAuthAuth(): Auth {
-  if (cachedDriveOAuthAuth) return cachedDriveOAuthAuth;
-  if (!cachedDriveOAuthApp) {
-    const existing = getApps().find((a) => a.name === 'dualdrive-drive-oauth');
-    cachedDriveOAuthApp = existing || initializeApp(firebaseAppletConfig, 'dualdrive-drive-oauth');
-  }
-  cachedDriveOAuthAuth = getAuth(cachedDriveOAuthApp);
-  cachedDriveOAuthAuth.languageCode = 'pl';
-  return cachedDriveOAuthAuth;
+let googleSignInBarrier: Promise<void> | null = null;
+
+function buildDriveTokenEntry(
+  accessToken: string,
+  email: string,
+  displayName: string
+): DriveOAuthTokenEntry {
+  return {
+    accessToken,
+    email: email.trim(),
+    displayName,
+    expiresAt: Date.now() + 50 * 60 * 1000,
+  };
 }
 
 export async function connectDriveAccountOAuth(
   targetAccountId?: string,
   loginHintEmail?: string
 ): Promise<DriveOAuthTokenEntry> {
-  const oauthAuth = getOrCreateDriveOAuthAuth();
+  const auth = getFirebaseAuth();
+  if (persistencePromise) {
+    await persistencePromise;
+  }
   const provider = new GoogleAuthProvider();
   for (const scope of DRIVE_OAUTH_SCOPES) {
     provider.addScope(scope);
   }
-  const customParams: Record<string, string> = { prompt: 'select_account' };
-  const cleanHint = loginHintEmail?.trim();
+  const cleanHint = (loginHintEmail || auth.currentUser?.email || '').trim();
+  const customParams: Record<string, string> = {};
   if (cleanHint && cleanHint.includes('@')) {
     customParams.login_hint = cleanHint;
+  } else {
+    customParams.prompt = 'select_account';
   }
   provider.setCustomParameters(customParams);
 
-  const result = await signInWithPopup(oauthAuth, provider);
-  const credential = GoogleAuthProvider.credentialFromResult(result);
-  const accessToken = credential?.accessToken || '';
-  if (!accessToken) {
-    throw new Error('Google nie zwrócił tokenu dostępu do Dysku Google.');
-  }
+  let resolveBarrier!: () => void;
+  googleSignInBarrier = new Promise<void>((resolve) => {
+    resolveBarrier = resolve;
+  });
 
-  const entry: DriveOAuthTokenEntry = {
-    accessToken,
-    email: (result.user.email || cleanHint || '').trim(),
-    displayName: result.user.displayName || '',
-    expiresAt: Date.now() + 50 * 60 * 1000,
-  };
+  try {
+    const result = await signInWithPopup(auth, provider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    const accessToken = credential?.accessToken || '';
+    if (!accessToken) {
+      throw new Error('Google nie zwrócił tokenu dostępu do Dysku Google.');
+    }
 
-  if (entry.email) {
-    driveTokensByEmail.set(entry.email.toLowerCase(), entry);
+    const entry = buildDriveTokenEntry(
+      accessToken,
+      result.user.email || cleanHint || '',
+      result.user.displayName || ''
+    );
+
+    if (entry.email) {
+      driveTokensByEmail.set(entry.email.toLowerCase(), entry);
+    }
+    if (targetAccountId) {
+      driveTokensByAccountId.set(targetAccountId, entry);
+    }
+    defaultDriveToken = entry;
+    notifyDriveTokenListeners();
+    return entry;
+  } finally {
+    resolveBarrier();
+    googleSignInBarrier = null;
   }
-  if (targetAccountId) {
-    driveTokensByAccountId.set(targetAccountId, entry);
-  }
-  defaultDriveToken = entry;
-  notifyDriveTokenListeners();
-  return entry;
 }
 
-export function disconnectDriveAccountOAuth(accountId: string, accountEmail?: string): void {
-  driveTokensByAccountId.delete(accountId);
+export function disconnectDriveAccountOAuth(accountId?: string, accountEmail?: string): void {
+  if (accountId) {
+    driveTokensByAccountId.delete(accountId);
+  }
   const normEmail = accountEmail?.trim().toLowerCase();
   if (normEmail) {
     driveTokensByEmail.delete(normEmail);
     if (defaultDriveToken?.email.toLowerCase() === normEmail) {
       defaultDriveToken = null;
     }
+  } else if (!accountId) {
+    defaultDriveToken = null;
   }
   notifyDriveTokenListeners();
 }
@@ -283,12 +304,23 @@ export function clearCachedAuthUser(): void {
 
 export function subscribeAuthState(onChange: (user: User | null) => void): () => void {
   const auth = getFirebaseAuth();
-  return onAuthStateChanged(auth, (user) => {
-    if (!user) {
-      clearAllDriveOAuthTokens();
-    }
-    onChange(user);
+  let active = true;
+  const unsub = onAuthStateChanged(auth, (user) => {
+    void (async () => {
+      if (user && googleSignInBarrier) {
+        await googleSignInBarrier;
+      }
+      if (!active) return;
+      if (!user) {
+        clearAllDriveOAuthTokens();
+      }
+      onChange(user);
+    })();
   });
+  return () => {
+    active = false;
+    unsub();
+  };
 }
 
 export async function signInWithGoogle(): Promise<User> {
@@ -297,9 +329,36 @@ export async function signInWithGoogle(): Promise<User> {
     await persistencePromise;
   }
   const provider = new GoogleAuthProvider();
+  for (const scope of DRIVE_OAUTH_SCOPES) {
+    provider.addScope(scope);
+  }
   provider.setCustomParameters({ prompt: 'select_account' });
-  const cred = await signInWithPopup(auth, provider);
-  return cred.user;
+
+  let resolveBarrier!: () => void;
+  googleSignInBarrier = new Promise<void>((resolve) => {
+    resolveBarrier = resolve;
+  });
+
+  try {
+    const cred = await signInWithPopup(auth, provider);
+    const credential = GoogleAuthProvider.credentialFromResult(cred);
+    if (credential?.accessToken) {
+      const entry = buildDriveTokenEntry(
+        credential.accessToken,
+        cred.user.email || '',
+        cred.user.displayName || ''
+      );
+      if (entry.email) {
+        driveTokensByEmail.set(entry.email.toLowerCase(), entry);
+      }
+      defaultDriveToken = entry;
+      notifyDriveTokenListeners();
+    }
+    return cred.user;
+  } finally {
+    resolveBarrier();
+    googleSignInBarrier = null;
+  }
 }
 
 export async function signInWithEmail(email: string, password: string): Promise<User> {
@@ -374,7 +433,7 @@ export function resetBackendDetection(): void {
 function getBrowserDriveContext() {
   const user = cachedAuth?.currentUser;
   return {
-    projectId: firebaseAppletConfig.projectId || 'dysk-googl',
+    projectId: baseFirebaseConfig.projectId || 'dysk-googl',
     userEmail: user?.email || '',
     userName: user?.displayName || '',
     getTokenForAccount: getDriveOAuthTokenForAccount,
@@ -388,6 +447,32 @@ export function resolveApiUrl(rawUrl: string): string {
   if (!rawUrl.startsWith('/api/')) return rawUrl;
   const base = getConfiguredApiBaseUrl();
   return base ? `${base}${rawUrl}` : rawUrl;
+}
+
+export async function readJsonSafe<T = Record<string, unknown>>(
+  res: Response,
+  fallbackError = 'Nieprawidłowa odpowiedź z serwera.'
+): Promise<T> {
+  const text = await res.text();
+  const trimmed = text.trim();
+  if (!trimmed) {
+    if (!res.ok) {
+      throw new Error(`${fallbackError} (HTTP ${res.status})`);
+    }
+    return {} as T;
+  }
+
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith('<') || lower.includes('<html') || lower.includes('<!doctype')) {
+      throw new Error(
+        `Serwer zwrócił stronę HTML zamiast odpowiedzi JSON (HTTP ${res.status}). Odśwież stronę lub połącz główne konto Google Drive w trybie przeglądarkowym.`
+      );
+    }
+    throw new Error(`${fallbackError} (${trimmed.slice(0, 140)})`);
+  }
 }
 
 export async function authorizedFetch(
@@ -408,8 +493,12 @@ export async function authorizedFetch(
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  if (driveOAuthToken && !headers.has('X-Drive-OAuth-Token')) {
-    headers.set('X-Drive-OAuth-Token', driveOAuthToken);
+  const effectiveDriveToken =
+    driveOAuthToken ||
+    (urlStr.startsWith('/api/drive/') ? getDefaultDriveOAuthToken()?.accessToken : null) ||
+    null;
+  if (effectiveDriveToken && !headers.has('X-Drive-OAuth-Token')) {
+    headers.set('X-Drive-OAuth-Token', effectiveDriveToken);
   }
 
   const targetInput = typeof input === 'string' && isApiCall ? resolveApiUrl(input) : input;
@@ -424,12 +513,16 @@ export async function authorizedFetch(
 
     if (isApiCall && !apiBase) {
       const cType = (res.headers.get('content-type') || '').toLowerCase();
-      const looksLikeStaticFallback =
+      const isHtmlResponse = cType.includes('text/html');
+      const isStaticHostFallback =
         res.status === 404 ||
         res.status === 405 ||
-        (urlStr === '/api/drive/status' && cType.includes('text/html'));
-      if (looksLikeStaticFallback) {
+        (isHtmlResponse && res.status < 500);
+      if (isStaticHostFallback) {
         browserOnlyMode = true;
+        return handleBrowserDriveApi(urlStr, init, getBrowserDriveContext());
+      }
+      if (isHtmlResponse && res.status >= 500) {
         return handleBrowserDriveApi(urlStr, init, getBrowserDriveContext());
       }
       if (urlStr === '/api/drive/status' && cType.includes('application/json')) {
@@ -439,9 +532,11 @@ export async function authorizedFetch(
 
     return res;
   } catch (err) {
-    if (isApiCall && !apiBase && urlStr === '/api/drive/status') {
-      browserOnlyMode = true;
-      return handleBrowserDriveApi(urlStr, init, getBrowserDriveContext());
+    if (isApiCall && !apiBase) {
+      if (urlStr === '/api/drive/status' || browserOnlyMode === true) {
+        browserOnlyMode = true;
+        return handleBrowserDriveApi(urlStr, init, getBrowserDriveContext());
+      }
     }
     throw err;
   }
@@ -963,4 +1058,93 @@ export async function removeShareFromRtdb(
   if (ownerUid) {
     await remove(ref(db, `dualdrive/sharesByOwner/${ownerUid}/${recipientKey}_${fileId}`));
   }
+}
+
+function normalizeStarredSnapshot(val: unknown): DriveFile[] {
+  if (!val || typeof val !== 'object') return [];
+  return Object.values(val as Record<string, unknown>)
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item): DriveFile => ({
+      id: typeof item.id === 'string' ? item.id : '',
+      name: typeof item.name === 'string' ? item.name : 'Plik',
+      mimeType:
+        typeof item.mimeType === 'string' ? item.mimeType : 'application/octet-stream',
+      size: typeof item.size === 'string' ? item.size : undefined,
+      modifiedTime: typeof item.modifiedTime === 'string' ? item.modifiedTime : undefined,
+      webViewLink: typeof item.webViewLink === 'string' ? item.webViewLink : undefined,
+      thumbnailLink: typeof item.thumbnailLink === 'string' ? item.thumbnailLink : undefined,
+      parents: Array.isArray(item.parents)
+        ? item.parents.filter((p): p is string => typeof p === 'string' && p.length > 0)
+        : undefined,
+      sourceAccountId:
+        typeof item.sourceAccountId === 'string' ? item.sourceAccountId : undefined,
+      sourceAccountName:
+        typeof item.sourceAccountName === 'string' ? item.sourceAccountName : undefined,
+      sourceAccountEmail:
+        typeof item.sourceAccountEmail === 'string' ? item.sourceAccountEmail : undefined,
+      starredAt:
+        typeof item.starredAt === 'number' && Number.isFinite(item.starredAt)
+          ? item.starredAt
+          : 0,
+    }))
+    .filter((f) => Boolean(f.id))
+    .sort((a, b) => (b.starredAt || 0) - (a.starredAt || 0));
+}
+
+export function subscribeStarredFromRtdb(
+  databaseUrl: string,
+  uid: string,
+  onData: (files: DriveFile[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  try {
+    const { db } = getRealtimeDb(databaseUrl);
+    const starredRef = ref(db, `dualdrive/users/${uid}/starred`);
+    return onValue(
+      starredRef,
+      (snapshot) => {
+        onData(normalizeStarredSnapshot(snapshot.val()));
+      },
+      (err) => {
+        if (onError) onError(translateRtdbError(err));
+      }
+    );
+  } catch (err) {
+    if (onError) onError(translateRtdbError(err));
+    return () => {};
+  }
+}
+
+export async function saveStarredToRtdb(
+  uid: string,
+  file: DriveFile,
+  databaseUrl?: string
+): Promise<void> {
+  if (!file.id) return;
+  const { db } = getRealtimeDb(databaseUrl);
+  const record = {
+    id: file.id,
+    name: file.name || 'Plik',
+    mimeType: file.mimeType || 'application/octet-stream',
+    ...(file.size ? { size: file.size } : {}),
+    ...(file.modifiedTime ? { modifiedTime: file.modifiedTime } : {}),
+    ...(file.webViewLink ? { webViewLink: file.webViewLink } : {}),
+    ...(file.thumbnailLink ? { thumbnailLink: file.thumbnailLink } : {}),
+    ...(Array.isArray(file.parents) && file.parents.length > 0 ? { parents: file.parents } : {}),
+    ...(file.sourceAccountId ? { sourceAccountId: file.sourceAccountId } : {}),
+    ...(file.sourceAccountName ? { sourceAccountName: file.sourceAccountName } : {}),
+    ...(file.sourceAccountEmail ? { sourceAccountEmail: file.sourceAccountEmail } : {}),
+    starredAt: Date.now(),
+  };
+  await set(ref(db, `dualdrive/users/${uid}/starred/${file.id}`), record);
+}
+
+export async function removeStarredFromRtdb(
+  uid: string,
+  fileId: string,
+  databaseUrl?: string
+): Promise<void> {
+  if (!fileId) return;
+  const { db } = getRealtimeDb(databaseUrl);
+  await remove(ref(db, `dualdrive/users/${uid}/starred/${fileId}`));
 }

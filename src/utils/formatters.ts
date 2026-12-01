@@ -167,3 +167,24 @@ export function getFileIconMeta(mimeType: string): {
   }
   return { Icon: File, colorClass: 'text-[#5F6368]', label: 'Plik' };
 }
+
+export function getSafeDriveExternalUrl(
+  rawUrl: string | undefined | null,
+  itemId: string,
+  folder: boolean
+): string {
+  if (rawUrl && typeof rawUrl === 'string') {
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.toString();
+      }
+    } catch {
+      // Fall back to safe Google Drive URL
+    }
+  }
+  const safeId = encodeURIComponent(itemId);
+  return folder
+    ? `https://drive.google.com/drive/folders/${safeId}`
+    : `https://drive.google.com/file/d/${safeId}/view`;
+}

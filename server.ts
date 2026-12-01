@@ -418,6 +418,11 @@ function extractDriveErrorMessage(err: unknown): { status: number; message: stri
     if (!apiMessage) {
       apiMessage = maybeErr.message || 'Żądanie Google Drive API nie powiodło się.';
     }
+    const lowerApi = apiMessage.toLowerCase();
+    if (lowerApi.includes('has not been used in project') || lowerApi.includes('is disabled')) {
+      apiMessage =
+        'Google Drive API nie jest jeszcze włączone w projekcie dysk-googl (707910673363). Włącz API w Google Cloud Console: https://console.developers.google.com/apis/api/drive.googleapis.com/overview?project=707910673363';
+    }
     return { status, message: apiMessage };
   }
   return { status: 500, message: 'Nieoczekiwany błąd serwera.' };
@@ -425,25 +430,28 @@ function extractDriveErrorMessage(err: unknown): { status: number; message: stri
 
 function requireDrive(req: Request, res: Response, next: NextFunction) {
   const client = getDriveClient();
-  if (!client.drive || !client.auth) {
-    res.status(503).json({
-      error: client.error || 'Klient Google Drive nie jest skonfigurowany.',
-      code: 'SERVICE_ACCOUNT_UNCONFIGURED',
+  const oauthToken = extractDriveOAuthToken(req);
+  if ((!client.drive || !client.auth) && !oauthToken) {
+    res.status(401).json({
+      error:
+        'Połącz główne konto Google Drive w tej sesji, aby przeglądać i edytować udostępnione foldery.',
+      code: 'DRIVE_OAUTH_REQUIRED',
     });
     return;
   }
-  (req as Request & { drive: drive_v3.Drive; driveAuth: GoogleAuthClient }).drive = client.drive;
-  (req as Request & { drive: drive_v3.Drive; driveAuth: GoogleAuthClient }).driveAuth =
+  (req as Request & { drive: drive_v3.Drive | null; driveAuth: GoogleAuthClient | null }).drive =
+    client.drive;
+  (req as Request & { drive: drive_v3.Drive | null; driveAuth: GoogleAuthClient | null }).driveAuth =
     client.auth;
   next();
 }
 
-function getDriveFromReq(req: Request): drive_v3.Drive {
-  return (req as Request & { drive: drive_v3.Drive }).drive;
+function getDriveFromReq(req: Request): drive_v3.Drive | null {
+  return (req as Request & { drive?: drive_v3.Drive | null }).drive ?? null;
 }
 
-function getAuthFromReq(req: Request): GoogleAuthClient {
-  return (req as Request & { driveAuth: GoogleAuthClient }).driveAuth;
+function getAuthFromReq(req: Request): GoogleAuthClient | null {
+  return (req as Request & { driveAuth?: GoogleAuthClient | null }).driveAuth ?? null;
 }
 
 function extractDriveOAuthToken(req: Request): string | null {
@@ -471,7 +479,11 @@ function getWriteDriveForReq(req: Request): {
   if (oauthToken) {
     return { drive: getDriveClientForToken(oauthToken), oauthToken };
   }
-  return { drive: getDriveFromReq(req), oauthToken: null };
+  const saDrive = getDriveFromReq(req);
+  if (saDrive) {
+    return { drive: saDrive, oauthToken: null };
+  }
+  throw new Error('Połącz główne konto Google Drive, aby wykonać tę operację.');
 }
 
 function isSafeInlineMime(mimeType: string): boolean {
@@ -503,7 +515,13 @@ async function getFirebasePublicCerts(): Promise<Record<string, string>> {
   const cacheControl = resp.headers.get('cache-control') || '';
   const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
   const maxAgeSeconds = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
-  const certs = (await resp.json()) as Record<string, string>;
+  const certsText = await resp.text();
+  let certs: Record<string, string>;
+  try {
+    certs = JSON.parse(certsText) as Record<string, string>;
+  } catch {
+    throw new Error('Nie udało się odczytać certyfikatów Firebase Auth.');
+  }
   cachedFirebaseCerts = certs;
   cachedCertsExpiresAt = now + Math.max(60, maxAgeSeconds) * 1000;
   return certs;
@@ -726,16 +744,52 @@ async function startServer() {
   // Protect all Google Drive backend routes behind authenticated user check
   app.use('/api/drive', requireAuth);
 
-  // Health & Service Account Status (never exposes private_key or raw credentials)
-  app.get('/api/drive/status', async (_req: Request, res: Response) => {
-    const { drive, clientEmail, projectId, error } = getDriveClient();
+  // Health & Google Drive Connection Status (prefers main connected Google account OAuth, or Service Account)
+  app.get('/api/drive/status', async (req: Request, res: Response) => {
+    const oauthToken = extractDriveOAuthToken(req);
+    const { drive: saDrive, clientEmail, projectId, error } = getDriveClient();
 
-    if (!drive) {
+    if (oauthToken) {
+      const oauthDrive = getDriveClientForToken(oauthToken);
+      try {
+        const aboutRes = await oauthDrive.about.get({
+          fields:
+            'user(displayName,emailAddress),storageQuota(limit,usage,usageInDrive,usageInDriveTrash)',
+        });
+        res.json({
+          configured: true,
+          clientEmail:
+            aboutRes.data.user?.emailAddress || clientEmail || 'Główne konto Google Drive (OAuth)',
+          projectId: projectId || FIREBASE_PROJECT_ID,
+          error: null,
+          quota: aboutRes.data.storageQuota
+            ? {
+                limit: aboutRes.data.storageQuota.limit ?? null,
+                usage: aboutRes.data.storageQuota.usage ?? null,
+                usageInDrive: aboutRes.data.storageQuota.usageInDrive ?? null,
+                usageInDriveTrash: aboutRes.data.storageQuota.usageInDriveTrash ?? null,
+              }
+            : null,
+          user: aboutRes.data.user
+            ? {
+                displayName: aboutRes.data.user.displayName ?? null,
+                emailAddress: aboutRes.data.user.emailAddress ?? null,
+              }
+            : null,
+        });
+        return;
+      } catch {
+        // Fall through to Service Account or browser-oauth ready status
+      }
+    }
+
+    if (!saDrive) {
       res.json({
-        configured: false,
-        clientEmail: null,
-        projectId: null,
-        error,
+        configured: true,
+        mode: 'browser-oauth',
+        clientEmail: 'Główne konto Google Drive (OAuth)',
+        projectId: FIREBASE_PROJECT_ID,
+        error: null,
         quota: null,
         user: null,
       });
@@ -743,7 +797,7 @@ async function startServer() {
     }
 
     try {
-      const aboutRes = await drive.about.get({
+      const aboutRes = await saDrive.about.get({
         fields: 'user(displayName,emailAddress),storageQuota(limit,usage,usageInDrive,usageInDriveTrash)',
       });
       res.json({
@@ -772,16 +826,16 @@ async function startServer() {
         configured: false,
         clientEmail,
         projectId,
-        error: `Błąd uwierzytelniania: ${parsed.message}`,
+        error: error || `Błąd uwierzytelniania: ${parsed.message}`,
         quota: null,
         user: null,
       });
     }
   });
 
-  // Auto-detect shared folders and Shared Drives accessible to the Service Account
+  // Auto-detect shared folders and Shared Drives accessible to the main Google account or Service Account
   app.get('/api/drive/roots', requireDrive, async (req: Request, res: Response) => {
-    const drive = getDriveFromReq(req);
+    const { drive } = getWriteDriveForReq(req);
     try {
       const [foldersRes, sharedDrivesRes] = await Promise.all([
         drive.files.list({
@@ -833,13 +887,13 @@ async function startServer() {
       return;
     }
 
-    const drive = getDriveFromReq(req);
+    const { drive } = getWriteDriveForReq(req);
     try {
       if (fileId === 'root') {
         res.json({
           file: {
             id: 'root',
-            name: 'Mój Dysk konta usługi',
+            name: 'Mój Dysk',
             mimeType: FOLDER_MIME,
           },
         });
@@ -872,7 +926,7 @@ async function startServer() {
       return;
     }
 
-    const drive = getDriveFromReq(req);
+    const { drive } = getWriteDriveForReq(req);
     try {
       const queryParts: string[] = ['trashed = false'];
 
@@ -910,7 +964,7 @@ async function startServer() {
     }
   });
 
-  // Global Search across all files accessible to the Service Account
+  // Global Search across all files accessible to the main Google account or Service Account
   app.get('/api/drive/search-global', requireDrive, async (req: Request, res: Response) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     if (!q) {
@@ -918,7 +972,7 @@ async function startServer() {
       return;
     }
 
-    const drive = getDriveFromReq(req);
+    const { drive } = getWriteDriveForReq(req);
     try {
       const escaped = escapeDriveQueryString(q);
       const listRes = await drive.files.list({
@@ -950,7 +1004,8 @@ async function startServer() {
 
     const rawSize = typeof req.query.size === 'string' ? Number(req.query.size) : 480;
     const requestedSize = Number.isFinite(rawSize) ? Math.max(120, Math.min(2400, rawSize)) : 480;
-    const cacheKey = `${fileId}:${requestedSize}`;
+    const authUserUid = (req as Request & { authUser?: AuthenticatedUser }).authUser?.uid || 'anon';
+    const cacheKey = `${authUserUid}:${fileId}:${requestedSize}`;
 
     const cachedThumb = getCachedThumbBuffer(cacheKey);
     if (cachedThumb) {
@@ -961,7 +1016,7 @@ async function startServer() {
       return;
     }
 
-    const drive = getDriveFromReq(req);
+    const { drive, oauthToken } = getWriteDriveForReq(req);
     const auth = getAuthFromReq(req);
 
     try {
@@ -982,7 +1037,7 @@ async function startServer() {
 
       if (thumbUrl && isTrustedGoogleThumbnailUrl(thumbUrl)) {
         const sizedUrl = resizeGoogleThumbnailUrl(thumbUrl, requestedSize);
-        const token = await getCachedGoogleAccessToken(auth);
+        const token = oauthToken || (auth ? await getCachedGoogleAccessToken(auth) : null);
         const headers: Record<string, string> = {};
         if (token) {
           headers['Authorization'] = `Bearer ${token}`;
@@ -1159,7 +1214,7 @@ async function startServer() {
       return;
     }
 
-    const drive = getDriveFromReq(req);
+    const { drive } = getWriteDriveForReq(req);
     try {
       const folderQueries: Array<{ acc: MergedAccountInput; fId: string }> = [];
       for (const acc of validAccounts) {
@@ -1171,6 +1226,9 @@ async function startServer() {
           folderQueries.push({ acc, fId });
         }
       }
+
+      let firstError: unknown = null;
+      let successCount = 0;
 
       const results = await Promise.all(
         folderQueries.map(async ({ acc, fId }) => {
@@ -1188,6 +1246,7 @@ async function startServer() {
               supportsAllDrives: true,
               includeItemsFromAllDrives: true,
             });
+            successCount += 1;
             const listed = listRes.data.files || [];
             cacheFileMetaList(listed);
             return listed.map((f) => ({
@@ -1196,11 +1255,18 @@ async function startServer() {
               sourceAccountName: acc.name || 'Konto',
               sourceAccountEmail: acc.email || '',
             }));
-          } catch {
+          } catch (err) {
+            if (!firstError) firstError = err;
             return [];
           }
         })
       );
+
+      if (folderQueries.length > 0 && successCount === 0 && firstError) {
+        const parsed = extractDriveErrorMessage(firstError);
+        res.status(parsed.status).json({ error: parsed.message });
+        return;
+      }
 
       const seen = new Set<string>();
       const merged = results
@@ -1246,7 +1312,7 @@ async function startServer() {
       )
       .slice(0, 30);
 
-    const drive = getDriveFromReq(req);
+    const { drive } = getWriteDriveForReq(req);
     const items = await Promise.all(
       validAccounts.map(async (acc) => {
         const limitGb =
@@ -1307,7 +1373,7 @@ async function startServer() {
       return;
     }
 
-    const drive = getDriveFromReq(req);
+    const { drive } = getWriteDriveForReq(req);
     try {
       const stats = await computeFolderStats(drive, folderId);
       res.json(stats);
@@ -1350,7 +1416,7 @@ async function startServer() {
       try {
         createRes = await runCreate(writeDrive);
       } catch (err) {
-        if (oauthToken) {
+        if (oauthToken && serviceDrive) {
           createRes = await runCreate(serviceDrive);
         } else {
           throw err;
@@ -1394,7 +1460,7 @@ async function startServer() {
       try {
         updateRes = await runRename(writeDrive);
       } catch (err) {
-        if (oauthToken) {
+        if (oauthToken && serviceDrive) {
           updateRes = await runRename(serviceDrive);
         } else {
           throw err;
@@ -1408,7 +1474,7 @@ async function startServer() {
     }
   });
 
-  // Delete (move to trash, with removeParents fallback if SA is Editor on user-owned My Drive item)
+  // Delete (move to trash, with removeParents fallback if SA/editor cannot trash user-owned item)
   app.delete('/api/drive/files/:fileId', requireDrive, async (req: Request, res: Response) => {
     const fileId = req.params.fileId;
     const parentId = typeof req.query.parentId === 'string' ? req.query.parentId.trim() : '';
@@ -1432,7 +1498,7 @@ async function startServer() {
       try {
         await tryTrash(writeDrive);
       } catch (err) {
-        if (oauthToken) {
+        if (oauthToken && serviceDrive) {
           await tryTrash(serviceDrive);
         } else {
           throw err;
@@ -1443,7 +1509,7 @@ async function startServer() {
       const parsed = extractDriveErrorMessage(err);
       if (parsed.status === 403 && isValidDriveId(parentId) && parentId !== 'root') {
         try {
-          await serviceDrive.files.update({
+          await writeDrive.files.update({
             fileId,
             removeParents: parentId,
             supportsAllDrives: true,
@@ -1486,7 +1552,8 @@ async function startServer() {
           supportsAllDrives: true,
         });
         meta = metaRes.data;
-      } catch {
+      } catch (err) {
+        if (!serviceDrive) throw err;
         const metaRes = await serviceDrive.files.get({
           fileId,
           fields: 'id, name, mimeType, parents',
@@ -1564,7 +1631,7 @@ async function startServer() {
       try {
         await grantPerm(writeDrive);
       } catch (err) {
-        if (oauthToken) {
+        if (oauthToken && serviceDrive) {
           await grantPerm(serviceDrive);
         } else {
           throw err;
@@ -1595,7 +1662,7 @@ async function startServer() {
 
   function formatUploadErrorMessage(rawMessage: string): string {
     if (isQuotaErrorMessage(rawMessage)) {
-      return 'Połącz konto Google Drive w ustawieniach lub w oknie wysyłania, aby przesyłać pliki z wykorzystaniem wolnego miejsca na koncie Google.';
+      return 'Połącz główne konto Google Drive w ustawieniach lub w oknie wysyłania, aby przesyłać pliki z wykorzystaniem wolnego miejsca na koncie Google.';
     }
     return rawMessage;
   }
@@ -1627,9 +1694,12 @@ async function startServer() {
     const authUserUid = (req as Request & { authUser?: AuthenticatedUser }).authUser?.uid || '';
 
     try {
-      const token = userOAuthToken || (await getCachedGoogleAccessToken(auth));
+      const token = userOAuthToken || (auth ? await getCachedGoogleAccessToken(auth) : null);
       if (!token) {
-        res.status(503).json({ error: 'Nie udało się uzyskać tokenu dostępu Google Drive.' });
+        res.status(401).json({
+          error: 'Połącz główne konto Google Drive w tej sesji, aby przesyłać pliki.',
+          code: 'DRIVE_OAUTH_REQUIRED',
+        });
         return;
       }
 
@@ -1678,6 +1748,19 @@ async function startServer() {
       const uploadUri = initResp.headers.get('location');
       if (!uploadUri) {
         res.status(502).json({ error: 'Google Drive nie zwrócił adresu sesji wysyłania.' });
+        return;
+      }
+      try {
+        const parsedUploadUrl = new URL(uploadUri);
+        if (
+          parsedUploadUrl.protocol !== 'https:' ||
+          !parsedUploadUrl.hostname.toLowerCase().endsWith('.googleapis.com')
+        ) {
+          res.status(502).json({ error: 'Nieprawidłowy adres sesji wysyłania Google Drive.' });
+          return;
+        }
+      } catch {
+        res.status(502).json({ error: 'Nieprawidłowy adres sesji wysyłania Google Drive.' });
         return;
       }
 
@@ -1762,12 +1845,18 @@ async function startServer() {
 
         if (chunkResp.ok) {
           resumableSessions.delete(sessionId);
-          const createdFile = (await chunkResp.json()) as {
+          const createdText = await chunkResp.text();
+          let createdFile: {
             id?: string | null;
             name?: string | null;
             mimeType?: string | null;
             thumbnailLink?: string | null;
-          };
+          } = {};
+          try {
+            createdFile = JSON.parse(createdText) as typeof createdFile;
+          } catch {
+            createdFile = {};
+          }
           cacheFileMetaList([createdFile]);
           res.status(201).json({ complete: true, file: createdFile });
           return;
@@ -1875,25 +1964,25 @@ async function startServer() {
     const { drive: targetDrive, oauthToken } = getWriteDriveForReq(req);
     try {
       let meta;
-      let readDrive = serviceDrive;
+      let readDrive = targetDrive;
       try {
-        const metaRes = await serviceDrive.files.get({
+        const metaRes = await targetDrive.files.get({
           fileId,
           fields: 'id, name, mimeType, size, parents',
           supportsAllDrives: true,
         });
         meta = metaRes.data;
-      } catch (saReadErr) {
-        if (oauthToken) {
-          const metaRes = await targetDrive.files.get({
+      } catch (primaryReadErr) {
+        if (oauthToken && serviceDrive) {
+          const metaRes = await serviceDrive.files.get({
             fileId,
             fields: 'id, name, mimeType, size, parents',
             supportsAllDrives: true,
           });
           meta = metaRes.data;
-          readDrive = targetDrive;
+          readDrive = serviceDrive;
         } else {
-          throw saReadErr;
+          throw primaryReadErr;
         }
       }
 
@@ -2009,8 +2098,11 @@ async function startServer() {
       return;
     }
 
+    const authUserUid = (req as Request & { authUser?: AuthenticatedUser }).authUser?.uid || 'anon';
+    const previewCacheKey = `${authUserUid}:${fileId}`;
+
     if (!forceDownload) {
-      const cachedPreview = getCachedPreviewBuffer(fileId);
+      const cachedPreview = getCachedPreviewBuffer(previewCacheKey);
       if (cachedPreview) {
         res.setHeader('Content-Type', cachedPreview.contentType);
         res.setHeader(
@@ -2025,7 +2117,7 @@ async function startServer() {
       }
     }
 
-    const drive = getDriveFromReq(req);
+    const { drive, oauthToken } = getWriteDriveForReq(req);
     const auth = getAuthFromReq(req);
     const upstreamAbort = new AbortController();
     req.on('close', () => {
@@ -2052,7 +2144,7 @@ async function startServer() {
         cacheFileMetaList([metaRes.data]);
       }
 
-      const token = await getCachedGoogleAccessToken(auth);
+      const token = oauthToken || (auth ? await getCachedGoogleAccessToken(auth) : null);
       let targetMime = rawMime;
       let stream: Readable;
       let contentLengthHeader: string | null =
@@ -2147,7 +2239,7 @@ async function startServer() {
 
       stream.on('end', () => {
         if (!cacheAborted && collectedLen > 0) {
-          setCachedPreviewBuffer(fileId, Buffer.concat(collectedChunks), headerMime, fileName);
+          setCachedPreviewBuffer(previewCacheKey, Buffer.concat(collectedChunks), headerMime, fileName);
         }
       });
 
@@ -2174,6 +2266,10 @@ async function startServer() {
         res.status(parsed.status).json({ error: parsed.message });
       }
     }
+  });
+
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'Nieznany punkt końcowy API.' });
   });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {

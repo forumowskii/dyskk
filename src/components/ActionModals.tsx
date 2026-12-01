@@ -15,7 +15,13 @@ import {
   X,
 } from 'lucide-react';
 import type { DriveFile } from '../types/drive';
-import { formatBytes, formatDate, getFileIconMeta, isFolder } from '../utils/formatters';
+import {
+  formatBytes,
+  formatDate,
+  getFileIconMeta,
+  getSafeDriveExternalUrl,
+  isFolder,
+} from '../utils/formatters';
 
 interface TextPromptModalProps {
   mode: 'create-folder' | 'rename';
@@ -410,11 +416,7 @@ export function FileInfoModal({ file, onClose }: FileInfoModalProps) {
   const { Icon, colorClass, label } = getFileIconMeta(file.mimeType);
   const folder = isFolder(file.mimeType);
   const owner = file.owners?.[0]?.displayName || file.owners?.[0]?.emailAddress || file.sourceAccountEmail || '—';
-  const driveLink =
-    file.webViewLink ||
-    (folder
-      ? `https://drive.google.com/drive/folders/${file.id}`
-      : `https://drive.google.com/file/d/${file.id}/view`);
+  const driveLink = getSafeDriveExternalUrl(file.webViewLink, file.id, folder);
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
@@ -547,6 +549,7 @@ interface DriveOAuthConnectModalProps {
   fallbackConnectedEmail?: string | null;
   busy: boolean;
   error: string | null;
+  errorCode?: string | null;
   onConnectAccount: () => Promise<void>;
   onUseFallback?: () => void;
   onClose: () => void;
@@ -559,10 +562,17 @@ export function DriveOAuthConnectModal({
   fallbackConnectedEmail,
   busy,
   error,
+  errorCode,
   onConnectAccount,
   onUseFallback,
   onClose,
 }: DriveOAuthConnectModalProps) {
+  const [copiedDomain, setCopiedDomain] = useState(false);
+  const currentHostname = typeof window !== 'undefined' ? window.location.hostname : '';
+  const isUnauthorizedDomain =
+    errorCode === 'auth/unauthorized-domain' ||
+    Boolean(error && error.includes('unauthorized-domain'));
+
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !busy) {
@@ -572,6 +582,17 @@ export function DriveOAuthConnectModal({
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
   }, [busy, onClose]);
+
+  const handleCopyHostname = async () => {
+    if (!currentHostname) return;
+    try {
+      await navigator.clipboard.writeText(currentHostname);
+      setCopiedDomain(true);
+      setTimeout(() => setCopiedDomain(false), 2000);
+    } catch {
+      // Clipboard blocked
+    }
+  };
 
   return (
     <div
@@ -584,7 +605,7 @@ export function DriveOAuthConnectModal({
           <div className="flex min-w-0 items-center gap-2.5">
             <HardDrive className="h-5 w-5 shrink-0 text-[#0B57D0]" />
             <h3 className="truncate text-[15px] font-semibold text-[#1F1F1F]">
-              Połącz konto Google Drive
+              Potwierdź dostęp do Dysku Google
             </h3>
           </div>
           <button
@@ -608,15 +629,49 @@ export function DriveOAuthConnectModal({
           </div>
 
           <p className="text-xs leading-relaxed text-[#444746]">
-            Aby zapisać lub skopiować plik na zwykłym koncie Google, wybierz w oknie logowania
-            konto Google z dostępem do tego folderu. Wykorzysta to wolną przestrzeń na wybranym
-            koncie Google.
+            Odśwież uprawnienia Dysku Google dla swojego zalogowanego konta, aby kontynuować tę
+            operację w tej karcie przeglądarki.
           </p>
 
           {error && (
-            <div className="flex items-start gap-2 rounded-xl border border-[#F4C7C3] bg-[#FCE8E6] p-3 text-xs text-[#B3261E]">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#D93025]" />
-              <span>{error}</span>
+            <div className="rounded-xl border border-[#F4C7C3] bg-[#FCE8E6] p-3 text-xs text-[#B3261E]">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#D93025]" />
+                <div className="min-w-0 flex-1 space-y-2">
+                  <p>{error}</p>
+                  {isUnauthorizedDomain && currentHostname && (
+                    <div className="rounded-lg border border-[#F4C7C3] bg-white p-2 text-[11px] text-[#444746]">
+                      <p>
+                        Dodaj domenę w{' '}
+                        <span className="font-medium text-[#1F1F1F]">
+                          Firebase Console (dysk-googl) → Authentication → Settings → Authorized domains
+                        </span>
+                        :
+                      </p>
+                      <div className="mt-1.5 flex items-center justify-between gap-2">
+                        <code className="truncate font-mono text-[#0B57D0]">{currentHostname}</code>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyHostname()}
+                          className="inline-flex items-center gap-1 rounded-full border border-[#C4C7C5] bg-[#F8FAFD] px-2.5 py-0.5 text-[11px] text-[#1F1F1F] hover:bg-[#E9EEF6] shrink-0"
+                        >
+                          {copiedDomain ? (
+                            <>
+                              <Check className="h-3 w-3 text-[#188038]" />
+                              Skopiowano
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              Kopiuj
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
           )}
 
@@ -653,8 +708,8 @@ export function DriveOAuthConnectModal({
                 {busy
                   ? 'Łączenie...'
                   : accountEmail
-                  ? `Połącz konto Google (${accountEmail})`
-                  : 'Wybierz i połącz konto Google'}
+                  ? `Kontynuuj jako ${accountEmail}`
+                  : 'Kontynuuj z kontem Google'}
               </span>
             </button>
 
@@ -665,7 +720,7 @@ export function DriveOAuthConnectModal({
                 onClick={onUseFallback}
                 className="w-full rounded-full border border-[#C4C7C5] bg-[#F8FAFD] px-4 py-2 text-xs font-medium text-[#0B57D0] transition-colors hover:bg-[#EDF2FA] disabled:opacity-50"
               >
-                Wyślij z już połączonego konta ({fallbackConnectedEmail})
+                Kontynuuj z aktywną sesją ({fallbackConnectedEmail})
               </button>
             )}
           </div>
