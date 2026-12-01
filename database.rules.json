@@ -1,0 +1,31 @@
+{
+  "rules": {
+    "dualdrive": {
+      "users": {
+        "$uid": {
+          ".read": "auth != null && auth.uid === $uid",
+          ".write": "auth != null && auth.uid === $uid",
+          "accounts": {
+            "$index": {
+              ".validate": "newData.hasChildren(['id', 'name', 'folderId']) && newData.child('id').isString() && newData.child('name').isString() && newData.child('folderId').isString()"
+            }
+          },
+          "folders": {
+            "$folderId": {
+              ".validate": "newData.hasChildren(['id', 'name']) && newData.child('id').isString() && newData.child('name').isString()"
+            }
+          },
+          "settings": {
+            "workspaceMode": {
+              ".validate": "newData.isString() && (newData.val() === 'merged' || newData.val() === 'separate')"
+            }
+          },
+          "selection": {
+            "leftAccountId": { ".validate": "newData.isString()" },
+            "rightAccountId": { ".validate": "newData.isString()" }
+          }
+        }
+      }
+    }
+  }
+}

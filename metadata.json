@@ -1,0 +1,6 @@
+{
+  "name": "DualDrive Manager",
+  "description": "Two-pane Google Drive commander to browse, manage, preview, and stream files across two Google Drive accounts using a Google Service Account.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

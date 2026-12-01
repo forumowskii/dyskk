@@ -1,0 +1,169 @@
+import {
+  File,
+  FileArchive,
+  FileAudio,
+  FileCode2,
+  FileSpreadsheet,
+  FileText,
+  FileVideo,
+  Folder,
+  Image,
+  Presentation,
+} from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
+
+export const FOLDER_MIME = 'application/vnd.google-apps.folder';
+
+export function formatBytes(bytes?: string | number | null): string {
+  if (bytes === undefined || bytes === null || bytes === '') return '--';
+  const num = typeof bytes === 'string' ? Number(bytes) : bytes;
+  if (!Number.isFinite(num) || num < 0) return '--';
+  if (num === 0) return '0 B';
+
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const exp = Math.min(Math.floor(Math.log(num) / Math.log(1024)), units.length - 1);
+  const val = num / Math.pow(1024, exp);
+  return `${val >= 100 || exp === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[exp]}`;
+}
+
+export function formatDate(iso?: string | null): string {
+  if (!iso) return '--';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '--';
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${y}-${m}-${d} ${hh}:${mm}`;
+}
+
+export function isFolder(mimeType: string): boolean {
+  return mimeType === FOLDER_MIME;
+}
+
+export function isPreviewableImage(mimeType: string): boolean {
+  return mimeType.startsWith('image/') && mimeType !== 'image/svg+xml';
+}
+
+const NON_BROWSER_IMAGE_MIMES = new Set([
+  'image/heic',
+  'image/heif',
+  'image/heic-sequence',
+  'image/heif-sequence',
+  'image/tiff',
+  'image/x-adobe-dng',
+  'image/x-canon-cr2',
+  'image/x-nikon-nef',
+  'image/x-sony-arw',
+]);
+
+export function isBrowserNativeImage(mimeType: string, fileName?: string): boolean {
+  const lowerMime = (mimeType || '').toLowerCase().split(';')[0].trim();
+  if (NON_BROWSER_IMAGE_MIMES.has(lowerMime)) return false;
+  if (fileName) {
+    const lowerName = fileName.toLowerCase();
+    if (
+      lowerName.endsWith('.heic') ||
+      lowerName.endsWith('.heif') ||
+      lowerName.endsWith('.dng') ||
+      lowerName.endsWith('.cr2') ||
+      lowerName.endsWith('.nef') ||
+      lowerName.endsWith('.arw') ||
+      lowerName.endsWith('.tiff') ||
+      lowerName.endsWith('.tif')
+    ) {
+      return false;
+    }
+  }
+  return isPreviewableImage(lowerMime);
+}
+
+export function isPreviewablePdf(mimeType: string): boolean {
+  return (
+    mimeType === 'application/pdf' ||
+    mimeType === 'application/vnd.google-apps.document' ||
+    mimeType === 'application/vnd.google-apps.spreadsheet' ||
+    mimeType === 'application/vnd.google-apps.presentation'
+  );
+}
+
+export function isPreviewable(mimeType: string): boolean {
+  return isPreviewableImage(mimeType) || isPreviewablePdf(mimeType);
+}
+
+export function extractFolderIdFromInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const folderMatch = trimmed.match(/\/folders\/([a-zA-Z0-9_-]+)/);
+  if (folderMatch?.[1]) {
+    return folderMatch[1];
+  }
+  const idParamMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  if (idParamMatch?.[1]) {
+    return idParamMatch[1];
+  }
+  return trimmed;
+}
+
+export function getFileIconMeta(mimeType: string): {
+  Icon: LucideIcon;
+  colorClass: string;
+  label: string;
+} {
+  if (mimeType === FOLDER_MIME) {
+    return { Icon: Folder, colorClass: 'text-[#444746]', label: 'Folder' };
+  }
+  if (mimeType.startsWith('image/')) {
+    return { Icon: Image, colorClass: 'text-[#D93025]', label: 'Obraz' };
+  }
+  if (mimeType === 'application/pdf') {
+    return { Icon: FileText, colorClass: 'text-[#D93025]', label: 'PDF' };
+  }
+  if (
+    mimeType === 'application/vnd.google-apps.spreadsheet' ||
+    mimeType.includes('spreadsheet') ||
+    mimeType.includes('excel') ||
+    mimeType === 'text/csv'
+  ) {
+    return { Icon: FileSpreadsheet, colorClass: 'text-[#188038]', label: 'Arkusz' };
+  }
+  if (
+    mimeType === 'application/vnd.google-apps.presentation' ||
+    mimeType.includes('presentation') ||
+    mimeType.includes('powerpoint')
+  ) {
+    return { Icon: Presentation, colorClass: 'text-[#F29900]', label: 'Prezentacja' };
+  }
+  if (
+    mimeType === 'application/vnd.google-apps.document' ||
+    mimeType.includes('wordprocessing') ||
+    mimeType.startsWith('text/')
+  ) {
+    return { Icon: FileText, colorClass: 'text-[#1A73E8]', label: 'Dokument' };
+  }
+  if (mimeType.startsWith('video/')) {
+    return { Icon: FileVideo, colorClass: 'text-[#D93025]', label: 'Wideo' };
+  }
+  if (mimeType.startsWith('audio/')) {
+    return { Icon: FileAudio, colorClass: 'text-[#00897B]', label: 'Audio' };
+  }
+  if (
+    mimeType.includes('zip') ||
+    mimeType.includes('tar') ||
+    mimeType.includes('gzip') ||
+    mimeType.includes('compressed')
+  ) {
+    return { Icon: FileArchive, colorClass: 'text-[#E37400]', label: 'Archiwum' };
+  }
+  if (
+    mimeType.includes('json') ||
+    mimeType.includes('javascript') ||
+    mimeType.includes('typescript') ||
+    mimeType.includes('xml') ||
+    mimeType.includes('html')
+  ) {
+    return { Icon: FileCode2, colorClass: 'text-[#1A73E8]', label: 'Kod' };
+  }
+  return { Icon: File, colorClass: 'text-[#5F6368]', label: 'Plik' };
+}

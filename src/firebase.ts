@@ -1,0 +1,865 @@
+import { getApps, initializeApp } from 'firebase/app';
+import type { FirebaseApp } from 'firebase/app';
+import {
+  browserLocalPersistence,
+  createUserWithEmailAndPassword,
+  getAuth,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  sendPasswordResetEmail,
+  setPersistence,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+} from 'firebase/auth';
+import type { Auth, User } from 'firebase/auth';
+import { get, getDatabase, onValue, ref, remove, set } from 'firebase/database';
+import type { Database } from 'firebase/database';
+import firebaseAppletConfig from '../firebase-applet-config.json';
+import type {
+  DriveAccountConfig,
+  DriveFile,
+  SavedFolderRecord,
+  SharedItemRecord,
+  WorkspaceSettings,
+} from './types/drive';
+
+export const DRIVE_OAUTH_SCOPES = ['https://www.googleapis.com/auth/drive'] as const;
+
+export const DEFAULT_RTDB_URL_US = 'https://dysk-googl-default-rtdb.firebaseio.com';
+export const DEFAULT_RTDB_URL_EU =
+  'https://dysk-googl-default-rtdb.europe-west1.firebasedatabase.app';
+export const RTDB_URL_STORAGE_KEY = 'dualdrive_rtdb_url';
+export const AUTH_CACHE_STORAGE_KEY = 'dualdrive_auth_cache_v1';
+
+export interface AuthUserSummary {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL: string;
+}
+
+const baseFirebaseConfig = {
+  apiKey: 'AIzaSyAoOAsHKnguafVv4SDgsGBH0DLMjBLlnsY',
+  authDomain: 'dysk-googl.firebaseapp.com',
+  projectId: 'dysk-googl',
+  storageBucket: 'dysk-googl.firebasestorage.app',
+  messagingSenderId: '707910673363',
+  appId: '1:707910673363:web:391cbac53ded57f6784526',
+};
+
+export function getSavedRtdbUrl(): string {
+  const fromStorage =
+    typeof window !== 'undefined' ? localStorage.getItem(RTDB_URL_STORAGE_KEY)?.trim() : '';
+  const fromEnv = (import.meta.env.VITE_FIREBASE_DATABASE_URL as string | undefined)?.trim();
+  // Project dysk-googl RTDB lives in europe-west1; migrate stale US default automatically
+  if (fromStorage && fromStorage !== DEFAULT_RTDB_URL_US) {
+    return fromStorage;
+  }
+  return fromEnv || DEFAULT_RTDB_URL_EU;
+}
+
+let cachedApp: FirebaseApp | null = null;
+let cachedAuth: Auth | null = null;
+let cachedDriveOAuthApp: FirebaseApp | null = null;
+let cachedDriveOAuthAuth: Auth | null = null;
+let persistencePromise: Promise<void> | null = null;
+const dbCache = new Map<string, Database>();
+
+export interface DriveOAuthTokenEntry {
+  accessToken: string;
+  email: string;
+  displayName: string;
+  expiresAt: number;
+}
+
+const driveTokensByAccountId = new Map<string, DriveOAuthTokenEntry>();
+const driveTokensByEmail = new Map<string, DriveOAuthTokenEntry>();
+let defaultDriveToken: DriveOAuthTokenEntry | null = null;
+const driveTokenListeners = new Set<() => void>();
+
+function notifyDriveTokenListeners(): void {
+  driveTokenListeners.forEach((listener) => {
+    try {
+      listener();
+    } catch {
+      // Ignore listener error
+    }
+  });
+}
+
+function isTokenValid(entry: DriveOAuthTokenEntry | null | undefined): entry is DriveOAuthTokenEntry {
+  return Boolean(entry && entry.accessToken && entry.expiresAt > Date.now() + 30_000);
+}
+
+export function clearAllDriveOAuthTokens(): void {
+  driveTokensByAccountId.clear();
+  driveTokensByEmail.clear();
+  defaultDriveToken = null;
+  notifyDriveTokenListeners();
+}
+
+export function subscribeDriveOAuthTokens(listener: () => void): () => void {
+  driveTokenListeners.add(listener);
+  return () => {
+    driveTokenListeners.delete(listener);
+  };
+}
+
+function getOrCreateDriveOAuthAuth(): Auth {
+  if (cachedDriveOAuthAuth) return cachedDriveOAuthAuth;
+  if (!cachedDriveOAuthApp) {
+    const existing = getApps().find((a) => a.name === 'dualdrive-drive-oauth');
+    cachedDriveOAuthApp = existing || initializeApp(firebaseAppletConfig, 'dualdrive-drive-oauth');
+  }
+  cachedDriveOAuthAuth = getAuth(cachedDriveOAuthApp);
+  cachedDriveOAuthAuth.languageCode = 'pl';
+  return cachedDriveOAuthAuth;
+}
+
+export async function connectDriveAccountOAuth(
+  targetAccountId?: string,
+  loginHintEmail?: string
+): Promise<DriveOAuthTokenEntry> {
+  const oauthAuth = getOrCreateDriveOAuthAuth();
+  const provider = new GoogleAuthProvider();
+  for (const scope of DRIVE_OAUTH_SCOPES) {
+    provider.addScope(scope);
+  }
+  const customParams: Record<string, string> = { prompt: 'select_account' };
+  const cleanHint = loginHintEmail?.trim();
+  if (cleanHint && cleanHint.includes('@')) {
+    customParams.login_hint = cleanHint;
+  }
+  provider.setCustomParameters(customParams);
+
+  const result = await signInWithPopup(oauthAuth, provider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  const accessToken = credential?.accessToken || '';
+  if (!accessToken) {
+    throw new Error('Google nie zwrócił tokenu dostępu do Dysku Google.');
+  }
+
+  const entry: DriveOAuthTokenEntry = {
+    accessToken,
+    email: (result.user.email || cleanHint || '').trim(),
+    displayName: result.user.displayName || '',
+    expiresAt: Date.now() + 50 * 60 * 1000,
+  };
+
+  if (entry.email) {
+    driveTokensByEmail.set(entry.email.toLowerCase(), entry);
+  }
+  if (targetAccountId) {
+    driveTokensByAccountId.set(targetAccountId, entry);
+  }
+  defaultDriveToken = entry;
+  notifyDriveTokenListeners();
+  return entry;
+}
+
+export function disconnectDriveAccountOAuth(accountId: string, accountEmail?: string): void {
+  driveTokensByAccountId.delete(accountId);
+  const normEmail = accountEmail?.trim().toLowerCase();
+  if (normEmail) {
+    driveTokensByEmail.delete(normEmail);
+    if (defaultDriveToken?.email.toLowerCase() === normEmail) {
+      defaultDriveToken = null;
+    }
+  }
+  notifyDriveTokenListeners();
+}
+
+export function getExplicitDriveOAuthForAccount(
+  accountId?: string,
+  accountEmail?: string
+): DriveOAuthTokenEntry | null {
+  if (accountId) {
+    const byId = driveTokensByAccountId.get(accountId);
+    if (isTokenValid(byId)) return byId;
+  }
+  const normEmail = accountEmail?.trim().toLowerCase();
+  if (normEmail) {
+    const byEmail = driveTokensByEmail.get(normEmail);
+    if (isTokenValid(byEmail)) return byEmail;
+  }
+  return null;
+}
+
+export function getDefaultDriveOAuthToken(): DriveOAuthTokenEntry | null {
+  if (isTokenValid(defaultDriveToken)) return defaultDriveToken;
+  for (const entry of driveTokensByEmail.values()) {
+    if (isTokenValid(entry)) return entry;
+  }
+  for (const entry of driveTokensByAccountId.values()) {
+    if (isTokenValid(entry)) return entry;
+  }
+  return null;
+}
+
+export function getDriveOAuthTokenForAccount(
+  accountId?: string,
+  accountEmail?: string
+): DriveOAuthTokenEntry | null {
+  return (
+    getExplicitDriveOAuthForAccount(accountId, accountEmail) || getDefaultDriveOAuthToken()
+  );
+}
+
+function getOrCreateFirebaseApp(): FirebaseApp {
+  if (cachedApp) return cachedApp;
+  const existing = getApps().find((a) => a.name === 'dualdrive-rtdb');
+  cachedApp = existing || initializeApp(baseFirebaseConfig, 'dualdrive-rtdb');
+  return cachedApp;
+}
+
+export function getFirebaseAuth(): Auth {
+  if (!cachedAuth) {
+    cachedAuth = getAuth(getOrCreateFirebaseApp());
+    cachedAuth.languageCode = 'pl';
+    persistencePromise = setPersistence(cachedAuth, browserLocalPersistence).catch(() => {});
+  }
+  return cachedAuth;
+}
+
+export function getCachedAuthUser(): AuthUserSummary | null {
+  try {
+    const raw = localStorage.getItem(AUTH_CACHE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AuthUserSummary>;
+    if (typeof parsed.uid === 'string' && parsed.uid) {
+      return {
+        uid: parsed.uid,
+        email: typeof parsed.email === 'string' ? parsed.email : '',
+        displayName: typeof parsed.displayName === 'string' ? parsed.displayName : '',
+        photoURL: typeof parsed.photoURL === 'string' ? parsed.photoURL : '',
+      };
+    }
+  } catch {
+    // Ignore invalid cache
+  }
+  return null;
+}
+
+export function saveCachedAuthUser(user: User): AuthUserSummary {
+  const summary: AuthUserSummary = {
+    uid: user.uid,
+    email: user.email || '',
+    displayName: user.displayName || '',
+    photoURL: user.photoURL || '',
+  };
+  try {
+    localStorage.setItem(AUTH_CACHE_STORAGE_KEY, JSON.stringify(summary));
+  } catch {
+    // Ignore quota errors
+  }
+  return summary;
+}
+
+export function clearCachedAuthUser(): void {
+  try {
+    localStorage.removeItem(AUTH_CACHE_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export function subscribeAuthState(onChange: (user: User | null) => void): () => void {
+  const auth = getFirebaseAuth();
+  return onAuthStateChanged(auth, (user) => {
+    if (!user) {
+      clearAllDriveOAuthTokens();
+    }
+    onChange(user);
+  });
+}
+
+export async function signInWithGoogle(): Promise<User> {
+  const auth = getFirebaseAuth();
+  if (persistencePromise) {
+    await persistencePromise;
+  }
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  const cred = await signInWithPopup(auth, provider);
+  return cred.user;
+}
+
+export async function signInWithEmail(email: string, password: string): Promise<User> {
+  const auth = getFirebaseAuth();
+  if (persistencePromise) {
+    await persistencePromise;
+  }
+  const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+  return cred.user;
+}
+
+export async function registerWithEmail(email: string, password: string): Promise<User> {
+  const auth = getFirebaseAuth();
+  if (persistencePromise) {
+    await persistencePromise;
+  }
+  const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  return cred.user;
+}
+
+export async function resetPasswordWithEmail(email: string): Promise<void> {
+  const auth = getFirebaseAuth();
+  await sendPasswordResetEmail(auth, email.trim());
+}
+
+export async function signOutFirebase(): Promise<void> {
+  const auth = getFirebaseAuth();
+  clearCachedAuthUser();
+  clearAllDriveOAuthTokens();
+  if (cachedDriveOAuthAuth) {
+    await signOut(cachedDriveOAuthAuth).catch(() => {});
+  }
+  await signOut(auth);
+}
+
+export async function getCurrentIdToken(forceRefresh = false): Promise<string | null> {
+  const auth = getFirebaseAuth();
+  const user = auth.currentUser;
+  if (!user) return null;
+  return user.getIdToken(forceRefresh);
+}
+
+export async function authorizedFetch(
+  input: RequestInfo | URL,
+  init: RequestInit & { driveOAuthToken?: string | null } = {}
+): Promise<Response> {
+  const { driveOAuthToken, ...fetchInit } = init;
+  const headers = new Headers(fetchInit.headers);
+  headers.set('X-Requested-With', 'DualDrive');
+  const token = await getCurrentIdToken();
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  if (driveOAuthToken && !headers.has('X-Drive-OAuth-Token')) {
+    headers.set('X-Drive-OAuth-Token', driveOAuthToken);
+  }
+  return fetch(input, {
+    ...fetchInit,
+    headers,
+    credentials: 'same-origin',
+  });
+}
+
+export function translateAuthError(err: unknown): { code: string; message: string } {
+  const maybe = err as { code?: string; message?: string };
+  const code = maybe?.code || '';
+  if (code === 'auth/popup-closed-by-user') {
+    return { code, message: 'Okno logowania Google zostało zamknięte przed zakończeniem.' };
+  }
+  if (code === 'auth/popup-blocked') {
+    return {
+      code,
+      message: 'Przeglądarka zablokowała okno logowania Google. Zezwól na wyskakujące okna dla tej strony.',
+    };
+  }
+  if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
+    return {
+      code,
+      message: 'Nieprawidłowy adres e-mail lub hasło.',
+    };
+  }
+  if (code === 'auth/email-already-in-use') {
+    return {
+      code,
+      message: 'Konto z tym adresem e-mail już istnieje. Przełącz na zakładkę „Logowanie”.',
+    };
+  }
+  if (code === 'auth/weak-password') {
+    return {
+      code,
+      message: 'Hasło jest zbyt słabe — wpisz co najmniej 6 znaków.',
+    };
+  }
+  if (code === 'auth/invalid-email') {
+    return {
+      code,
+      message: 'Podaj prawidłowy adres e-mail.',
+    };
+  }
+  if (code === 'auth/too-many-requests') {
+    return {
+      code,
+      message: 'Zbyt wiele prób logowania. Odczekaj chwilę lub zresetuj hasło.',
+    };
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return {
+      code,
+      message:
+        'Ta metoda logowania nie jest jeszcze włączona w projekcie Firebase (Authentication → Sign-in method).',
+    };
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return {
+      code,
+      message:
+        'Ta domena nie znajduje się na liście autoryzowanych domen w Firebase Authentication.',
+    };
+  }
+  if (code === 'auth/network-request-failed') {
+    return {
+      code,
+      message: 'Błąd połączenia sieciowego podczas logowania do Firebase.',
+    };
+  }
+  return {
+    code,
+    message: maybe?.message || 'Nie udało się zalogować przez Firebase Authentication.',
+  };
+}
+
+export function getRealtimeDb(customUrl?: string): { db: Database; url: string } {
+  const targetUrl = (customUrl ?? getSavedRtdbUrl()).trim().replace(/\/+$/, '');
+  const existingDb = dbCache.get(targetUrl);
+  if (existingDb) {
+    return { db: existingDb, url: targetUrl };
+  }
+
+  const app = getOrCreateFirebaseApp();
+  const db = getDatabase(app, targetUrl);
+  dbCache.set(targetUrl, db);
+  return { db, url: targetUrl };
+}
+
+function normalizeAdditionalFolders(raw: unknown) {
+  if (!Array.isArray(raw)) return undefined;
+  const list = raw
+    .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
+    .map((f, i) => ({
+      id: typeof f.id === 'string' && f.id ? f.id : `lf-${i + 1}`,
+      name: typeof f.name === 'string' ? f.name : 'Folder',
+      folderId: typeof f.folderId === 'string' ? f.folderId : '',
+    }))
+    .filter((f) => f.folderId.trim().length > 0);
+  return list.length > 0 ? list : undefined;
+}
+
+function normalizeAccountsSnapshot(val: unknown): DriveAccountConfig[] {
+  if (!val) return [];
+  const rawList = Array.isArray(val) ? val : Object.values(val as Record<string, unknown>);
+  return rawList
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item, idx) => {
+      const additionalFolders = normalizeAdditionalFolders(item.additionalFolders);
+      return {
+        id: typeof item.id === 'string' && item.id ? item.id : `acc-${idx + 1}`,
+        name: typeof item.name === 'string' ? item.name : `Konto ${idx + 1}`,
+        email: typeof item.email === 'string' ? item.email : '',
+        folderId: typeof item.folderId === 'string' ? item.folderId : '',
+        pathLabel: typeof item.pathLabel === 'string' ? item.pathLabel : '',
+        quotaLimitGb:
+          typeof item.quotaLimitGb === 'number' &&
+          Number.isFinite(item.quotaLimitGb) &&
+          item.quotaLimitGb > 0
+            ? item.quotaLimitGb
+            : 15,
+        extraUsedGb:
+          typeof item.extraUsedGb === 'number' &&
+          Number.isFinite(item.extraUsedGb) &&
+          item.extraUsedGb > 0
+            ? item.extraUsedGb
+            : 0,
+        ...(additionalFolders ? { additionalFolders } : {}),
+      };
+    })
+    .filter((a) => a.folderId || a.email || a.pathLabel || a.name);
+}
+
+export function subscribeAccountsFromRtdb(
+  databaseUrl: string,
+  uid: string,
+  onData: (accounts: DriveAccountConfig[], existsInDb: boolean) => void,
+  onError: (message: string) => void
+): () => void {
+  try {
+    const { db } = getRealtimeDb(databaseUrl);
+    const accountsRef = ref(db, `dualdrive/users/${uid}/accounts`);
+    const unsubscribe = onValue(
+      accountsRef,
+      (snapshot) => {
+        const exists = snapshot.exists();
+        const normalized = normalizeAccountsSnapshot(snapshot.val());
+        onData(normalized, exists);
+      },
+      (err) => {
+        onError(translateRtdbError(err));
+      }
+    );
+    return unsubscribe;
+  } catch (err) {
+    onError(translateRtdbError(err));
+    return () => {};
+  }
+}
+
+export async function saveAccountsToRtdb(
+  uid: string,
+  accounts: DriveAccountConfig[],
+  databaseUrl?: string
+): Promise<void> {
+  const { db } = getRealtimeDb(databaseUrl);
+  const sanitized = accounts.map((acc) => {
+    const additionalFolders = Array.isArray(acc.additionalFolders)
+      ? acc.additionalFolders
+          .filter((f) => f && f.folderId && f.folderId.trim().length > 0)
+          .map((f) => ({
+            id: f.id,
+            name: f.name || 'Folder',
+            folderId: f.folderId.trim(),
+          }))
+      : [];
+    return {
+      id: acc.id,
+      name: acc.name,
+      email: acc.email || '',
+      folderId: acc.folderId || '',
+      pathLabel: acc.pathLabel || '',
+      quotaLimitGb:
+        typeof acc.quotaLimitGb === 'number' &&
+        Number.isFinite(acc.quotaLimitGb) &&
+        acc.quotaLimitGb > 0
+          ? acc.quotaLimitGb
+          : 15,
+      extraUsedGb:
+        typeof acc.extraUsedGb === 'number' &&
+        Number.isFinite(acc.extraUsedGb) &&
+        acc.extraUsedGb > 0
+          ? acc.extraUsedGb
+          : 0,
+      ...(additionalFolders.length > 0 ? { additionalFolders } : {}),
+    };
+  });
+  await set(ref(db, `dualdrive/users/${uid}/accounts`), sanitized);
+  await set(ref(db, `dualdrive/users/${uid}/updatedAt`), Date.now());
+}
+
+export function subscribeSettingsFromRtdb(
+  databaseUrl: string,
+  uid: string,
+  onData: (settings: WorkspaceSettings) => void
+): () => void {
+  try {
+    const { db } = getRealtimeDb(databaseUrl);
+    const settingsRef = ref(db, `dualdrive/users/${uid}/settings`);
+    return onValue(
+      settingsRef,
+      (snapshot) => {
+        if (snapshot.exists() && typeof snapshot.val() === 'object' && snapshot.val() !== null) {
+          const raw = snapshot.val() as Record<string, unknown>;
+          onData({
+            workspaceMode: raw.workspaceMode === 'separate' ? 'separate' : 'merged',
+          });
+        }
+      },
+      () => {
+        // Ignore settings sync errors
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export async function saveSettingsToRtdb(
+  uid: string,
+  settings: WorkspaceSettings,
+  databaseUrl?: string
+): Promise<void> {
+  const { db } = getRealtimeDb(databaseUrl);
+  await set(ref(db, `dualdrive/users/${uid}/settings`), {
+    workspaceMode: settings.workspaceMode,
+  });
+}
+
+export function subscribeSelectionFromRtdb(
+  databaseUrl: string,
+  uid: string,
+  onData: (selection: { leftAccountId?: string; rightAccountId?: string }) => void
+): () => void {
+  try {
+    const { db } = getRealtimeDb(databaseUrl);
+    const selectionRef = ref(db, `dualdrive/users/${uid}/selection`);
+    return onValue(
+      selectionRef,
+      (snapshot) => {
+        if (snapshot.exists() && typeof snapshot.val() === 'object') {
+          onData(snapshot.val() as { leftAccountId?: string; rightAccountId?: string });
+        }
+      },
+      () => {
+        // Ignore selection sync error; accounts listener handles surface errors
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export async function saveSelectionToRtdb(
+  uid: string,
+  leftAccountId: string,
+  rightAccountId: string,
+  databaseUrl?: string
+): Promise<void> {
+  const { db } = getRealtimeDb(databaseUrl);
+  await set(ref(db, `dualdrive/users/${uid}/selection`), {
+    leftAccountId,
+    rightAccountId,
+  });
+}
+
+function normalizeFoldersSnapshot(val: unknown): SavedFolderRecord[] {
+  if (!val || typeof val !== 'object') return [];
+  const entries = Object.values(val as Record<string, unknown>);
+  return entries
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      id: typeof item.id === 'string' ? item.id : '',
+      name: typeof item.name === 'string' ? item.name : 'Folder',
+      parentId: typeof item.parentId === 'string' ? item.parentId : '',
+      accountId: typeof item.accountId === 'string' ? item.accountId : '',
+      pathLabel: typeof item.pathLabel === 'string' ? item.pathLabel : '',
+      ownerEmail: typeof item.ownerEmail === 'string' ? item.ownerEmail : '',
+      fileCount: typeof item.fileCount === 'number' && Number.isFinite(item.fileCount) ? item.fileCount : 0,
+      folderCount:
+        typeof item.folderCount === 'number' && Number.isFinite(item.folderCount)
+          ? item.folderCount
+          : 0,
+      totalBytes:
+        typeof item.totalBytes === 'number' && Number.isFinite(item.totalBytes)
+          ? item.totalBytes
+          : 0,
+      canUpload: typeof item.canUpload === 'boolean' ? item.canUpload : true,
+      updatedAt:
+        typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt)
+          ? item.updatedAt
+          : Date.now(),
+    }))
+    .filter((f) => Boolean(f.id))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export function subscribeFoldersFromRtdb(
+  databaseUrl: string,
+  uid: string,
+  onData: (folders: SavedFolderRecord[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  try {
+    const { db } = getRealtimeDb(databaseUrl);
+    const foldersRef = ref(db, `dualdrive/users/${uid}/folders`);
+    return onValue(
+      foldersRef,
+      (snapshot) => {
+        onData(normalizeFoldersSnapshot(snapshot.val()));
+      },
+      (err) => {
+        if (onError) onError(translateRtdbError(err));
+      }
+    );
+  } catch (err) {
+    if (onError) onError(translateRtdbError(err));
+    return () => {};
+  }
+}
+
+export async function upsertFolderInRtdb(
+  uid: string,
+  folder: SavedFolderRecord,
+  databaseUrl?: string
+): Promise<void> {
+  const { db } = getRealtimeDb(databaseUrl);
+  await set(ref(db, `dualdrive/users/${uid}/folders/${folder.id}`), {
+    id: folder.id,
+    name: folder.name,
+    parentId: folder.parentId || '',
+    accountId: folder.accountId || '',
+    pathLabel: folder.pathLabel || '',
+    ownerEmail: folder.ownerEmail || '',
+    fileCount: folder.fileCount,
+    folderCount: folder.folderCount,
+    totalBytes: folder.totalBytes,
+    canUpload: Boolean(folder.canUpload),
+    updatedAt: folder.updatedAt || Date.now(),
+  });
+}
+
+export async function removeFolderFromRtdb(
+  uid: string,
+  folderId: string,
+  databaseUrl?: string
+): Promise<void> {
+  const { db } = getRealtimeDb(databaseUrl);
+  await remove(ref(db, `dualdrive/users/${uid}/folders/${folderId}`));
+}
+
+export async function testRtdbConnection(
+  databaseUrl: string,
+  uid: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const { db } = getRealtimeDb(databaseUrl);
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('TIMEOUT')), 6000)
+    );
+    await Promise.race([get(ref(db, `dualdrive/users/${uid}/accounts`)), timeoutPromise]);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: translateRtdbError(err) };
+  }
+}
+
+export function translateRtdbError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
+  if (lower.includes('permission_denied') || lower.includes('permission denied')) {
+    return 'Brak uprawnień (PERMISSION_DENIED) — włącz reguły dla zalogowanego użytkownika w Firebase Console → Realtime Database → Reguły.';
+  }
+  if (lower === 'timeout') {
+    return 'Przekroczono czas oczekiwania — sprawdź, czy Realtime Database została utworzona w regionie Europe West lub US.';
+  }
+  if (lower.includes('fatal') || lower.includes('database url')) {
+    return 'Nieprawidłowy adres Realtime Database URL.';
+  }
+  return `Błąd Firebase RTDB: ${msg}`;
+}
+
+export function encodeEmailForRtdbKey(email: string): string {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return '';
+  try {
+    const bytes = new TextEncoder().encode(normalized);
+    let binary = '';
+    for (const b of bytes) {
+      binary += String.fromCharCode(b);
+    }
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  } catch {
+    return encodeURIComponent(normalized).replace(/\./g, '%2E');
+  }
+}
+
+export function subscribeSharedWithMeFromRtdb(
+  databaseUrl: string,
+  recipientEmail: string,
+  onData: (items: DriveFile[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  const recipientKey = encodeEmailForRtdbKey(recipientEmail);
+  if (!recipientKey) {
+    onData([]);
+    return () => {};
+  }
+  try {
+    const { db } = getRealtimeDb(databaseUrl);
+    const sharedRef = ref(db, `dualdrive/sharesByRecipient/${recipientKey}`);
+    return onValue(
+      sharedRef,
+      (snapshot) => {
+        const val = snapshot.val();
+        if (!val || typeof val !== 'object') {
+          onData([]);
+          return;
+        }
+        const rows = Object.values(val as Record<string, unknown>)
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item): DriveFile => {
+            const id = typeof item.id === 'string' ? item.id : '';
+            return {
+              id,
+              name: typeof item.name === 'string' ? item.name : 'Plik',
+              mimeType:
+                typeof item.mimeType === 'string'
+                  ? item.mimeType
+                  : 'application/octet-stream',
+              size: typeof item.size === 'string' ? item.size : undefined,
+              modifiedTime:
+                typeof item.modifiedTime === 'string' ? item.modifiedTime : undefined,
+              webViewLink: typeof item.webViewLink === 'string' ? item.webViewLink : undefined,
+              parents: typeof item.parentId === 'string' && item.parentId ? [item.parentId] : undefined,
+              sourceAccountId:
+                typeof item.sourceAccountId === 'string' ? item.sourceAccountId : undefined,
+              sourceAccountName:
+                typeof item.sourceAccountName === 'string' ? item.sourceAccountName : undefined,
+              sharedByEmail:
+                typeof item.sharedByEmail === 'string' ? item.sharedByEmail : undefined,
+              sharedByName:
+                typeof item.sharedByName === 'string' ? item.sharedByName : undefined,
+              sharedRole: item.role === 'writer' ? 'writer' : 'reader',
+              sharedAt:
+                typeof item.sharedAt === 'number' && Number.isFinite(item.sharedAt)
+                  ? item.sharedAt
+                  : 0,
+            };
+          })
+          .filter((f) => Boolean(f.id))
+          .sort((a, b) => (b.sharedAt || 0) - (a.sharedAt || 0));
+        onData(rows);
+      },
+      (err) => {
+        if (onError) onError(translateRtdbError(err));
+      }
+    );
+  } catch (err) {
+    if (onError) onError(translateRtdbError(err));
+    return () => {};
+  }
+}
+
+export async function saveShareToRtdb(
+  ownerUid: string,
+  ownerEmail: string,
+  ownerName: string,
+  recipientEmail: string,
+  role: 'reader' | 'writer',
+  file: DriveFile,
+  databaseUrl?: string
+): Promise<void> {
+  const cleanRecipient = recipientEmail.trim().toLowerCase();
+  const recipientKey = encodeEmailForRtdbKey(cleanRecipient);
+  if (!recipientKey || !file.id) {
+    throw new Error('Wymagany jest prawidłowy adres e-mail odbiorcy.');
+  }
+  const { db } = getRealtimeDb(databaseUrl);
+  const record: SharedItemRecord = {
+    id: file.id,
+    name: file.name,
+    mimeType: file.mimeType,
+    ...(file.size ? { size: file.size } : {}),
+    ...(file.modifiedTime ? { modifiedTime: file.modifiedTime } : {}),
+    ...(file.webViewLink ? { webViewLink: file.webViewLink } : {}),
+    ...(file.sourceAccountId ? { sourceAccountId: file.sourceAccountId } : {}),
+    ...(file.sourceAccountName ? { sourceAccountName: file.sourceAccountName } : {}),
+    ...(file.parents?.[0] ? { parentId: file.parents[0] } : {}),
+    ownerUid,
+    sharedByEmail: ownerEmail,
+    ...(ownerName ? { sharedByName: ownerName } : {}),
+    recipientEmail: cleanRecipient,
+    role,
+    sharedAt: Date.now(),
+  };
+
+  await set(ref(db, `dualdrive/sharesByRecipient/${recipientKey}/${file.id}`), record);
+  await set(ref(db, `dualdrive/sharesByOwner/${ownerUid}/${recipientKey}_${file.id}`), record);
+}
+
+export async function removeShareFromRtdb(
+  recipientEmail: string,
+  fileId: string,
+  ownerUid?: string,
+  databaseUrl?: string
+): Promise<void> {
+  const recipientKey = encodeEmailForRtdbKey(recipientEmail);
+  if (!recipientKey || !fileId) return;
+  const { db } = getRealtimeDb(databaseUrl);
+  await remove(ref(db, `dualdrive/sharesByRecipient/${recipientKey}/${fileId}`));
+  if (ownerUid) {
+    await remove(ref(db, `dualdrive/sharesByOwner/${ownerUid}/${recipientKey}_${fileId}`));
+  }
+}

@@ -1,0 +1,681 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Loader2,
+  Maximize2,
+  Minus,
+  Plus,
+  Printer,
+  Search,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import type { DriveFile } from '../types/drive';
+import {
+  downloadAuthorizedFile,
+  getCachedThumbnailUrlForFile,
+  preloadAuthorizedMediaUrl,
+  useAuthorizedMediaUrl,
+} from '../utils/authorizedMedia';
+import {
+  formatBytes,
+  formatDate,
+  getFileIconMeta,
+  isBrowserNativeImage,
+  isPreviewableImage,
+} from '../utils/formatters';
+
+const AUTO_LOAD_ORIGINAL_MAX_BYTES = 15 * 1024 * 1024; // 15 MB
+
+interface PreviewModalProps {
+  file: DriveFile;
+  hasPrev: boolean;
+  hasNext: boolean;
+  prevFileId?: string | null;
+  nextFileId?: string | null;
+  currentIndex: number;
+  totalCount: number;
+  onPrev: () => void;
+  onNext: () => void;
+  onClose: () => void;
+}
+
+export function PreviewModal({
+  file,
+  hasPrev,
+  hasNext,
+  prevFileId,
+  nextFileId,
+  currentIndex,
+  totalCount,
+  onPrev,
+  onNext,
+  onClose,
+}: PreviewModalProps) {
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+  const [openMenu, setOpenMenu] = useState<'file' | 'view' | null>(null);
+  const [forceLoadOriginal, setForceLoadOriginal] = useState(false);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const dragStartRef = useRef<{
+    mouseX: number;
+    mouseY: number;
+    panX: number;
+    panY: number;
+  } | null>(null);
+  const touchGestureRef = useRef<{
+    startX: number;
+    startY: number;
+    panX: number;
+    panY: number;
+    mode: 'pan' | 'swipe';
+    lastTapAt: number;
+  } | null>(null);
+
+  const [fullImgFailed, setFullImgFailed] = useState(false);
+
+  const isImg = isPreviewableImage(file.mimeType);
+  const isNativeImg = isBrowserNativeImage(file.mimeType, file.name);
+  const numericSize = Number(file.size) || 0;
+  const isLargeOriginal =
+    isImg && isNativeImg && numericSize > AUTO_LOAD_ORIGINAL_MAX_BYTES;
+  const shouldLoadOriginal =
+    !isImg || (isNativeImg && (!isLargeOriginal || forceLoadOriginal || zoom > 1.1));
+
+  const { Icon: FileTypeIcon, colorClass } = getFileIconMeta(file.mimeType);
+  const fastThumbUrl = isImg
+    ? `/api/drive/thumbnail/${encodeURIComponent(file.id)}?size=2048`
+    : null;
+  // Raw HEIC/HEIF/RAW bytes cannot be decoded by desktop <img>; keep Google's s2048 preview
+  const fullPreviewUrl =
+    isImg && (!isNativeImg || !shouldLoadOriginal)
+      ? null
+      : `/api/drive/preview/${encodeURIComponent(file.id)}`;
+  const downloadUrl = `/api/drive/preview/${encodeURIComponent(file.id)}?download=1`;
+
+  const cachedStage0 = isImg ? getCachedThumbnailUrlForFile(file.id) : null;
+  const fastMedia = useAuthorizedMediaUrl(fastThumbUrl);
+  const fullMedia = useAuthorizedMediaUrl(fullPreviewUrl, {
+    delayMs: isImg && !forceLoadOriginal && zoom <= 1 ? 180 : 0,
+  });
+
+  const fastLoaded = Boolean(fastMedia.objectUrl) || Boolean(cachedStage0);
+  const fastError = fastMedia.error;
+  const fullLoaded = Boolean(fullMedia.objectUrl);
+  const fullError = fullMedia.error;
+
+  // Prefetch adjacent photo high-res thumbnails once current fast preview is ready
+  useEffect(() => {
+    if (!isImg || !fastLoaded) return;
+    if (nextFileId) {
+      preloadAuthorizedMediaUrl(
+        `/api/drive/thumbnail/${encodeURIComponent(nextFileId)}?size=2048`
+      );
+    }
+    if (prevFileId) {
+      preloadAuthorizedMediaUrl(
+        `/api/drive/thumbnail/${encodeURIComponent(prevFileId)}?size=2048`
+      );
+    }
+  }, [isImg, fastLoaded, nextFileId, prevFileId]);
+
+  // Lock background page scroll while lightbox is open
+  useEffect(() => {
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevBodyOverflow;
+      document.documentElement.style.overflow = prevHtmlOverflow;
+    };
+  }, []);
+
+  useEffect(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setIsDragging(false);
+    setFullImgFailed(false);
+    setForceLoadOriginal(false);
+    setOpenMenu(null);
+  }, [file.id]);
+
+  // Global mouse move / up listeners for smooth dragging
+  useEffect(() => {
+    if (!isDragging) return;
+    const onMouseMove = (e: MouseEvent) => {
+      if (!dragStartRef.current) return;
+      const dx = e.clientX - dragStartRef.current.mouseX;
+      const dy = e.clientY - dragStartRef.current.mouseY;
+      setPan({
+        x: dragStartRef.current.panX + dx,
+        y: dragStartRef.current.panY + dy,
+      });
+    };
+    const onMouseUp = () => {
+      setIsDragging(false);
+      dragStartRef.current = null;
+    };
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+  }, [isDragging]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (openMenu) {
+          setOpenMenu(null);
+        } else {
+          onClose();
+        }
+      } else if (e.key === 'ArrowLeft' && hasPrev) {
+        onPrev();
+      } else if (e.key === 'ArrowRight' && hasNext) {
+        onNext();
+      } else if ((e.key === '+' || e.key === '=') && isImg) {
+        setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))));
+      } else if (e.key === '-' && isImg) {
+        setZoom((z) => {
+          const next = Math.max(0.5, Number((z - 0.25).toFixed(2)));
+          if (next <= 1) setPan({ x: 0, y: 0 });
+          return next;
+        });
+      } else if (e.key === '0' && isImg) {
+        setZoom(1);
+        setPan({ x: 0, y: 0 });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose, onPrev, onNext, hasPrev, hasNext, isImg, openMenu]);
+
+  useEffect(() => {
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (
+        menuContainerRef.current &&
+        !menuContainerRef.current.contains(e.target as Node)
+      ) {
+        setOpenMenu(null);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, []);
+
+  const handlePrint = useCallback(() => {
+    setOpenMenu(null);
+    const printableSrc = fullMedia.objectUrl || fastMedia.objectUrl;
+    if (!printableSrc) return;
+
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+
+    if (isImg) {
+      iframe.srcdoc = `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;"><img src="${printableSrc}" style="max-width:100%;max-height:100vh;object-fit:contain;" onload="window.focus();window.print();" /></body></html>`;
+      document.body.appendChild(iframe);
+      setTimeout(() => {
+        if (document.body.contains(iframe)) document.body.removeChild(iframe);
+      }, 60000);
+    } else {
+      iframe.src = printableSrc;
+      iframe.onload = () => {
+        try {
+          iframe.contentWindow?.focus();
+          iframe.contentWindow?.print();
+        } catch {
+          window.print();
+        }
+      };
+      document.body.appendChild(iframe);
+      setTimeout(() => {
+        if (document.body.contains(iframe)) document.body.removeChild(iframe);
+      }, 60000);
+    }
+  }, [isImg, fullMedia.objectUrl, fastMedia.objectUrl]);
+
+  const hasPreviewError = isImg
+    ? !fullPreviewUrl
+      ? fastError && !cachedStage0
+      : fastError && fullError && !cachedStage0
+    : fullError;
+
+  const showInitialSpinner = isImg
+    ? !fastLoaded && !fullLoaded && !hasPreviewError
+    : !fullLoaded && !fullError;
+
+  const activeImageSrc =
+    (!fullImgFailed && fullMedia.objectUrl) || fastMedia.objectUrl || cachedStage0;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex h-[100dvh] flex-col overflow-hidden overscroll-contain bg-black/92 backdrop-blur-[2px]"
+      role="dialog"
+      aria-modal="true"
+    >
+      {/* Top Google Drive-style Header + Floating Toolbar (respects iPhone notch/Dynamic Island) */}
+      <div
+        className="relative z-20 px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] sm:px-4"
+        ref={menuContainerRef}
+      >
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+            <button
+              type="button"
+              onClick={onClose}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white/10 text-slate-200 transition-colors hover:bg-white/20 hover:text-white"
+              aria-label="Zamknij podgląd"
+              title="Zamknij (Esc)"
+            >
+              <X className="h-4 w-4" />
+            </button>
+
+            <FileTypeIcon className={`h-5 w-5 shrink-0 ${colorClass}`} />
+
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h3 className="truncate text-sm font-medium text-slate-100">{file.name}</h3>
+                {isImg && isNativeImg && fastLoaded && !fullLoaded && !fullError && (
+                  shouldLoadOriginal ? (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-300 whitespace-nowrap shrink-0">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      {fullMedia.progress !== null
+                        ? `Oryginał ${fullMedia.progress}%`
+                        : 'Oryginał...'}
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setForceLoadOriginal(true)}
+                      className="inline-flex items-center gap-1 rounded-full bg-white/15 px-2 py-0.5 text-[11px] font-medium text-blue-200 hover:bg-white/25 whitespace-nowrap shrink-0"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      Oryginał ({formatBytes(file.size)})
+                    </button>
+                  )
+                )}
+              </div>
+
+              <div className="relative mt-0.5 flex items-center gap-2 sm:gap-3 text-xs text-slate-300">
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setOpenMenu((m) => (m === 'file' ? null : 'file'))}
+                    className={`rounded px-1.5 py-0.5 transition-colors hover:bg-white/10 ${
+                      openMenu === 'file' ? 'bg-white/15 text-white' : ''
+                    }`}
+                  >
+                    Plik
+                  </button>
+                  {openMenu === 'file' && (
+                    <div className="absolute left-0 top-full z-40 mt-1 w-48 rounded-lg border border-slate-700 bg-[#1E1F22] py-1.5 text-xs text-slate-200 shadow-2xl">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          void downloadAuthorizedFile(downloadUrl, file.name);
+                        }}
+                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10"
+                      >
+                        <Download className="h-3.5 w-3.5 text-slate-400" />
+                        Pobierz
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handlePrint}
+                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10"
+                      >
+                        <Printer className="h-3.5 w-3.5 text-slate-400" />
+                        Drukuj
+                      </button>
+                      <div className="my-1 border-t border-slate-700/70" />
+                      <button
+                        type="button"
+                        onClick={onClose}
+                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10"
+                      >
+                        <X className="h-3.5 w-3.5 text-slate-400" />
+                        Zamknij podgląd
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setOpenMenu((m) => (m === 'view' ? null : 'view'))}
+                    className={`rounded px-1.5 py-0.5 transition-colors hover:bg-white/10 ${
+                      openMenu === 'view' ? 'bg-white/15 text-white' : ''
+                    }`}
+                  >
+                    Wyświetlanie
+                  </button>
+                  {openMenu === 'view' && (
+                    <div className="absolute left-0 top-full z-40 mt-1 w-52 rounded-lg border border-slate-700 bg-[#1E1F22] py-1.5 text-xs text-slate-200 shadow-2xl">
+                      <button
+                        type="button"
+                        disabled={!isImg}
+                        onClick={() => {
+                          setZoom(1);
+                          setPan({ x: 0, y: 0 });
+                          setOpenMenu(null);
+                        }}
+                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10 disabled:opacity-40"
+                      >
+                        <Maximize2 className="h-3.5 w-3.5 text-slate-400" />
+                        Dopasuj (100%)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!isImg}
+                        onClick={() => {
+                          setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))));
+                          setOpenMenu(null);
+                        }}
+                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10 disabled:opacity-40"
+                      >
+                        <Plus className="h-3.5 w-3.5 text-slate-400" />
+                        Powiększ
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!isImg}
+                        onClick={() => {
+                          setZoom((z) => {
+                            const next = Math.max(0.5, Number((z - 0.25).toFixed(2)));
+                            if (next <= 1) setPan({ x: 0, y: 0 });
+                            return next;
+                          });
+                          setOpenMenu(null);
+                        }}
+                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10 disabled:opacity-40"
+                      >
+                        <Minus className="h-3.5 w-3.5 text-slate-400" />
+                        Pomniejsz
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <span className="hidden sm:inline text-slate-500" aria-hidden="true">
+                  ·
+                </span>
+                <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                  {formatBytes(file.size)}
+                </span>
+                <span className="hidden md:inline text-slate-500" aria-hidden="true">
+                  ·
+                </span>
+                <span className="hidden md:inline font-mono text-[11px] tabular-nums text-slate-400">
+                  {formatDate(file.modifiedTime)}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {totalCount > 1 && currentIndex >= 0 && (
+            <span className="font-mono text-xs tabular-nums text-slate-400 whitespace-nowrap shrink-0">
+              {currentIndex + 1} / {totalCount}
+            </span>
+          )}
+        </div>
+
+        {/* Floating Action Capsule */}
+        <div className="mt-2 flex items-center gap-2 overflow-x-auto no-scrollbar">
+          <div className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-[#1E1F22]/95 px-2.5 py-1 shadow-lg">
+            <button
+              type="button"
+              onClick={() => void downloadAuthorizedFile(downloadUrl, file.name)}
+              title="Pobierz"
+              aria-label="Pobierz"
+              className="flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              <Download className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={handlePrint}
+              title="Drukuj"
+              aria-label="Drukuj"
+              className="hidden sm:flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              <Printer className="h-4 w-4" />
+            </button>
+
+            {isImg && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setZoom(1);
+                    setPan({ x: 0, y: 0 });
+                  }}
+                  title="Dopasuj do ekranu (100%)"
+                  aria-label="Dopasuj do ekranu"
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition-colors hover:bg-white/10 hover:text-white"
+                >
+                  <Maximize2 className="h-4 w-4" />
+                </button>
+
+                <div className="mx-1 h-4 w-px bg-white/10" aria-hidden="true" />
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setZoom((z) => {
+                      const next = Math.max(0.5, Number((z - 0.25).toFixed(2)));
+                      if (next <= 1) setPan({ x: 0, y: 0 });
+                      return next;
+                    })
+                  }
+                  title="Pomniejsz (-)"
+                  aria-label="Pomniejsz"
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition-colors hover:bg-white/10 hover:text-white"
+                >
+                  <Minus className="h-4 w-4" />
+                </button>
+
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 font-mono text-xs tabular-nums text-slate-200"
+                  title="Aktualne powiększenie (użyj kółka myszy lub przeciągnij)"
+                >
+                  <Search className="h-3.5 w-3.5 text-slate-400" />
+                  {Math.round(zoom * 100)}%
+                </span>
+
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))}
+                  title="Powiększ (+)"
+                  aria-label="Powiększ"
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition-colors hover:bg-white/10 hover:text-white"
+                >
+                  <Plus className="h-4 w-4" />
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Center Viewport with Wheel Zoom + Mouse/Touch Pan + Mobile Swipe */}
+      <div
+        className="relative flex flex-1 items-center justify-center overflow-hidden px-2 pb-[max(1rem,env(safe-area-inset-bottom))] pt-2 sm:px-14"
+        onWheel={(e) => {
+          if (!isImg) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const delta = e.deltaY < 0 ? 0.2 : -0.2;
+          setZoom((z) => {
+            const next = Math.max(0.5, Math.min(4, Number((z + delta).toFixed(2))));
+            if (next <= 1) setPan({ x: 0, y: 0 });
+            return next;
+          });
+        }}
+      >
+        <button
+          type="button"
+          disabled={!hasPrev}
+          onClick={onPrev}
+          title="Poprzedni plik (←)"
+          aria-label="Poprzedni plik"
+          className="fixed left-2 sm:left-4 top-1/2 z-30 flex h-9 w-9 sm:h-11 sm:w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#1E1F22]/75 sm:bg-[#1E1F22]/90 text-slate-100 shadow-xl transition-colors hover:bg-[#2E3036] hover:text-white disabled:pointer-events-none disabled:opacity-20"
+        >
+          <ChevronLeft className="h-5 w-5" />
+        </button>
+
+        <button
+          type="button"
+          disabled={!hasNext}
+          onClick={onNext}
+          title="Następny plik (→)"
+          aria-label="Następny plik"
+          className="fixed right-2 sm:right-4 top-1/2 z-30 flex h-9 w-9 sm:h-11 sm:w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#1E1F22]/75 sm:bg-[#1E1F22]/90 text-slate-100 shadow-xl transition-colors hover:bg-[#2E3036] hover:text-white disabled:pointer-events-none disabled:opacity-20"
+        >
+          <ChevronRight className="h-5 w-5" />
+        </button>
+
+        {showInitialSpinner && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+            <div className="flex items-center gap-2 rounded-md border border-slate-700 bg-[#1E1F22] px-4 py-2 text-xs text-slate-300">
+              <Loader2 className="h-4 w-4 animate-spin text-blue-400" />
+              Ładowanie podglądu...
+            </div>
+          </div>
+        )}
+
+        {hasPreviewError ? (
+          <div className="max-w-md rounded-lg border border-slate-800 bg-[#1E1F22] p-6 text-center">
+            <p className="text-sm font-medium text-slate-200">
+              Nie udało się wyświetlić podglądu w oknie
+            </p>
+            <p className="mt-1.5 text-xs text-slate-400">
+              Ten format pliku może wymagać bezpośredniego pobrania.
+            </p>
+            <button
+              type="button"
+              onClick={() => void downloadAuthorizedFile(downloadUrl, file.name)}
+              className="mt-4 inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Pobierz plik
+            </button>
+          </div>
+        ) : isImg && activeImageSrc ? (
+          <div
+            onMouseDown={(e) => {
+              if (e.button !== 0) return;
+              e.preventDefault();
+              setIsDragging(true);
+              dragStartRef.current = {
+                mouseX: e.clientX,
+                mouseY: e.clientY,
+                panX: pan.x,
+                panY: pan.y,
+              };
+            }}
+            onTouchStart={(e) => {
+              if (e.touches.length !== 1) return;
+              const touch = e.touches[0];
+              const now = Date.now();
+              const prevTap = touchGestureRef.current?.lastTapAt || 0;
+              if (now - prevTap < 280) {
+                if (zoom > 1) {
+                  setZoom(1);
+                  setPan({ x: 0, y: 0 });
+                } else {
+                  setZoom(2);
+                }
+                touchGestureRef.current = null;
+                return;
+              }
+              touchGestureRef.current = {
+                startX: touch.clientX,
+                startY: touch.clientY,
+                panX: pan.x,
+                panY: pan.y,
+                mode: zoom > 1.05 ? 'pan' : 'swipe',
+                lastTapAt: now,
+              };
+            }}
+            onTouchMove={(e) => {
+              if (!touchGestureRef.current || e.touches.length !== 1) return;
+              if (touchGestureRef.current.mode === 'pan') {
+                const touch = e.touches[0];
+                const dx = touch.clientX - touchGestureRef.current.startX;
+                const dy = touch.clientY - touchGestureRef.current.startY;
+                setPan({
+                  x: touchGestureRef.current.panX + dx,
+                  y: touchGestureRef.current.panY + dy,
+                });
+              }
+            }}
+            onTouchEnd={(e) => {
+              const gesture = touchGestureRef.current;
+              if (!gesture) return;
+              if (gesture.mode === 'swipe' && e.changedTouches.length === 1) {
+                const endTouch = e.changedTouches[0];
+                const dx = endTouch.clientX - gesture.startX;
+                const dy = endTouch.clientY - gesture.startY;
+                if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+                  if (dx < 0 && hasNext) {
+                    onNext();
+                  } else if (dx > 0 && hasPrev) {
+                    onPrev();
+                  }
+                }
+              }
+            }}
+            onDoubleClick={() => {
+              if (zoom > 1) {
+                setZoom(1);
+                setPan({ x: 0, y: 0 });
+              } else {
+                setZoom(2);
+              }
+            }}
+            className={`relative flex max-h-full max-w-full touch-none select-none items-center justify-center ${
+              isDragging ? 'cursor-grabbing' : 'cursor-grab'
+            }`}
+            style={{
+              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+              transformOrigin: 'center center',
+              transition: isDragging ? 'none' : 'transform 120ms ease-out',
+            }}
+          >
+            <img
+              src={activeImageSrc}
+              alt={file.name}
+              draggable={false}
+              onError={() => {
+                if (fullMedia.objectUrl && activeImageSrc === fullMedia.objectUrl && !fullImgFailed) {
+                  setFullImgFailed(true);
+                }
+              }}
+              className="max-h-[76dvh] max-w-[95vw] sm:max-h-[80dvh] sm:max-w-[84vw] select-none rounded object-contain shadow-2xl"
+            />
+          </div>
+        ) : fullMedia.objectUrl ? (
+          <iframe
+            src={fullMedia.objectUrl}
+            title={file.name}
+            className="h-full w-full max-w-5xl rounded border border-slate-800 bg-white shadow-2xl"
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+}

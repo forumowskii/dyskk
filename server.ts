@@ -1,0 +1,2215 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import { google } from 'googleapis';
+import type { drive_v3 } from 'googleapis';
+import http from 'http';
+import multer from 'multer';
+import path from 'path';
+import { Readable } from 'stream';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const DRIVE_ID_REGEX = /^(root|[a-zA-Z0-9_-]{3,128})$/;
+const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'dysk-googl';
+const FIREBASE_ISSUER = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
+const FIREBASE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+const SESSION_COOKIE_NAME = 'dualdrive_session';
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_SIGNING_KEY =
+  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+
+const jwtVerifierClient = new google.auth.OAuth2();
+let cachedFirebaseCerts: Record<string, string> | null = null;
+let cachedCertsExpiresAt = 0;
+
+interface AuthenticatedUser {
+  uid: string;
+  email: string;
+  name?: string;
+}
+
+const FOLDER_MIME = 'application/vnd.google-apps.folder';
+
+const GOOGLE_EXPORT_MAP: Record<string, { mimeType: string; extension: string }> = {
+  'application/vnd.google-apps.document': {
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    extension: '.docx',
+  },
+  'application/vnd.google-apps.spreadsheet': {
+    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    extension: '.xlsx',
+  },
+  'application/vnd.google-apps.presentation': {
+    mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    extension: '.pptx',
+  },
+  'application/vnd.google-apps.drawing': {
+    mimeType: 'image/png',
+    extension: '.png',
+  },
+};
+
+const SAFE_INLINE_MIME_PREFIXES = ['image/', 'video/', 'audio/'];
+const SAFE_INLINE_MIME_EXACT = new Set([
+  'application/pdf',
+  'text/plain',
+  'text/csv',
+  'application/json',
+]);
+
+interface ServiceAccountCreds {
+  client_email: string;
+  private_key: string;
+  project_id?: string;
+}
+
+type GoogleAuthClient = InstanceType<typeof google.auth.GoogleAuth>;
+
+let cachedDriveClient: drive_v3.Drive | null = null;
+let cachedAuthClient: GoogleAuthClient | null = null;
+let cachedCredsMeta: { clientEmail: string; projectId: string | null } | null = null;
+let cachedRawEnv: string | undefined = undefined;
+let cachedInitError: string | null = null;
+
+function parseServiceAccountCredentials(raw: string): ServiceAccountCreds {
+  const trimmed = raw.trim();
+  let jsonStr = trimmed;
+
+  if (!trimmed.startsWith('{')) {
+    try {
+      const decoded = Buffer.from(trimmed, 'base64').toString('utf8').trim();
+      if (decoded.startsWith('{')) {
+        jsonStr = decoded;
+      }
+    } catch {
+      // Fall through to JSON.parse error handling
+    }
+  }
+
+  const parsed = JSON.parse(jsonStr) as Partial<ServiceAccountCreds>;
+  if (!parsed.client_email || !parsed.private_key) {
+    throw new Error('GOOGLE_SERVICE_ACCOUNT_JSON must contain client_email and private_key.');
+  }
+
+  const normalizedKey = parsed.private_key.includes('\\n')
+    ? parsed.private_key.replace(/\\n/g, '\n')
+    : parsed.private_key;
+
+  return {
+    client_email: parsed.client_email,
+    private_key: normalizedKey,
+    project_id: parsed.project_id,
+  };
+}
+
+function getDriveClient(): {
+  drive: drive_v3.Drive | null;
+  auth: GoogleAuthClient | null;
+  clientEmail: string | null;
+  projectId: string | null;
+  error: string | null;
+} {
+  const raw = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+
+  if (!raw || !raw.trim()) {
+    cachedDriveClient = null;
+    cachedAuthClient = null;
+    cachedCredsMeta = null;
+    cachedRawEnv = undefined;
+    cachedInitError =
+      'Zmienna GOOGLE_SERVICE_ACCOUNT_JSON nie jest ustawiona. Dodaj klucz JSON konta usługi w sekretach serwera, aby się połączyć.';
+    return {
+      drive: null,
+      auth: null,
+      clientEmail: null,
+      projectId: null,
+      error: cachedInitError,
+    };
+  }
+
+  if (raw === cachedRawEnv && (cachedDriveClient || cachedInitError)) {
+    return {
+      drive: cachedDriveClient,
+      auth: cachedAuthClient,
+      clientEmail: cachedCredsMeta?.clientEmail ?? null,
+      projectId: cachedCredsMeta?.projectId ?? null,
+      error: cachedInitError,
+    };
+  }
+
+  cachedRawEnv = raw;
+  try {
+    const credentials = parseServiceAccountCredentials(raw);
+    const auth = new google.auth.GoogleAuth({
+      credentials,
+      scopes: ['https://www.googleapis.com/auth/drive'],
+    });
+    cachedAuthClient = auth;
+    cachedDriveClient = google.drive({ version: 'v3', auth });
+    cachedCredsMeta = {
+      clientEmail: credentials.client_email,
+      projectId: credentials.project_id ?? null,
+    };
+    cachedInitError = null;
+  } catch (err) {
+    cachedDriveClient = null;
+    cachedAuthClient = null;
+    cachedCredsMeta = null;
+    cachedInitError =
+      err instanceof Error
+        ? `Nieprawidłowy klucz GOOGLE_SERVICE_ACCOUNT_JSON: ${err.message}`
+        : 'Nieprawidłowy format JSON konta usługi.';
+  }
+
+  return {
+    drive: cachedDriveClient,
+    auth: cachedAuthClient,
+    clientEmail: cachedCredsMeta?.clientEmail ?? null,
+    projectId: cachedCredsMeta?.projectId ?? null,
+    error: cachedInitError,
+  };
+}
+
+function isValidDriveId(id: unknown): id is string {
+  return typeof id === 'string' && DRIVE_ID_REGEX.test(id);
+}
+
+function escapeDriveQueryString(input: string): string {
+  return input.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function isTrustedGoogleThumbnailUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host.endsWith('.googleusercontent.com') ||
+      host === 'googleusercontent.com' ||
+      host.endsWith('.google.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+interface CachedFileMeta {
+  name?: string;
+  mimeType: string;
+  size?: string;
+  thumbnailLink?: string;
+  expiresAt: number;
+}
+
+const FILE_META_CACHE_TTL_MS = 5 * 60 * 1000;
+const FILE_META_CACHE_MAX = 2500;
+const fileMetaCache = new Map<string, CachedFileMeta>();
+
+interface CachedThumbEntry {
+  buffer: Buffer;
+  contentType: string;
+  expiresAt: number;
+}
+
+const THUMB_BUFFER_CACHE_TTL_MS = 15 * 60 * 1000;
+const THUMB_BUFFER_CACHE_MAX = 300;
+const THUMB_BUFFER_MAX_BYTES = 2 * 1024 * 1024;
+const thumbBufferCache = new Map<string, CachedThumbEntry>();
+
+interface CachedPreviewEntry {
+  buffer: Buffer;
+  contentType: string;
+  fileName: string;
+  expiresAt: number;
+}
+
+const PREVIEW_CACHE_TTL_MS = 10 * 60 * 1000;
+const PREVIEW_CACHE_SINGLE_MAX_BYTES = 12 * 1024 * 1024;
+const PREVIEW_CACHE_TOTAL_MAX_BYTES = 64 * 1024 * 1024;
+const previewBufferCache = new Map<string, CachedPreviewEntry>();
+let previewBufferCacheBytes = 0;
+
+function getCachedPreviewBuffer(fileId: string): CachedPreviewEntry | null {
+  const entry = previewBufferCache.get(fileId);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    previewBufferCache.delete(fileId);
+    previewBufferCacheBytes = Math.max(0, previewBufferCacheBytes - entry.buffer.length);
+    return null;
+  }
+  previewBufferCache.delete(fileId);
+  previewBufferCache.set(fileId, entry);
+  return entry;
+}
+
+function setCachedPreviewBuffer(
+  fileId: string,
+  buffer: Buffer,
+  contentType: string,
+  fileName: string
+) {
+  if (buffer.length === 0 || buffer.length > PREVIEW_CACHE_SINGLE_MAX_BYTES) return;
+  const existing = previewBufferCache.get(fileId);
+  if (existing) {
+    previewBufferCache.delete(fileId);
+    previewBufferCacheBytes = Math.max(0, previewBufferCacheBytes - existing.buffer.length);
+  }
+  while (
+    previewBufferCacheBytes + buffer.length > PREVIEW_CACHE_TOTAL_MAX_BYTES &&
+    previewBufferCache.size > 0
+  ) {
+    const oldestKey = previewBufferCache.keys().next().value;
+    if (!oldestKey) break;
+    const removed = previewBufferCache.get(oldestKey);
+    previewBufferCache.delete(oldestKey);
+    if (removed) {
+      previewBufferCacheBytes = Math.max(0, previewBufferCacheBytes - removed.buffer.length);
+    }
+  }
+  previewBufferCache.set(fileId, {
+    buffer,
+    contentType,
+    fileName,
+    expiresAt: Date.now() + PREVIEW_CACHE_TTL_MS,
+  });
+  previewBufferCacheBytes += buffer.length;
+}
+
+let cachedGoogleAccessToken: { token: string; expiresAt: number } | null = null;
+
+async function getCachedGoogleAccessToken(auth: GoogleAuthClient): Promise<string | null> {
+  const now = Date.now();
+  if (cachedGoogleAccessToken && now < cachedGoogleAccessToken.expiresAt) {
+    return cachedGoogleAccessToken.token;
+  }
+  try {
+    const tokenRes = await auth.getAccessToken();
+    const token =
+      typeof tokenRes === 'string'
+        ? tokenRes
+        : (tokenRes as { token?: string | null } | null)?.token || null;
+    if (token) {
+      cachedGoogleAccessToken = {
+        token,
+        expiresAt: now + 45 * 60 * 1000,
+      };
+      return token;
+    }
+  } catch {
+    // Fall back to null
+  }
+  return null;
+}
+
+function getCachedThumbBuffer(key: string): CachedThumbEntry | null {
+  const entry = thumbBufferCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    thumbBufferCache.delete(key);
+    return null;
+  }
+  // LRU refresh
+  thumbBufferCache.delete(key);
+  thumbBufferCache.set(key, entry);
+  return entry;
+}
+
+function setCachedThumbBuffer(key: string, buffer: Buffer, contentType: string) {
+  if (buffer.length === 0 || buffer.length > THUMB_BUFFER_MAX_BYTES) return;
+  if (thumbBufferCache.size >= THUMB_BUFFER_CACHE_MAX) {
+    const oldestKey = thumbBufferCache.keys().next().value;
+    if (oldestKey) thumbBufferCache.delete(oldestKey);
+  }
+  thumbBufferCache.set(key, {
+    buffer,
+    contentType,
+    expiresAt: Date.now() + THUMB_BUFFER_CACHE_TTL_MS,
+  });
+}
+
+function cacheFileMetaList(
+  files: Array<{
+    id?: string | null;
+    name?: string | null;
+    mimeType?: string | null;
+    size?: string | null;
+    thumbnailLink?: string | null;
+  }>
+) {
+  const now = Date.now();
+  if (fileMetaCache.size > FILE_META_CACHE_MAX) {
+    fileMetaCache.clear();
+  }
+  for (const f of files) {
+    if (!f.id || !f.mimeType) continue;
+    fileMetaCache.set(f.id, {
+      name: f.name || undefined,
+      mimeType: f.mimeType,
+      size: f.size || undefined,
+      thumbnailLink: f.thumbnailLink || undefined,
+      expiresAt: now + FILE_META_CACHE_TTL_MS,
+    });
+  }
+}
+
+function getCachedFileMeta(fileId: string): CachedFileMeta | null {
+  const entry = fileMetaCache.get(fileId);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    fileMetaCache.delete(fileId);
+    return null;
+  }
+  return entry;
+}
+
+function resizeGoogleThumbnailUrl(rawUrl: string, targetSize: number): string {
+  const clamped = Math.max(120, Math.min(2400, Math.round(targetSize)));
+  if (/=s\d+(-[a-zA-Z0-9_-]+)?$/.test(rawUrl)) {
+    return rawUrl.replace(/=s\d+(-[a-zA-Z0-9_-]+)?$/, `=s${clamped}`);
+  }
+  return rawUrl;
+}
+
+function extractDriveErrorMessage(err: unknown): { status: number; message: string } {
+  if (err && typeof err === 'object') {
+    const maybeErr = err as {
+      code?: number | string;
+      status?: number;
+      message?: string;
+      response?: { status?: number; data?: unknown };
+    };
+    const rawStatus =
+      maybeErr.response?.status ||
+      maybeErr.status ||
+      (typeof maybeErr.code === 'number' ? maybeErr.code : 500);
+    const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+
+    let apiMessage = '';
+    const data = maybeErr.response?.data;
+    if (Buffer.isBuffer(data)) {
+      try {
+        const parsed = JSON.parse(data.toString('utf8')) as { error?: { message?: string } | string };
+        if (typeof parsed.error === 'string') apiMessage = parsed.error;
+        else if (parsed.error?.message) apiMessage = parsed.error.message;
+      } catch {
+        apiMessage = data.toString('utf8').slice(0, 300);
+      }
+    } else if (typeof data === 'string') {
+      try {
+        const parsed = JSON.parse(data) as { error?: { message?: string } | string };
+        if (typeof parsed.error === 'string') apiMessage = parsed.error;
+        else if (parsed.error?.message) apiMessage = parsed.error.message;
+      } catch {
+        apiMessage = data.slice(0, 300);
+      }
+    } else if (data && typeof data === 'object') {
+      const obj = data as { error?: { message?: string } | string; message?: string };
+      if (typeof obj.error === 'string') apiMessage = obj.error;
+      else if (obj.error?.message) apiMessage = obj.error.message;
+      else if (typeof obj.message === 'string') apiMessage = obj.message;
+    }
+
+    if (!apiMessage) {
+      apiMessage = maybeErr.message || 'Żądanie Google Drive API nie powiodło się.';
+    }
+    return { status, message: apiMessage };
+  }
+  return { status: 500, message: 'Nieoczekiwany błąd serwera.' };
+}
+
+function requireDrive(req: Request, res: Response, next: NextFunction) {
+  const client = getDriveClient();
+  if (!client.drive || !client.auth) {
+    res.status(503).json({
+      error: client.error || 'Klient Google Drive nie jest skonfigurowany.',
+      code: 'SERVICE_ACCOUNT_UNCONFIGURED',
+    });
+    return;
+  }
+  (req as Request & { drive: drive_v3.Drive; driveAuth: GoogleAuthClient }).drive = client.drive;
+  (req as Request & { drive: drive_v3.Drive; driveAuth: GoogleAuthClient }).driveAuth =
+    client.auth;
+  next();
+}
+
+function getDriveFromReq(req: Request): drive_v3.Drive {
+  return (req as Request & { drive: drive_v3.Drive }).drive;
+}
+
+function getAuthFromReq(req: Request): GoogleAuthClient {
+  return (req as Request & { driveAuth: GoogleAuthClient }).driveAuth;
+}
+
+function extractDriveOAuthToken(req: Request): string | null {
+  const raw = req.headers['x-drive-oauth-token'];
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length > 4096 || /[\s\r\n]/.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function getDriveClientForToken(oauthToken: string): drive_v3.Drive {
+  const oauth2Client = new google.auth.OAuth2();
+  oauth2Client.setCredentials({ access_token: oauthToken });
+  return google.drive({ version: 'v3', auth: oauth2Client });
+}
+
+function getWriteDriveForReq(req: Request): {
+  drive: drive_v3.Drive;
+  oauthToken: string | null;
+} {
+  const oauthToken = extractDriveOAuthToken(req);
+  if (oauthToken) {
+    return { drive: getDriveClientForToken(oauthToken), oauthToken };
+  }
+  return { drive: getDriveFromReq(req), oauthToken: null };
+}
+
+function isSafeInlineMime(mimeType: string): boolean {
+  const normalized = mimeType.toLowerCase().split(';')[0].trim();
+  if (normalized === 'image/svg+xml') {
+    return false;
+  }
+  if (SAFE_INLINE_MIME_EXACT.has(normalized)) {
+    return true;
+  }
+  return SAFE_INLINE_MIME_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
+function sanitizeFilenameForHeader(name: string): string {
+  return name.replace(/[\r\n"\\]/g, '_');
+}
+
+async function getFirebasePublicCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (cachedFirebaseCerts && now < cachedCertsExpiresAt) {
+    return cachedFirebaseCerts;
+  }
+
+  const resp = await fetch(FIREBASE_CERTS_URL);
+  if (!resp.ok) {
+    throw new Error('Nie udało się pobrać certyfikatów Firebase Auth.');
+  }
+
+  const cacheControl = resp.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSeconds = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+  const certs = (await resp.json()) as Record<string, string>;
+  cachedFirebaseCerts = certs;
+  cachedCertsExpiresAt = now + Math.max(60, maxAgeSeconds) * 1000;
+  return certs;
+}
+
+async function verifyFirebaseIdToken(idToken: string): Promise<AuthenticatedUser> {
+  const certs = await getFirebasePublicCerts();
+  const ticket = await jwtVerifierClient.verifySignedJwtWithCertsAsync(
+    idToken,
+    certs,
+    FIREBASE_PROJECT_ID,
+    [FIREBASE_ISSUER]
+  );
+  const payload = ticket.getPayload();
+  if (!payload?.sub) {
+    throw new Error('Token Firebase nie zawiera identyfikatora użytkownika.');
+  }
+  return {
+    uid: payload.sub,
+    email: typeof payload.email === 'string' ? payload.email : '',
+    name: typeof payload.name === 'string' ? payload.name : undefined,
+  };
+}
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  if (!cookieHeader) return {};
+  const result: Record<string, string> = {};
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+function signSessionToken(user: AuthenticatedUser): string {
+  const payloadObj = {
+    uid: user.uid,
+    email: user.email,
+    name: user.name || '',
+    exp: Date.now() + SESSION_TTL_MS,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', SESSION_SIGNING_KEY)
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+function verifySessionToken(token: string): AuthenticatedUser | null {
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const payloadB64 = token.slice(0, dotIdx);
+  const sigB64 = token.slice(dotIdx + 1);
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SIGNING_KEY)
+    .update(payloadB64)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sigB64);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+
+  try {
+    const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      uid?: string;
+      email?: string;
+      name?: string;
+      exp?: number;
+    };
+    if (!decoded.uid || typeof decoded.exp !== 'number' || decoded.exp < Date.now()) {
+      return null;
+    }
+    return {
+      uid: decoded.uid,
+      email: decoded.email || '',
+      name: decoded.name || undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const forwarded = req.headers['x-forwarded-proto'];
+  if (typeof forwarded === 'string' && forwarded.split(',')[0].trim() === 'https') {
+    return true;
+  }
+  return req.secure;
+}
+
+function setSessionCookieHeader(req: Request, res: Response, token: string, maxAgeSeconds: number) {
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSeconds}`,
+    'HttpOnly',
+  ];
+  if (https) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function hasValidCsrfGuard(req: Request): boolean {
+  if (req.headers['x-requested-with']) {
+    return true;
+  }
+  const origin = req.headers.origin;
+  const host = (req.headers['x-forwarded-host'] || req.headers.host) as string | undefined;
+  if (!origin || !host) {
+    return false;
+  }
+  try {
+    const originHost = new URL(origin).host;
+    return originHost === host.split(',')[0].trim();
+  } catch {
+    return false;
+  }
+}
+
+async function requireAuth(req: Request, res: Response, next: NextFunction) {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    const bearerToken = authHeader.slice(7).trim();
+    if (bearerToken) {
+      try {
+        const user = await verifyFirebaseIdToken(bearerToken);
+        (req as Request & { authUser?: AuthenticatedUser }).authUser = user;
+        next();
+        return;
+      } catch {
+        res.status(401).json({ error: 'Sesja wygasła lub token jest nieprawidłowy.' });
+        return;
+      }
+    }
+  }
+
+  const cookies = parseCookies(req.headers.cookie);
+  const sessionToken = cookies[SESSION_COOKIE_NAME];
+  if (sessionToken) {
+    const user = verifySessionToken(sessionToken);
+    if (user) {
+      const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase());
+      if (isMutation && !hasValidCsrfGuard(req)) {
+        res.status(403).json({ error: 'Brak prawidłowego nagłówka pochodzenia żądania.' });
+        return;
+      }
+      (req as Request & { authUser?: AuthenticatedUser }).authUser = user;
+      next();
+      return;
+    }
+  }
+
+  res.status(401).json({ error: 'Wymagane zalogowanie.' });
+}
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 150 * 1024 * 1024,
+  },
+});
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '1mb' }));
+
+  // Create HttpOnly session cookie from verified Firebase Auth ID token
+  app.post('/api/auth/session', async (req: Request, res: Response) => {
+    if (!hasValidCsrfGuard(req)) {
+      res.status(403).json({ error: 'Brak prawidłowego nagłówka pochodzenia żądania.' });
+      return;
+    }
+    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+    if (!idToken) {
+      res.status(400).json({ error: 'Brak tokenu logowania Firebase.' });
+      return;
+    }
+
+    try {
+      const user = await verifyFirebaseIdToken(idToken);
+      const sessionToken = signSessionToken(user);
+      setSessionCookieHeader(req, res, sessionToken, Math.floor(SESSION_TTL_MS / 1000));
+      res.json({ authenticated: true, user });
+    } catch {
+      res.status(401).json({ error: 'Nie udało się zweryfikować tokenu Firebase Auth.' });
+    }
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    if (!hasValidCsrfGuard(req)) {
+      res.status(403).json({ error: 'Brak prawidłowego nagłówka pochodzenia żądania.' });
+      return;
+    }
+    setSessionCookieHeader(req, res, '', 0);
+    res.json({ success: true });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: Request, res: Response) => {
+    const user = (req as Request & { authUser?: AuthenticatedUser }).authUser;
+    res.json({ authenticated: true, user });
+  });
+
+  // Protect all Google Drive backend routes behind authenticated user check
+  app.use('/api/drive', requireAuth);
+
+  // Health & Service Account Status (never exposes private_key or raw credentials)
+  app.get('/api/drive/status', async (_req: Request, res: Response) => {
+    const { drive, clientEmail, projectId, error } = getDriveClient();
+
+    if (!drive) {
+      res.json({
+        configured: false,
+        clientEmail: null,
+        projectId: null,
+        error,
+        quota: null,
+        user: null,
+      });
+      return;
+    }
+
+    try {
+      const aboutRes = await drive.about.get({
+        fields: 'user(displayName,emailAddress),storageQuota(limit,usage,usageInDrive,usageInDriveTrash)',
+      });
+      res.json({
+        configured: true,
+        clientEmail,
+        projectId,
+        error: null,
+        quota: aboutRes.data.storageQuota
+          ? {
+              limit: aboutRes.data.storageQuota.limit ?? null,
+              usage: aboutRes.data.storageQuota.usage ?? null,
+              usageInDrive: aboutRes.data.storageQuota.usageInDrive ?? null,
+              usageInDriveTrash: aboutRes.data.storageQuota.usageInDriveTrash ?? null,
+            }
+          : null,
+        user: aboutRes.data.user
+          ? {
+              displayName: aboutRes.data.user.displayName ?? null,
+              emailAddress: aboutRes.data.user.emailAddress ?? null,
+            }
+          : null,
+      });
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      res.json({
+        configured: false,
+        clientEmail,
+        projectId,
+        error: `Błąd uwierzytelniania: ${parsed.message}`,
+        quota: null,
+        user: null,
+      });
+    }
+  });
+
+  // Auto-detect shared folders and Shared Drives accessible to the Service Account
+  app.get('/api/drive/roots', requireDrive, async (req: Request, res: Response) => {
+    const drive = getDriveFromReq(req);
+    try {
+      const [foldersRes, sharedDrivesRes] = await Promise.all([
+        drive.files.list({
+          q: `mimeType = '${FOLDER_MIME}' and trashed = false`,
+          fields:
+            'files(id, name, mimeType, modifiedTime, parents, owners(displayName, emailAddress), driveId, capabilities(canAddChildren, canEdit))',
+          orderBy: 'modifiedTime desc',
+          pageSize: 100,
+          supportsAllDrives: true,
+          includeItemsFromAllDrives: true,
+        }),
+        drive.drives
+          .list({
+            pageSize: 50,
+            fields: 'drives(id, name)',
+          })
+          .catch(() => ({ data: { drives: [] } })),
+      ]);
+
+      const folders = foldersRes.data.files || [];
+      const sharedDrives = (sharedDrivesRes.data.drives || []).map((sd) => ({
+        id: sd.id || '',
+        name: sd.name || 'Dysk współdzielony',
+        mimeType: FOLDER_MIME,
+        driveId: sd.id || '',
+        isSharedDrive: true,
+        owners: [{ displayName: 'Dysk współdzielony', emailAddress: 'Team Drive' }],
+      }));
+
+      const seen = new Set<string>();
+      const combined = [...sharedDrives, ...folders].filter((item) => {
+        if (!item.id || seen.has(item.id)) return false;
+        seen.add(item.id);
+        return true;
+      });
+
+      res.json({ folders: combined });
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      res.status(parsed.status).json({ error: parsed.message });
+    }
+  });
+
+  // Get single folder/file metadata
+  app.get('/api/drive/meta/:fileId', requireDrive, async (req: Request, res: Response) => {
+    const fileId = req.params.fileId;
+    if (!isValidDriveId(fileId)) {
+      res.status(400).json({ error: 'Nieprawidłowe ID pliku lub folderu Google Drive.' });
+      return;
+    }
+
+    const drive = getDriveFromReq(req);
+    try {
+      if (fileId === 'root') {
+        res.json({
+          file: {
+            id: 'root',
+            name: 'Mój Dysk konta usługi',
+            mimeType: FOLDER_MIME,
+          },
+        });
+        return;
+      }
+
+      const fileRes = await drive.files.get({
+        fileId,
+        fields:
+          'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), driveId, capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren)',
+        supportsAllDrives: true,
+      });
+
+      res.json({ file: fileRes.data });
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      res.status(parsed.status).json({ error: parsed.message });
+    }
+  });
+
+  // List files inside a folder (or search within folder / across drive)
+  app.get('/api/drive/files', requireDrive, async (req: Request, res: Response) => {
+    const folderId = typeof req.query.folderId === 'string' ? req.query.folderId.trim() : '';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const searchScope = req.query.scope === 'everywhere' ? 'everywhere' : 'folder';
+    const pageToken = typeof req.query.pageToken === 'string' ? req.query.pageToken : undefined;
+
+    if (!isValidDriveId(folderId) && !(search && searchScope === 'everywhere')) {
+      res.status(400).json({ error: 'Wymagane jest prawidłowe ID folderu.' });
+      return;
+    }
+
+    const drive = getDriveFromReq(req);
+    try {
+      const queryParts: string[] = ['trashed = false'];
+
+      if (search) {
+        const escaped = escapeDriveQueryString(search);
+        queryParts.push(`name contains '${escaped}'`);
+        if (searchScope === 'folder' && isValidDriveId(folderId)) {
+          queryParts.push(`'${folderId}' in parents`);
+        }
+      } else {
+        queryParts.push(`'${folderId}' in parents`);
+      }
+
+      const listRes = await drive.files.list({
+        q: queryParts.join(' and '),
+        fields:
+          'nextPageToken, files(id, name, mimeType, size, modifiedTime, createdTime, parents, owners(displayName, emailAddress), webViewLink, iconLink, thumbnailLink, hasThumbnail, driveId, capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren))',
+        orderBy: 'folder,name',
+        pageSize: 100,
+        pageToken,
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      });
+
+      const listed = listRes.data.files || [];
+      cacheFileMetaList(listed);
+
+      res.json({
+        files: listed,
+        nextPageToken: listRes.data.nextPageToken || null,
+      });
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      res.status(parsed.status).json({ error: parsed.message });
+    }
+  });
+
+  // Global Search across all files accessible to the Service Account
+  app.get('/api/drive/search-global', requireDrive, async (req: Request, res: Response) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (!q) {
+      res.json({ files: [] });
+      return;
+    }
+
+    const drive = getDriveFromReq(req);
+    try {
+      const escaped = escapeDriveQueryString(q);
+      const listRes = await drive.files.list({
+        q: `name contains '${escaped}' and trashed = false`,
+        fields:
+          'files(id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), webViewLink, thumbnailLink, driveId, capabilities(canEdit, canRename, canTrash, canDelete))',
+        orderBy: 'modifiedTime desc',
+        pageSize: 60,
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      });
+
+      const listed = listRes.data.files || [];
+      cacheFileMetaList(listed);
+      res.json({ files: listed });
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      res.status(parsed.status).json({ error: parsed.message });
+    }
+  });
+
+  // Thumbnail proxy for Grid View & fast crisp Preview Stage 1
+  app.get('/api/drive/thumbnail/:fileId', requireDrive, async (req: Request, res: Response) => {
+    const fileId = req.params.fileId;
+    if (!isValidDriveId(fileId) || fileId === 'root') {
+      res.status(400).end();
+      return;
+    }
+
+    const rawSize = typeof req.query.size === 'string' ? Number(req.query.size) : 480;
+    const requestedSize = Number.isFinite(rawSize) ? Math.max(120, Math.min(2400, rawSize)) : 480;
+    const cacheKey = `${fileId}:${requestedSize}`;
+
+    const cachedThumb = getCachedThumbBuffer(cacheKey);
+    if (cachedThumb) {
+      res.setHeader('Content-Type', cachedThumb.contentType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.send(cachedThumb.buffer);
+      return;
+    }
+
+    const drive = getDriveFromReq(req);
+    const auth = getAuthFromReq(req);
+
+    try {
+      let cached = getCachedFileMeta(fileId);
+      let thumbUrl = cached?.thumbnailLink;
+      let mimeType = cached?.mimeType || '';
+
+      if (!cached) {
+        const metaRes = await drive.files.get({
+          fileId,
+          fields: 'id, name, mimeType, thumbnailLink',
+          supportsAllDrives: true,
+        });
+        thumbUrl = metaRes.data.thumbnailLink || undefined;
+        mimeType = metaRes.data.mimeType || '';
+        cacheFileMetaList([metaRes.data]);
+      }
+
+      if (thumbUrl && isTrustedGoogleThumbnailUrl(thumbUrl)) {
+        const sizedUrl = resizeGoogleThumbnailUrl(thumbUrl, requestedSize);
+        const token = await getCachedGoogleAccessToken(auth);
+        const headers: Record<string, string> = {};
+        if (token) {
+          headers['Authorization'] = `Bearer ${token}`;
+        }
+
+        const thumbResp = await fetch(sizedUrl, { headers });
+        if (thumbResp.ok) {
+          const contentType = thumbResp.headers.get('content-type') || 'image/jpeg';
+          if (contentType.startsWith('image/') && contentType !== 'image/svg+xml') {
+            const arrBuf = await thumbResp.arrayBuffer();
+            const buf = Buffer.from(arrBuf);
+            setCachedThumbBuffer(cacheKey, buf, contentType);
+            res.setHeader('Content-Type', contentType);
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            res.setHeader('Cache-Control', 'private, max-age=3600');
+            res.send(buf);
+            return;
+          }
+        }
+      }
+
+      // Fallback for raw native image files when Google hasn't generated a thumbnailLink yet
+      const isRawUnrenderable =
+        mimeType.toLowerCase().includes('heic') || mimeType.toLowerCase().includes('heif');
+      if (mimeType.startsWith('image/') && mimeType !== 'image/svg+xml' && !isRawUnrenderable) {
+        const mediaRes = await drive.files.get(
+          { fileId, alt: 'media', supportsAllDrives: true },
+          { responseType: 'stream' }
+        );
+        res.setHeader('Content-Type', mimeType);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, max-age=1800');
+        (mediaRes.data as unknown as Readable).pipe(res);
+        return;
+      }
+
+      res.status(404).end();
+    } catch {
+      if (!res.headersSent) {
+        res.status(404).end();
+      }
+    }
+  });
+
+  async function computeFolderStats(drive: drive_v3.Drive, rootFolderIds: string | string[]) {
+    const roots = Array.from(
+      new Set((Array.isArray(rootFolderIds) ? rootFolderIds : [rootFolderIds]).filter(isValidDriveId))
+    );
+    const primaryFolderId = roots[0] || 'root';
+
+    let folderName = 'Mój Dysk konta usługi';
+    let parentId = '';
+    let ownerEmail = '';
+    let canUpload = true;
+    let isSharedDrive = false;
+
+    if (primaryFolderId !== 'root') {
+      const metaRes = await drive.files.get({
+        fileId: primaryFolderId,
+        fields:
+          'id, name, mimeType, parents, owners(displayName, emailAddress), driveId, capabilities(canAddChildren, canEdit)',
+        supportsAllDrives: true,
+      });
+      const meta = metaRes.data;
+      folderName = meta.name || 'Folder';
+      parentId = meta.parents?.[0] || '';
+      ownerEmail = meta.owners?.[0]?.emailAddress || meta.owners?.[0]?.displayName || '';
+      isSharedDrive = Boolean(meta.driveId);
+      if (meta.capabilities) {
+        canUpload = Boolean(meta.capabilities.canAddChildren ?? meta.capabilities.canEdit ?? true);
+      }
+    }
+
+    const queue: string[] = [...roots];
+    const visited = new Set<string>(roots);
+    const seenFiles = new Set<string>();
+    let fileCount = 0;
+    let folderCount = 0;
+    let totalBytes = 0;
+    let truncated = false;
+    const MAX_FOLDERS = 160;
+    const MAX_ITEMS = 3500;
+
+    while (queue.length > 0 && visited.size <= MAX_FOLDERS && fileCount + folderCount < MAX_ITEMS) {
+      const currentId = queue.shift()!;
+      let pageToken: string | undefined = undefined;
+
+      do {
+        const listRes: {
+          data: {
+            nextPageToken?: string | null;
+            files?: Array<{ id?: string | null; mimeType?: string | null; size?: string | null }>;
+          };
+        } = await drive.files.list({
+          q: `'${currentId}' in parents and trashed = false`,
+          fields: 'nextPageToken, files(id, mimeType, size)',
+          pageSize: 500,
+          pageToken,
+          supportsAllDrives: true,
+          includeItemsFromAllDrives: true,
+        });
+
+        const items = listRes.data.files || [];
+        for (const item of items) {
+          if (!item.id) continue;
+          if (item.mimeType === FOLDER_MIME) {
+            if (!visited.has(item.id)) {
+              folderCount += 1;
+              if (visited.size < MAX_FOLDERS) {
+                visited.add(item.id);
+                queue.push(item.id);
+              } else {
+                truncated = true;
+              }
+            }
+          } else if (!seenFiles.has(item.id)) {
+            seenFiles.add(item.id);
+            fileCount += 1;
+            const n = Number(item.size);
+            if (Number.isFinite(n) && n > 0) {
+              totalBytes += n;
+            }
+          }
+          if (fileCount + folderCount >= MAX_ITEMS) {
+            truncated = true;
+            break;
+          }
+        }
+
+        pageToken = listRes.data.nextPageToken || undefined;
+      } while (pageToken && fileCount + folderCount < MAX_ITEMS);
+    }
+
+    return {
+      id: primaryFolderId,
+      name: folderName,
+      parentId,
+      ownerEmail,
+      fileCount,
+      folderCount,
+      totalBytes,
+      canUpload,
+      isSharedDrive,
+      truncated,
+    };
+  }
+
+  // Merge top-level files/folders (or search results) across multiple configured Drive accounts
+  app.post('/api/drive/files-merged', requireDrive, async (req: Request, res: Response) => {
+    const rawAccounts: unknown[] = Array.isArray(req.body?.accounts) ? req.body.accounts : [];
+    const search = typeof req.body?.search === 'string' ? req.body.search.trim() : '';
+
+    interface MergedAccountInput {
+      id: string;
+      name?: string;
+      email?: string;
+      folderId: string;
+      additionalFolderIds?: string[];
+    }
+
+    const validAccounts: MergedAccountInput[] = rawAccounts
+      .filter((a: unknown): a is MergedAccountInput =>
+        Boolean(
+          a &&
+            typeof a === 'object' &&
+            typeof (a as { id?: unknown }).id === 'string' &&
+            isValidDriveId((a as { folderId?: unknown }).folderId)
+        )
+      )
+      .slice(0, 30);
+
+    if (validAccounts.length === 0) {
+      res.json({ files: [] });
+      return;
+    }
+
+    const drive = getDriveFromReq(req);
+    try {
+      const folderQueries: Array<{ acc: MergedAccountInput; fId: string }> = [];
+      for (const acc of validAccounts) {
+        const extra = Array.isArray(acc.additionalFolderIds)
+          ? acc.additionalFolderIds.filter(isValidDriveId)
+          : [];
+        const uniqueFolderIds = Array.from(new Set([acc.folderId, ...extra]));
+        for (const fId of uniqueFolderIds) {
+          folderQueries.push({ acc, fId });
+        }
+      }
+
+      const results = await Promise.all(
+        folderQueries.map(async ({ acc, fId }) => {
+          const queryParts = ['trashed = false', `'${fId}' in parents`];
+          if (search) {
+            queryParts.push(`name contains '${escapeDriveQueryString(search)}'`);
+          }
+          try {
+            const listRes = await drive.files.list({
+              q: queryParts.join(' and '),
+              fields:
+                'files(id, name, mimeType, size, modifiedTime, createdTime, parents, owners(displayName, emailAddress), webViewLink, iconLink, thumbnailLink, hasThumbnail, driveId, capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren))',
+              orderBy: 'folder,name',
+              pageSize: 100,
+              supportsAllDrives: true,
+              includeItemsFromAllDrives: true,
+            });
+            const listed = listRes.data.files || [];
+            cacheFileMetaList(listed);
+            return listed.map((f) => ({
+              ...f,
+              sourceAccountId: acc.id,
+              sourceAccountName: acc.name || 'Konto',
+              sourceAccountEmail: acc.email || '',
+            }));
+          } catch {
+            return [];
+          }
+        })
+      );
+
+      const seen = new Set<string>();
+      const merged = results
+        .flat()
+        .filter((item) => {
+          if (!item.id || seen.has(item.id)) return false;
+          seen.add(item.id);
+          return true;
+        })
+        .sort((a, b) => {
+          const aFolder = a.mimeType === FOLDER_MIME ? 0 : 1;
+          const bFolder = b.mimeType === FOLDER_MIME ? 0 : 1;
+          if (aFolder !== bFolder) return aFolder - bFolder;
+          return (a.name || '').localeCompare(b.name || '', 'pl', { sensitivity: 'base' });
+        });
+
+      res.json({ files: merged });
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      res.status(parsed.status).json({ error: parsed.message });
+    }
+  });
+
+  // Compute used and free storage across multiple accounts in parallel (summing linked folders once per account)
+  app.post('/api/drive/accounts-storage', requireDrive, async (req: Request, res: Response) => {
+    const rawAccounts: unknown[] = Array.isArray(req.body?.accounts) ? req.body.accounts : [];
+    interface StorageAccountInput {
+      id: string;
+      folderId: string;
+      additionalFolderIds?: string[];
+      quotaLimitGb?: number;
+      extraUsedGb?: number;
+    }
+
+    const validAccounts: StorageAccountInput[] = rawAccounts
+      .filter((a: unknown): a is StorageAccountInput =>
+        Boolean(
+          a &&
+            typeof a === 'object' &&
+            typeof (a as { id?: unknown }).id === 'string' &&
+            isValidDriveId((a as { folderId?: unknown }).folderId)
+        )
+      )
+      .slice(0, 30);
+
+    const drive = getDriveFromReq(req);
+    const items = await Promise.all(
+      validAccounts.map(async (acc) => {
+        const limitGb =
+          typeof acc.quotaLimitGb === 'number' && Number.isFinite(acc.quotaLimitGb) && acc.quotaLimitGb > 0
+            ? acc.quotaLimitGb
+            : 15;
+        const limitBytes = Math.round(limitGb * 1024 * 1024 * 1024);
+        const extraGb =
+          typeof acc.extraUsedGb === 'number' && Number.isFinite(acc.extraUsedGb) && acc.extraUsedGb > 0
+            ? acc.extraUsedGb
+            : 0;
+        const extraBytes = Math.round(extraGb * 1024 * 1024 * 1024);
+        const extraFolderIds = Array.isArray(acc.additionalFolderIds)
+          ? acc.additionalFolderIds.filter(isValidDriveId)
+          : [];
+        const allRootIds = [acc.folderId, ...extraFolderIds];
+
+        try {
+          const stats = await computeFolderStats(drive, allRootIds);
+          const totalUsed = stats.totalBytes + extraBytes;
+          return {
+            accountId: acc.id,
+            folderId: acc.folderId,
+            folderBytes: stats.totalBytes,
+            usedBytes: totalUsed,
+            limitBytes,
+            freeBytes: Math.max(0, limitBytes - totalUsed),
+            fileCount: stats.fileCount,
+            folderCount: stats.folderCount,
+            canUpload: stats.canUpload,
+          };
+        } catch (err) {
+          const parsed = extractDriveErrorMessage(err);
+          return {
+            accountId: acc.id,
+            folderId: acc.folderId,
+            folderBytes: 0,
+            usedBytes: extraBytes,
+            limitBytes,
+            freeBytes: Math.max(0, limitBytes - extraBytes),
+            fileCount: 0,
+            folderCount: 0,
+            canUpload: true,
+            error: parsed.message,
+          };
+        }
+      })
+    );
+
+    res.json({ storage: items });
+  });
+
+  // Calculate recursive folder size, item counts, and upload capability
+  app.get('/api/drive/folder-stats/:folderId', requireDrive, async (req: Request, res: Response) => {
+    const folderId = req.params.folderId;
+    if (!isValidDriveId(folderId)) {
+      res.status(400).json({ error: 'Nieprawidłowe ID folderu Google Drive.' });
+      return;
+    }
+
+    const drive = getDriveFromReq(req);
+    try {
+      const stats = await computeFolderStats(drive, folderId);
+      res.json(stats);
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      res.status(parsed.status).json({ error: parsed.message });
+    }
+  });
+
+  // Create new folder
+  app.post('/api/drive/folder', requireDrive, async (req: Request, res: Response) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const parentId = typeof req.body?.parentId === 'string' ? req.body.parentId.trim() : '';
+
+    if (!name || name.length > 255) {
+      res.status(400).json({ error: 'Nazwa folderu musi mieć od 1 do 255 znaków.' });
+      return;
+    }
+    if (!isValidDriveId(parentId)) {
+      res.status(400).json({ error: 'Wymagane jest prawidłowe ID folderu nadrzędnego.' });
+      return;
+    }
+
+    const serviceDrive = getDriveFromReq(req);
+    const { drive: writeDrive, oauthToken } = getWriteDriveForReq(req);
+    const runCreate = (d: drive_v3.Drive) =>
+      d.files.create({
+        requestBody: {
+          name,
+          mimeType: FOLDER_MIME,
+          parents: [parentId],
+        },
+        fields:
+          'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren)',
+        supportsAllDrives: true,
+      });
+
+    try {
+      let createRes;
+      try {
+        createRes = await runCreate(writeDrive);
+      } catch (err) {
+        if (oauthToken) {
+          createRes = await runCreate(serviceDrive);
+        } else {
+          throw err;
+        }
+      }
+
+      res.status(201).json({ file: createRes.data });
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      res.status(parsed.status).json({ error: parsed.message });
+    }
+  });
+
+  // Rename file or folder
+  app.patch('/api/drive/files/:fileId', requireDrive, async (req: Request, res: Response) => {
+    const fileId = req.params.fileId;
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+
+    if (!isValidDriveId(fileId) || fileId === 'root') {
+      res.status(400).json({ error: 'Nieprawidłowe ID elementu.' });
+      return;
+    }
+    if (!name || name.length > 255) {
+      res.status(400).json({ error: 'Nazwa musi mieć od 1 do 255 znaków.' });
+      return;
+    }
+
+    const serviceDrive = getDriveFromReq(req);
+    const { drive: writeDrive, oauthToken } = getWriteDriveForReq(req);
+    const runRename = (d: drive_v3.Drive) =>
+      d.files.update({
+        fileId,
+        requestBody: { name },
+        fields:
+          'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren)',
+        supportsAllDrives: true,
+      });
+
+    try {
+      let updateRes;
+      try {
+        updateRes = await runRename(writeDrive);
+      } catch (err) {
+        if (oauthToken) {
+          updateRes = await runRename(serviceDrive);
+        } else {
+          throw err;
+        }
+      }
+
+      res.json({ file: updateRes.data });
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      res.status(parsed.status).json({ error: parsed.message });
+    }
+  });
+
+  // Delete (move to trash, with removeParents fallback if SA is Editor on user-owned My Drive item)
+  app.delete('/api/drive/files/:fileId', requireDrive, async (req: Request, res: Response) => {
+    const fileId = req.params.fileId;
+    const parentId = typeof req.query.parentId === 'string' ? req.query.parentId.trim() : '';
+
+    if (!isValidDriveId(fileId) || fileId === 'root') {
+      res.status(400).json({ error: 'Nieprawidłowe ID elementu.' });
+      return;
+    }
+
+    const serviceDrive = getDriveFromReq(req);
+    const { drive: writeDrive, oauthToken } = getWriteDriveForReq(req);
+    const tryTrash = async (d: drive_v3.Drive) => {
+      await d.files.update({
+        fileId,
+        requestBody: { trashed: true },
+        supportsAllDrives: true,
+      });
+    };
+
+    try {
+      try {
+        await tryTrash(writeDrive);
+      } catch (err) {
+        if (oauthToken) {
+          await tryTrash(serviceDrive);
+        } else {
+          throw err;
+        }
+      }
+      res.json({ success: true, method: 'trashed' });
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      if (parsed.status === 403 && isValidDriveId(parentId) && parentId !== 'root') {
+        try {
+          await serviceDrive.files.update({
+            fileId,
+            removeParents: parentId,
+            supportsAllDrives: true,
+          });
+          res.json({ success: true, method: 'unlinked' });
+          return;
+        } catch (fallbackErr) {
+          const fallbackParsed = extractDriveErrorMessage(fallbackErr);
+          res.status(fallbackParsed.status).json({ error: fallbackParsed.message });
+          return;
+        }
+      }
+      res.status(parsed.status).json({ error: parsed.message });
+    }
+  });
+
+  // Duplicate / Make a copy of a file ("Utwórz kopię")
+  app.post('/api/drive/copy', requireDrive, async (req: Request, res: Response) => {
+    const fileId = typeof req.body?.fileId === 'string' ? req.body.fileId.trim() : '';
+    const parentId = typeof req.body?.parentId === 'string' ? req.body.parentId.trim() : '';
+    const customName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+
+    if (!isValidDriveId(fileId) || fileId === 'root') {
+      res.status(400).json({ error: 'Nieprawidłowe ID pliku źródłowego.' });
+      return;
+    }
+    if (parentId && !isValidDriveId(parentId)) {
+      res.status(400).json({ error: 'Nieprawidłowe ID folderu docelowego.' });
+      return;
+    }
+
+    const serviceDrive = getDriveFromReq(req);
+    const { drive: writeDrive } = getWriteDriveForReq(req);
+    try {
+      let meta;
+      try {
+        const metaRes = await writeDrive.files.get({
+          fileId,
+          fields: 'id, name, mimeType, parents',
+          supportsAllDrives: true,
+        });
+        meta = metaRes.data;
+      } catch {
+        const metaRes = await serviceDrive.files.get({
+          fileId,
+          fields: 'id, name, mimeType, parents',
+          supportsAllDrives: true,
+        });
+        meta = metaRes.data;
+      }
+
+      if (meta.mimeType === FOLDER_MIME) {
+        res.status(400).json({
+          error:
+            'Kopiowanie całego folderu jedną operacją nie jest obsługiwane — otwórz folder i skopiuj pliki w środku.',
+        });
+        return;
+      }
+
+      const targetName = customName || `Kopia - ${meta.name || 'plik'}`;
+      const targetParent = parentId || meta.parents?.[0];
+
+      const copyRes = await writeDrive.files.copy({
+        fileId,
+        requestBody: {
+          name: targetName.slice(0, 255),
+          ...(targetParent && isValidDriveId(targetParent) && targetParent !== 'root'
+            ? { parents: [targetParent] }
+            : {}),
+        },
+        fields:
+          'id, name, mimeType, size, modifiedTime, createdTime, parents, owners(displayName, emailAddress), webViewLink, iconLink, thumbnailLink, hasThumbnail, driveId, capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren)',
+        supportsAllDrives: true,
+      });
+
+      cacheFileMetaList([copyRes.data]);
+      res.status(201).json({ file: copyRes.data });
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      const isQuotaErr = isQuotaErrorMessage(parsed.message);
+      res.status(parsed.status).json({
+        error: formatUploadErrorMessage(parsed.message),
+        ...(isQuotaErr ? { code: 'DRIVE_OAUTH_REQUIRED' } : {}),
+      });
+    }
+  });
+
+  // Grant Google Drive permission when supported (pairs with Firebase RTDB in-app sharing)
+  app.post('/api/drive/share', requireDrive, async (req: Request, res: Response) => {
+    const fileId = typeof req.body?.fileId === 'string' ? req.body.fileId.trim() : '';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const role = req.body?.role === 'writer' ? 'writer' : 'reader';
+
+    if (!isValidDriveId(fileId) || fileId === 'root') {
+      res.status(400).json({ error: 'Nieprawidłowe ID elementu.' });
+      return;
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Podaj prawidłowy adres e-mail odbiorcy.' });
+      return;
+    }
+
+    const serviceDrive = getDriveFromReq(req);
+    const { drive: writeDrive, oauthToken } = getWriteDriveForReq(req);
+    const grantPerm = (d: drive_v3.Drive) =>
+      d.permissions.create({
+        fileId,
+        sendNotificationEmail: false,
+        supportsAllDrives: true,
+        requestBody: {
+          type: 'user',
+          role,
+          emailAddress: email,
+        },
+      });
+
+    try {
+      try {
+        await grantPerm(writeDrive);
+      } catch (err) {
+        if (oauthToken) {
+          await grantPerm(serviceDrive);
+        } else {
+          throw err;
+        }
+      }
+      res.json({ driveShared: true });
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      // Still return 200 so Firebase RTDB app-level sharing completes cleanly
+      res.json({ driveShared: false, reason: parsed.message });
+    }
+  });
+
+  interface ResumableUploadSession {
+    ownerUid: string;
+    uploadUri: string;
+    totalSize: number;
+    mimeType: string;
+    expiresAt: number;
+  }
+
+  const resumableSessions = new Map<string, ResumableUploadSession>();
+
+  function isQuotaErrorMessage(rawMessage: string): boolean {
+    const lower = rawMessage.toLowerCase();
+    return lower.includes('storage quota') || lower.includes('quota');
+  }
+
+  function formatUploadErrorMessage(rawMessage: string): string {
+    if (isQuotaErrorMessage(rawMessage)) {
+      return 'Połącz konto Google Drive w ustawieniach lub w oknie wysyłania, aby przesyłać pliki z wykorzystaniem wolnego miejsca na koncie Google.';
+    }
+    return rawMessage;
+  }
+
+  // Initiate Google Drive resumable upload session (bypasses proxy size caps via chunked PUT/POST)
+  app.post('/api/drive/upload/init', requireDrive, async (req: Request, res: Response) => {
+    const parentId = typeof req.body?.parentId === 'string' ? req.body.parentId.trim() : '';
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const mimeType =
+      typeof req.body?.mimeType === 'string' && req.body.mimeType.trim()
+        ? req.body.mimeType.trim()
+        : 'application/octet-stream';
+    const totalSize =
+      typeof req.body?.size === 'number' && Number.isFinite(req.body.size) && req.body.size >= 0
+        ? Math.round(req.body.size)
+        : 0;
+
+    if (!isValidDriveId(parentId)) {
+      res.status(400).json({ error: 'Wymagane jest prawidłowe ID folderu docelowego.' });
+      return;
+    }
+    if (!name || name.length > 255) {
+      res.status(400).json({ error: 'Nazwa pliku musi mieć od 1 do 255 znaków.' });
+      return;
+    }
+
+    const auth = getAuthFromReq(req);
+    const userOAuthToken = extractDriveOAuthToken(req);
+    const authUserUid = (req as Request & { authUser?: AuthenticatedUser }).authUser?.uid || '';
+
+    try {
+      const token = userOAuthToken || (await getCachedGoogleAccessToken(auth));
+      if (!token) {
+        res.status(503).json({ error: 'Nie udało się uzyskać tokenu dostępu Google Drive.' });
+        return;
+      }
+
+      const initParams = new URLSearchParams({
+        uploadType: 'resumable',
+        supportsAllDrives: 'true',
+        fields:
+          'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), thumbnailLink, capabilities(canEdit, canRename, canTrash, canDelete)',
+      });
+
+      const initResp = await fetch(
+        `https://www.googleapis.com/upload/drive/v3/files?${initParams.toString()}`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json; charset=UTF-8',
+            'X-Upload-Content-Type': mimeType,
+            ...(totalSize > 0 ? { 'X-Upload-Content-Length': String(totalSize) } : {}),
+          },
+          body: JSON.stringify({
+            name,
+            parents: [parentId],
+          }),
+        }
+      );
+
+      if (!initResp.ok) {
+        const errText = await initResp.text();
+        let errMessage = `Błąd inicjalizacji wysyłania (HTTP ${initResp.status}).`;
+        try {
+          const parsed = JSON.parse(errText) as { error?: { message?: string } | string };
+          if (typeof parsed.error === 'string') errMessage = parsed.error;
+          else if (parsed.error?.message) errMessage = parsed.error.message;
+        } catch {
+          if (errText) errMessage = errText.slice(0, 300);
+        }
+        const isQuotaErr = isQuotaErrorMessage(errMessage);
+        res.status(initResp.status >= 400 && initResp.status < 600 ? initResp.status : 500).json({
+          error: formatUploadErrorMessage(errMessage),
+          ...(isQuotaErr ? { code: 'DRIVE_OAUTH_REQUIRED' } : {}),
+        });
+        return;
+      }
+
+      const uploadUri = initResp.headers.get('location');
+      if (!uploadUri) {
+        res.status(502).json({ error: 'Google Drive nie zwrócił adresu sesji wysyłania.' });
+        return;
+      }
+
+      const now = Date.now();
+      for (const [key, val] of resumableSessions.entries()) {
+        if (val.expiresAt < now) resumableSessions.delete(key);
+      }
+      if (resumableSessions.size >= 200) {
+        const oldest = resumableSessions.keys().next().value;
+        if (oldest) resumableSessions.delete(oldest);
+      }
+
+      const sessionId = crypto.randomBytes(16).toString('hex');
+      resumableSessions.set(sessionId, {
+        ownerUid: authUserUid,
+        uploadUri,
+        totalSize,
+        mimeType,
+        expiresAt: now + 30 * 60 * 1000,
+      });
+
+      res.json({ sessionId });
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      const isQuotaErr = isQuotaErrorMessage(parsed.message);
+      res.status(parsed.status).json({
+        error: formatUploadErrorMessage(parsed.message),
+        ...(isQuotaErr ? { code: 'DRIVE_OAUTH_REQUIRED' } : {}),
+      });
+    }
+  });
+
+  // Upload a single raw binary chunk to an initialized Google Drive resumable upload session
+  app.post(
+    '/api/drive/upload/chunk/:sessionId',
+    requireDrive,
+    express.raw({ type: 'application/octet-stream', limit: '8mb' }),
+    async (req: Request, res: Response) => {
+      const sessionId = req.params.sessionId;
+      const authUserUid = (req as Request & { authUser?: AuthenticatedUser }).authUser?.uid || '';
+      const session = resumableSessions.get(sessionId);
+      if (!session || Date.now() > session.expiresAt || session.ownerUid !== authUserUid) {
+        res.status(404).json({ error: 'Sesja wysyłania wygasła. Spróbuj ponownie.' });
+        return;
+      }
+
+      const chunkBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const start = Number(req.headers['x-upload-start']);
+      const end = Number(req.headers['x-upload-end']);
+      const total = Number(req.headers['x-upload-total']);
+
+      if (
+        !Number.isFinite(start) ||
+        !Number.isFinite(end) ||
+        !Number.isFinite(total) ||
+        start < 0 ||
+        total < 0
+      ) {
+        res.status(400).json({ error: 'Nieprawidłowy zakres bajtów fragmentu.' });
+        return;
+      }
+
+      try {
+        const putHeaders: Record<string, string> = {
+          'Content-Type': session.mimeType,
+          'Content-Length': String(chunkBuf.length),
+        };
+        if (total > 0) {
+          putHeaders['Content-Range'] = `bytes ${start}-${end}/${total}`;
+        }
+
+        const chunkResp = await fetch(session.uploadUri, {
+          method: 'PUT',
+          headers: putHeaders,
+          body: new Uint8Array(chunkBuf),
+        });
+
+        if (chunkResp.status === 308) {
+          res.json({ complete: false });
+          return;
+        }
+
+        if (chunkResp.ok) {
+          resumableSessions.delete(sessionId);
+          const createdFile = (await chunkResp.json()) as {
+            id?: string | null;
+            name?: string | null;
+            mimeType?: string | null;
+            thumbnailLink?: string | null;
+          };
+          cacheFileMetaList([createdFile]);
+          res.status(201).json({ complete: true, file: createdFile });
+          return;
+        }
+
+        resumableSessions.delete(sessionId);
+        const errText = await chunkResp.text();
+        let errMessage = `Wysyłanie fragmentu nie powiodło się (HTTP ${chunkResp.status}).`;
+        try {
+          const parsed = JSON.parse(errText) as { error?: { message?: string } | string };
+          if (typeof parsed.error === 'string') errMessage = parsed.error;
+          else if (parsed.error?.message) errMessage = parsed.error.message;
+        } catch {
+          if (errText) errMessage = errText.slice(0, 300);
+        }
+        const isQuotaErr = isQuotaErrorMessage(errMessage);
+        res.status(chunkResp.status >= 400 && chunkResp.status < 600 ? chunkResp.status : 500).json({
+          error: formatUploadErrorMessage(errMessage),
+          ...(isQuotaErr ? { code: 'DRIVE_OAUTH_REQUIRED' } : {}),
+        });
+      } catch (err) {
+        resumableSessions.delete(sessionId);
+        const parsed = extractDriveErrorMessage(err);
+        const isQuotaErr = isQuotaErrorMessage(parsed.message);
+        res.status(parsed.status).json({
+          error: formatUploadErrorMessage(parsed.message),
+          ...(isQuotaErr ? { code: 'DRIVE_OAUTH_REQUIRED' } : {}),
+        });
+      }
+    }
+  );
+
+  // Upload file directly to a Drive folder (in-memory stream, zero temp files on disk)
+  app.post('/api/drive/upload', requireDrive, (req: Request, res: Response) => {
+    upload.single('file')(req, res, async (multerErr) => {
+      if (multerErr) {
+        const parsed = extractDriveErrorMessage(multerErr);
+        res.status(parsed.status === 500 ? 400 : parsed.status).json({ error: parsed.message });
+        return;
+      }
+
+      const parentId =
+        (typeof req.query.parentId === 'string' ? req.query.parentId.trim() : '') ||
+        (typeof req.body?.parentId === 'string' ? req.body.parentId.trim() : '');
+
+      if (!isValidDriveId(parentId)) {
+        res.status(400).json({ error: 'Wymagane jest prawidłowe ID folderu docelowego.' });
+        return;
+      }
+
+      if (!req.file) {
+        res.status(400).json({ error: 'Nie dołączono żadnego pliku do wysłania.' });
+        return;
+      }
+
+      const { drive: writeDrive } = getWriteDriveForReq(req);
+      try {
+        const stream = Readable.from([req.file.buffer]);
+        const createRes = await writeDrive.files.create({
+          requestBody: {
+            name: req.file.originalname,
+            parents: [parentId],
+          },
+          media: {
+            mimeType: req.file.mimetype || 'application/octet-stream',
+            body: stream,
+          },
+          fields:
+            'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), thumbnailLink, capabilities(canEdit, canRename, canTrash, canDelete)',
+          supportsAllDrives: true,
+        });
+
+        cacheFileMetaList([createRes.data]);
+        res.status(201).json({ file: createRes.data });
+      } catch (err) {
+        const parsed = extractDriveErrorMessage(err);
+        const isQuotaErr = isQuotaErrorMessage(parsed.message);
+        res.status(parsed.status).json({
+          error: formatUploadErrorMessage(parsed.message),
+          ...(isQuotaErr ? { code: 'DRIVE_OAUTH_REQUIRED' } : {}),
+        });
+      }
+    });
+  });
+
+  // Cross-Account Streaming Transfer (Copy or Move) without saving temp files to disk
+  app.post('/api/drive/transfer', requireDrive, async (req: Request, res: Response) => {
+    const fileId = typeof req.body?.fileId === 'string' ? req.body.fileId.trim() : '';
+    const targetParentId =
+      typeof req.body?.targetParentId === 'string' ? req.body.targetParentId.trim() : '';
+    const sourceParentId =
+      typeof req.body?.sourceParentId === 'string' ? req.body.sourceParentId.trim() : '';
+    const mode = req.body?.mode === 'move' ? 'move' : 'copy';
+
+    if (!isValidDriveId(fileId) || fileId === 'root') {
+      res.status(400).json({ error: 'Nieprawidłowe ID pliku źródłowego.' });
+      return;
+    }
+    if (!isValidDriveId(targetParentId)) {
+      res.status(400).json({ error: 'Nieprawidłowe ID folderu docelowego.' });
+      return;
+    }
+
+    const serviceDrive = getDriveFromReq(req);
+    const { drive: targetDrive, oauthToken } = getWriteDriveForReq(req);
+    try {
+      let meta;
+      let readDrive = serviceDrive;
+      try {
+        const metaRes = await serviceDrive.files.get({
+          fileId,
+          fields: 'id, name, mimeType, size, parents',
+          supportsAllDrives: true,
+        });
+        meta = metaRes.data;
+      } catch (saReadErr) {
+        if (oauthToken) {
+          const metaRes = await targetDrive.files.get({
+            fileId,
+            fields: 'id, name, mimeType, size, parents',
+            supportsAllDrives: true,
+          });
+          meta = metaRes.data;
+          readDrive = targetDrive;
+        } else {
+          throw saReadErr;
+        }
+      }
+
+      if (!meta.name || !meta.mimeType) {
+        res.status(404).json({ error: 'Nie udało się odczytać metadanych pliku źródłowego.' });
+        return;
+      }
+
+      if (meta.mimeType === FOLDER_MIME) {
+        res.status(400).json({
+          error:
+            'Bezpośredni transfer całych folderów nie jest obsługiwany. Otwórz folder i prześlij pliki.',
+        });
+        return;
+      }
+
+      let uploadName = meta.name;
+      let uploadMimeType = meta.mimeType;
+      let sourceStream: Readable;
+
+      const exportSpec = GOOGLE_EXPORT_MAP[meta.mimeType];
+      if (exportSpec) {
+        const exportRes = await readDrive.files.export(
+          { fileId, mimeType: exportSpec.mimeType },
+          { responseType: 'stream' }
+        );
+        sourceStream = exportRes.data as unknown as Readable;
+        uploadMimeType = exportSpec.mimeType;
+        if (!uploadName.toLowerCase().endsWith(exportSpec.extension)) {
+          uploadName = `${uploadName}${exportSpec.extension}`;
+        }
+      } else if (meta.mimeType.startsWith('application/vnd.google-apps.')) {
+        res.status(400).json({
+          error: `Typ Google Workspace (${meta.mimeType}) nie może być przesłany bezpośrednio między kontami.`,
+        });
+        return;
+      } else {
+        const downloadRes = await readDrive.files.get(
+          { fileId, alt: 'media', supportsAllDrives: true },
+          { responseType: 'stream' }
+        );
+        sourceStream = downloadRes.data as unknown as Readable;
+      }
+
+      const createdRes = await targetDrive.files.create({
+        requestBody: {
+          name: uploadName,
+          parents: [targetParentId],
+        },
+        media: {
+          mimeType: uploadMimeType,
+          body: sourceStream,
+        },
+        fields:
+          'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), thumbnailLink, capabilities(canEdit, canRename, canTrash, canDelete)',
+        supportsAllDrives: true,
+      });
+
+      let moveStatus: 'copied' | 'trashed' | 'unlinked' | 'copy_only_permission_denied' = 'copied';
+
+      if (mode === 'move') {
+        try {
+          await readDrive.files.update({
+            fileId,
+            requestBody: { trashed: true },
+            supportsAllDrives: true,
+          });
+          moveStatus = 'trashed';
+        } catch (trashErr) {
+          const parsedTrash = extractDriveErrorMessage(trashErr);
+          const parentToRemove = isValidDriveId(sourceParentId)
+            ? sourceParentId
+            : meta.parents?.[0];
+          if (parsedTrash.status === 403 && parentToRemove && isValidDriveId(parentToRemove)) {
+            try {
+              await readDrive.files.update({
+                fileId,
+                removeParents: parentToRemove,
+                supportsAllDrives: true,
+              });
+              moveStatus = 'unlinked';
+            } catch {
+              moveStatus = 'copy_only_permission_denied';
+            }
+          } else {
+            moveStatus = 'copy_only_permission_denied';
+          }
+        }
+      }
+
+      res.status(201).json({
+        file: createdRes.data,
+        mode,
+        moveStatus,
+      });
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      const isQuotaErr = isQuotaErrorMessage(parsed.message);
+      res.status(parsed.status).json({
+        error: formatUploadErrorMessage(parsed.message),
+        ...(isQuotaErr ? { code: 'DRIVE_OAUTH_REQUIRED' } : {}),
+      });
+    }
+  });
+
+  // Preview / Download stream proxy (direct upstream fetch with cached token, Content-Length & RAM cache)
+  app.get('/api/drive/preview/:fileId', requireDrive, async (req: Request, res: Response) => {
+    const fileId = req.params.fileId;
+    const forceDownload = req.query.download === '1';
+
+    if (!isValidDriveId(fileId) || fileId === 'root') {
+      res.status(400).json({ error: 'Nieprawidłowe ID pliku.' });
+      return;
+    }
+
+    if (!forceDownload) {
+      const cachedPreview = getCachedPreviewBuffer(fileId);
+      if (cachedPreview) {
+        res.setHeader('Content-Type', cachedPreview.contentType);
+        res.setHeader(
+          'Content-Disposition',
+          `inline; filename="${sanitizeFilenameForHeader(cachedPreview.fileName)}"`
+        );
+        res.setHeader('Content-Length', String(cachedPreview.buffer.length));
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, max-age=600');
+        res.send(cachedPreview.buffer);
+        return;
+      }
+    }
+
+    const drive = getDriveFromReq(req);
+    const auth = getAuthFromReq(req);
+    const upstreamAbort = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        upstreamAbort.abort();
+      }
+    });
+
+    try {
+      const cached = getCachedFileMeta(fileId);
+      let fileName = cached?.name || '';
+      let rawMime = cached?.mimeType || '';
+      let knownSize = cached?.size ? Number(cached.size) : 0;
+
+      if (!fileName || !rawMime) {
+        const metaRes = await drive.files.get({
+          fileId,
+          fields: 'id, name, mimeType, size, thumbnailLink',
+          supportsAllDrives: true,
+        });
+        fileName = metaRes.data.name || 'plik';
+        rawMime = metaRes.data.mimeType || 'application/octet-stream';
+        knownSize = metaRes.data.size ? Number(metaRes.data.size) : 0;
+        cacheFileMetaList([metaRes.data]);
+      }
+
+      const token = await getCachedGoogleAccessToken(auth);
+      let targetMime = rawMime;
+      let stream: Readable;
+      let contentLengthHeader: string | null =
+        Number.isFinite(knownSize) && knownSize > 0 ? String(knownSize) : null;
+
+      if (rawMime.startsWith('application/vnd.google-apps.')) {
+        targetMime = 'application/pdf';
+        contentLengthHeader = null;
+        if (token) {
+          const exportResp = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+              fileId
+            )}/export?mimeType=application%2Fpdf`,
+            {
+              headers: { Authorization: `Bearer ${token}` },
+              signal: upstreamAbort.signal,
+            }
+          );
+          if (!exportResp.ok || !exportResp.body) {
+            throw new Error(`Eksport pliku nie powiódł się (HTTP ${exportResp.status}).`);
+          }
+          contentLengthHeader = exportResp.headers.get('content-length');
+          stream = Readable.fromWeb(exportResp.body as unknown as import('stream/web').ReadableStream);
+        } else {
+          const exportRes = await drive.files.export(
+            { fileId, mimeType: 'application/pdf' },
+            { responseType: 'stream' }
+          );
+          stream = exportRes.data as unknown as Readable;
+        }
+      } else if (token) {
+        const mediaResp = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+            fileId
+          )}?alt=media&supportsAllDrives=true`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: upstreamAbort.signal,
+          }
+        );
+        if (!mediaResp.ok || !mediaResp.body) {
+          throw new Error(`Pobieranie pliku nie powiodło się (HTTP ${mediaResp.status}).`);
+        }
+        contentLengthHeader = mediaResp.headers.get('content-length') || contentLengthHeader;
+        stream = Readable.fromWeb(mediaResp.body as unknown as import('stream/web').ReadableStream);
+      } else {
+        const mediaRes = await drive.files.get(
+          { fileId, alt: 'media', supportsAllDrives: true },
+          { responseType: 'stream' }
+        );
+        stream = mediaRes.data as unknown as Readable;
+      }
+
+      const safeInline = !forceDownload && isSafeInlineMime(targetMime);
+      const headerMime = safeInline ? targetMime : 'application/octet-stream';
+      const disposition = safeInline ? 'inline' : 'attachment';
+
+      res.setHeader('Content-Type', headerMime);
+      res.setHeader(
+        'Content-Disposition',
+        `${disposition}; filename="${sanitizeFilenameForHeader(fileName)}"`
+      );
+      if (contentLengthHeader) {
+        res.setHeader('Content-Length', contentLengthHeader);
+      }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader(
+        'Cache-Control',
+        forceDownload ? 'private, no-store' : 'private, max-age=600'
+      );
+
+      // Cache inline previews up to PREVIEW_CACHE_SINGLE_MAX_BYTES in RAM while streaming immediately
+      const shouldCache =
+        safeInline &&
+        (!contentLengthHeader || Number(contentLengthHeader) <= PREVIEW_CACHE_SINGLE_MAX_BYTES);
+      const collectedChunks: Buffer[] = [];
+      let collectedLen = 0;
+      let cacheAborted = !shouldCache;
+
+      stream.on('data', (chunk: Buffer) => {
+        if (!cacheAborted) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (collectedLen + buf.length <= PREVIEW_CACHE_SINGLE_MAX_BYTES) {
+            collectedChunks.push(buf);
+            collectedLen += buf.length;
+          } else {
+            cacheAborted = true;
+            collectedChunks.length = 0;
+          }
+        }
+      });
+
+      stream.on('end', () => {
+        if (!cacheAborted && collectedLen > 0) {
+          setCachedPreviewBuffer(fileId, Buffer.concat(collectedChunks), headerMime, fileName);
+        }
+      });
+
+      stream.on('error', () => {
+        if (upstreamAbort.signal.aborted) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        if (!res.headersSent) {
+          res.status(502).json({ error: 'Strumień przerwany podczas odczytu z Google Drive.' });
+        } else {
+          res.end();
+        }
+      });
+
+      stream.pipe(res);
+    } catch (err) {
+      if (upstreamAbort.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      const parsed = extractDriveErrorMessage(err);
+      if (!res.headersSent) {
+        res.status(parsed.status).json({ error: parsed.message });
+      }
+    }
+  });
+
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const parsed = extractDriveErrorMessage(err);
+    res.status(parsed.status).json({ error: parsed.message });
+  });
+
+  const httpServer = http.createServer(app);
+
+  if (process.env.NODE_ENV === 'production') {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('/{*splat}', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const isHmrDisabled = process.env.DISABLE_HMR === 'true';
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        ws: { server: httpServer },
+        hmr: isHmrDisabled ? false : { server: httpServer },
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`DualDrive Manager server running at http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

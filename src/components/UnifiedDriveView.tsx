@@ -1,0 +1,2634 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  BookmarkCheck,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Cloud,
+  Copy,
+  Download,
+  ExternalLink,
+  Eye,
+  Folder,
+  FolderInput,
+  FolderOpen,
+  FolderPlus,
+  HardDrive,
+  Info,
+  LayoutGrid,
+  Link2,
+  Loader2,
+  Maximize2,
+  Menu,
+  MoreVertical,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Star,
+  Trash2,
+  Upload,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
+import type {
+  AccountStorageInfo,
+  BreadcrumbItem,
+  DriveAccountConfig,
+  DriveFile,
+  SavedFolderRecord,
+  ViewMode,
+} from '../types/drive';
+import {
+  downloadAuthorizedFile,
+  getCachedThumbnailUrlForFile,
+  useAuthorizedMediaUrl,
+} from '../utils/authorizedMedia';
+import {
+  formatBytes,
+  formatDate,
+  getFileIconMeta,
+  isFolder,
+  isPreviewable,
+} from '../utils/formatters';
+
+interface UnifiedBreadcrumb extends BreadcrumbItem {
+  accountId: string;
+  accountName: string;
+}
+
+const GIB = 1024 * 1024 * 1024;
+
+export type UnifiedNavTab = 'home' | 'drive' | 'shared' | 'recent' | 'saved' | 'trash' | 'storage';
+
+interface UnifiedDriveViewProps {
+  serviceConfigured: boolean;
+  viewMode: ViewMode;
+  accounts: DriveAccountConfig[];
+  storageMap: Record<string, AccountStorageInfo>;
+  storageLoading: boolean;
+  files: DriveFile[];
+  sharedFiles: DriveFile[];
+  loading: boolean;
+  error: string | null;
+  breadcrumbs: UnifiedBreadcrumb[];
+  savedFolders: SavedFolderRecord[];
+  calculatingFolderId: string | null;
+  searchQuery: string;
+  activeNav: UnifiedNavTab;
+  selectedAccountFilter: string;
+  mobileSidebarOpen: boolean;
+  onCloseMobileSidebar: () => void;
+  onChangeNav: (nav: UnifiedNavTab) => void;
+  onSelectAccountFilter: (accountId: string) => void;
+  onSearchChange: (q: string) => void;
+  onSetViewMode: (mode: ViewMode) => void;
+  onNavigateFolder: (folder: DriveFile) => void;
+  onNavigateBreadcrumb: (index: number) => void;
+  onNavigateUp: () => void;
+  onRefresh: () => void;
+  onRefreshStorage: () => void;
+  onUpdateAccountLimits: (updatedAccounts: DriveAccountConfig[]) => void;
+  onRequestUpload: (
+    files: FileList | File[],
+    directFolder?: { id: string; name: string; accountId: string }
+  ) => void;
+  onRequestCreateFolder: () => void;
+  onOpenSetupModal: () => void;
+  onPreviewItem: (file: DriveFile) => void;
+  onRenameItem: (file: DriveFile) => void;
+  onDuplicateItem: (file: DriveFile) => void;
+  onShareItem: (file: DriveFile) => void;
+  onShowFileInfo: (file: DriveFile) => void;
+  onDeleteItem: (file: DriveFile) => void;
+  onBatchDeleteItems?: (files: DriveFile[]) => void;
+  onTransferItems?: (files: DriveFile[], targetAccountId: string, mode: 'copy' | 'move') => void;
+  onCopyLink?: (files: DriveFile[]) => void;
+  onSaveAndCalculateFolder: (
+    folderId: string,
+    folderName: string,
+    parentId: string,
+    pathLabel: string,
+    accountId: string
+  ) => void;
+  onOpenSavedFolder: (folder: SavedFolderRecord) => void;
+  onRemoveSavedFolder: (folderId: string) => void;
+}
+
+type TypeFilter = 'all' | 'folders' | 'images' | 'pdf' | 'docs' | 'video';
+type SortKey = 'name' | 'modified' | 'size';
+
+function ItemContextMenu({
+  item,
+  validAccounts,
+  storageMap,
+  savedInfo,
+  isCalculating,
+  currentCrumbId,
+  onClose,
+  onOpenItem,
+  onTriggerUploadToFolder,
+  onSaveAndCalculateFolder,
+  onRenameItem,
+  onDuplicateItem,
+  onShareItem,
+  onShowFileInfo,
+  onCopyLink,
+  onTransferItems,
+  onDeleteItem,
+}: {
+  item: DriveFile;
+  validAccounts: DriveAccountConfig[];
+  storageMap: Record<string, AccountStorageInfo>;
+  savedInfo?: SavedFolderRecord;
+  isCalculating: boolean;
+  currentCrumbId: string;
+  onClose: () => void;
+  onOpenItem: () => void;
+  onTriggerUploadToFolder?: () => void;
+  onSaveAndCalculateFolder?: () => void;
+  onRenameItem: () => void;
+  onDuplicateItem: () => void;
+  onShareItem: () => void;
+  onShowFileInfo: () => void;
+  onCopyLink: () => void;
+  onTransferItems?: (targetAccountId: string, mode: 'copy' | 'move') => void;
+  onDeleteItem: () => void;
+}) {
+  const [submenu, setSubmenu] = useState<'open' | 'share' | 'organize' | null>(null);
+  const folder = isFolder(item.mimeType);
+  const previewOk = !folder && isPreviewable(item.mimeType);
+  const driveLink =
+    item.webViewLink ||
+    (folder
+      ? `https://drive.google.com/drive/folders/${item.id}`
+      : `https://drive.google.com/file/d/${item.id}/view`);
+
+  return (
+    <div
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+      className="absolute right-0 top-full z-50 mt-1 w-72 max-w-[calc(100vw-2rem)] max-h-[75dvh] overflow-y-auto rounded-lg border border-[#E1E3E1] bg-white py-1.5 text-[13px] text-[#1F1F1F] shadow-[0_4px_16px_rgba(60,64,67,0.24)]"
+    >
+      {/* Otwórz w */}
+      <button
+        type="button"
+        onClick={() => setSubmenu((s) => (s === 'open' ? null : 'open'))}
+        className="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+      >
+        <span className="flex items-center gap-3">
+          <Maximize2 className="h-4 w-4 shrink-0 text-[#444746]" />
+          <span>Otwórz w</span>
+        </span>
+        {submenu === 'open' ? (
+          <ChevronDown className="h-4 w-4 text-[#5F6368]" />
+        ) : (
+          <ChevronRight className="h-4 w-4 text-[#5F6368]" />
+        )}
+      </button>
+
+      {submenu === 'open' && (
+        <div className="border-y border-[#E1E3E1] bg-[#F8FAFD] py-1">
+          {(folder || previewOk) && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenItem();
+              }}
+              className="flex w-full items-center gap-2.5 pl-9 pr-3.5 py-1.5 text-left text-[12px] hover:bg-[#E9EEF6]"
+            >
+              {folder ? (
+                <FolderOpen className="h-3.5 w-3.5 text-[#444746]" />
+              ) : (
+                <Eye className="h-3.5 w-3.5 text-[#444746]" />
+              )}
+              <span>{folder ? 'Otwórz w aplikacji' : 'Podgląd w aplikacji'}</span>
+            </button>
+          )}
+          <a
+            href={driveLink}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={onClose}
+            className="flex w-full items-center gap-2.5 pl-9 pr-3.5 py-1.5 text-left text-[12px] hover:bg-[#E9EEF6]"
+          >
+            <ExternalLink className="h-3.5 w-3.5 text-[#444746]" />
+            <span>Dysk Google (nowa karta)</span>
+          </a>
+        </div>
+      )}
+
+      <div className="my-1 border-t border-[#E1E3E1]" />
+
+      {/* Pobierz / Wyślij do folderu */}
+      {!folder ? (
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            void downloadAuthorizedFile(
+              `/api/drive/preview/${encodeURIComponent(item.id)}?download=1`,
+              item.name
+            );
+          }}
+          className="flex w-full items-center gap-3 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+        >
+          <Download className="h-4 w-4 shrink-0 text-[#444746]" />
+          <span>Pobierz</span>
+        </button>
+      ) : (
+        onTriggerUploadToFolder && (
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onTriggerUploadToFolder();
+            }}
+            className="flex w-full items-center gap-3 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+          >
+            <Upload className="h-4 w-4 shrink-0 text-[#444746]" />
+            <span>Prześlij plik tutaj</span>
+          </button>
+        )
+      )}
+
+      {/* Zmień nazwę */}
+      <button
+        type="button"
+        onClick={() => {
+          onClose();
+          onRenameItem();
+        }}
+        className="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+      >
+        <span className="flex items-center gap-3">
+          <Pencil className="h-4 w-4 shrink-0 text-[#444746]" />
+          <span>Zmień nazwę</span>
+        </span>
+        <span className="hidden sm:inline text-[11px] text-[#5F6368]">Ctrl+Alt+E</span>
+      </button>
+
+      {/* Utwórz kopię */}
+      {!folder && (
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            onDuplicateItem();
+          }}
+          className="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+        >
+          <span className="flex items-center gap-3">
+            <Copy className="h-4 w-4 shrink-0 text-[#444746]" />
+            <span>Utwórz kopię</span>
+          </span>
+          <span className="hidden sm:inline text-[10px] text-[#5F6368]">Ctrl+C, Ctrl+V</span>
+        </button>
+      )}
+
+      <div className="my-1 border-t border-[#E1E3E1]" />
+
+      {/* Udostępnij */}
+      <button
+        type="button"
+        onClick={() => setSubmenu((s) => (s === 'share' ? null : 'share'))}
+        className="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+      >
+        <span className="flex items-center gap-3">
+          <UserPlus className="h-4 w-4 shrink-0 text-[#444746]" />
+          <span>Udostępnij</span>
+        </span>
+        {submenu === 'share' ? (
+          <ChevronDown className="h-4 w-4 text-[#5F6368]" />
+        ) : (
+          <ChevronRight className="h-4 w-4 text-[#5F6368]" />
+        )}
+      </button>
+
+      {submenu === 'share' && (
+        <div className="border-y border-[#E1E3E1] bg-[#F8FAFD] py-1">
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onShareItem();
+            }}
+            className="flex w-full items-center gap-2.5 pl-9 pr-3.5 py-1.5 text-left text-[12px] hover:bg-[#E9EEF6]"
+          >
+            <UserPlus className="h-3.5 w-3.5 text-[#0B57D0]" />
+            <span>Udostępnij osobie...</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onCopyLink();
+            }}
+            className="flex w-full items-center gap-2.5 pl-9 pr-3.5 py-1.5 text-left text-[12px] hover:bg-[#E9EEF6]"
+          >
+            <Link2 className="h-3.5 w-3.5 text-[#444746]" />
+            <span>Kopiuj link</span>
+          </button>
+        </div>
+      )}
+
+      {/* Porządkuj */}
+      <button
+        type="button"
+        onClick={() => setSubmenu((s) => (s === 'organize' ? null : 'organize'))}
+        className="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+      >
+        <span className="flex items-center gap-3">
+          <FolderInput className="h-4 w-4 shrink-0 text-[#444746]" />
+          <span>Porządkuj</span>
+        </span>
+        {submenu === 'organize' ? (
+          <ChevronDown className="h-4 w-4 text-[#5F6368]" />
+        ) : (
+          <ChevronRight className="h-4 w-4 text-[#5F6368]" />
+        )}
+      </button>
+
+      {submenu === 'organize' && (
+        <div className="border-y border-[#E1E3E1] bg-[#F8FAFD] py-1">
+          {folder && onSaveAndCalculateFolder && (
+            <button
+              type="button"
+              disabled={isCalculating}
+              onClick={() => {
+                onClose();
+                onSaveAndCalculateFolder();
+              }}
+              className="flex w-full items-center gap-2.5 pl-9 pr-3.5 py-1.5 text-left text-[12px] hover:bg-[#E9EEF6]"
+            >
+              {savedInfo ? (
+                <BookmarkCheck className="h-3.5 w-3.5 text-[#0B57D0]" />
+              ) : (
+                <Star className="h-3.5 w-3.5 text-[#444746]" />
+              )}
+              <span>{savedInfo ? 'Przelicz rozmiar folderu' : 'Dodaj do oznaczonych'}</span>
+            </button>
+          )}
+          {!folder && validAccounts.length > 0 && onTransferItems && (
+            <>
+              <p className="pl-9 pr-3.5 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#5F6368]">
+                Przenieś na konto
+              </p>
+              {validAccounts.map((acc) => {
+                const info = storageMap[acc.id];
+                const disabledSameRoot = !currentCrumbId && item.sourceAccountId === acc.id;
+                return (
+                  <button
+                    key={`mv-${acc.id}`}
+                    type="button"
+                    disabled={disabledSameRoot}
+                    onClick={() => {
+                      onClose();
+                      onTransferItems(acc.id, 'move');
+                    }}
+                    className="flex w-full items-center justify-between gap-2 pl-9 pr-3.5 py-1.5 text-left text-[12px] hover:bg-[#E9EEF6] disabled:opacity-45"
+                  >
+                    <span className="truncate">{acc.name}</span>
+                    {info && !info.loading && (
+                      <span className="font-mono text-[10px] text-[#188038] shrink-0">
+                        {formatBytes(info.freeBytes)}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+              <p className="pl-9 pr-3.5 pt-1.5 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#5F6368]">
+                Skopiuj na konto
+              </p>
+              {validAccounts.map((acc) => {
+                const info = storageMap[acc.id];
+                return (
+                  <button
+                    key={`cp-${acc.id}`}
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onTransferItems(acc.id, 'copy');
+                    }}
+                    className="flex w-full items-center justify-between gap-2 pl-9 pr-3.5 py-1.5 text-left text-[12px] hover:bg-[#E9EEF6]"
+                  >
+                    <span className="truncate">{acc.name}</span>
+                    {info && !info.loading && (
+                      <span className="font-mono text-[10px] text-[#188038] shrink-0">
+                        {formatBytes(info.freeBytes)}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </>
+          )}
+          {folder && !onSaveAndCalculateFolder && (
+            <p className="pl-9 pr-3.5 py-1.5 text-[11px] text-[#5F6368]">Brak dodatkowych akcji</p>
+          )}
+        </div>
+      )}
+
+      {/* Informacje o pliku */}
+      <button
+        type="button"
+        onClick={() => {
+          onClose();
+          onShowFileInfo();
+        }}
+        className="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+      >
+        <span className="flex items-center gap-3">
+          <Info className="h-4 w-4 shrink-0 text-[#444746]" />
+          <span>{folder ? 'Informacje o folderze' : 'Informacje o pliku'}</span>
+        </span>
+        <ChevronRight className="h-4 w-4 text-[#5F6368]" />
+      </button>
+
+      <div className="my-1 border-t border-[#E1E3E1]" />
+
+      {/* Przenieś do kosza */}
+      <button
+        type="button"
+        onClick={() => {
+          onClose();
+          onDeleteItem();
+        }}
+        className="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left text-[#D93025] hover:bg-[#FCE8E6]"
+      >
+        <span className="flex items-center gap-3">
+          <Trash2 className="h-4 w-4 shrink-0" />
+          <span>Przenieś do kosza</span>
+        </span>
+        <span className="hidden sm:inline text-[11px] opacity-80">Delete</span>
+      </button>
+    </div>
+  );
+}
+
+function UnifiedThumbnail({
+  file,
+}: {
+  file: DriveFile;
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState<boolean>(() =>
+    Boolean(getCachedThumbnailUrlForFile(file.id))
+  );
+
+  useEffect(() => {
+    if (inView) return;
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setInView(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '250px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [inView, file.id]);
+
+  const { objectUrl, loading, error } = useAuthorizedMediaUrl(
+    inView ? `/api/drive/thumbnail/${encodeURIComponent(file.id)}?size=480` : null
+  );
+  const { Icon, colorClass, label } = getFileIconMeta(file.mimeType);
+
+  return (
+    <div
+      ref={containerRef}
+      className="group/thumb relative flex h-32 sm:h-40 w-full items-center justify-center overflow-hidden rounded-lg border border-[#E1E3E1]/60 bg-white"
+    >
+      {objectUrl && !error ? (
+        <img
+          src={objectUrl}
+          alt={file.name}
+          loading="lazy"
+          draggable={false}
+          className="h-full w-full object-cover transition-transform duration-200 group-hover/thumb:scale-[1.02]"
+        />
+      ) : !inView || loading ? (
+        <div className="h-full w-full animate-pulse bg-[#E9EEF6]" />
+      ) : (
+        <div className="flex flex-col items-center justify-center gap-2 p-3 text-center">
+          <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[#F0F4F9]">
+            <Icon className={`h-7 w-7 ${colorClass}`} />
+          </div>
+          <span className="text-[11px] font-medium text-[#5F6368]">{label}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StorageLimitsModal({
+  accounts,
+  storageMap,
+  onSave,
+  onClose,
+}: {
+  accounts: DriveAccountConfig[];
+  storageMap: Record<string, AccountStorageInfo>;
+  onSave: (updatedAccounts: DriveAccountConfig[]) => void;
+  onClose: () => void;
+}) {
+  const [draft, setDraft] = useState<DriveAccountConfig[]>(() =>
+    accounts.map((a) => ({ ...a }))
+  );
+  const [usedDraftText, setUsedDraftText] = useState<Record<string, string>>({});
+
+  const validDraft = draft.filter((a) => a.folderId.trim().length > 0);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    onSave(draft);
+    onClose();
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 p-0 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] backdrop-blur-xs sm:items-center sm:p-4"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div className="flex max-h-[90dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border border-[#E1E3E1] bg-white shadow-2xl sm:rounded-2xl">
+        <div className="flex items-center justify-between border-b border-[#E1E3E1] px-5 py-4">
+          <div className="flex items-center gap-2.5">
+            <Cloud className="h-5 w-5 text-[#0B57D0]" />
+            <h3 className="text-[15px] font-semibold text-[#1F1F1F]">
+              Limity i zajęte miejsce na kontach
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Zamknij"
+            className="rounded-full p-1.5 text-[#444746] hover:bg-[#F0F4F9]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-4 p-5">
+          <div className="max-h-80 space-y-3 overflow-y-auto pr-1">
+            {validDraft.map((acc, idx) => {
+              const info = storageMap[acc.id];
+              const folderBytes = info?.folderBytes ?? 0;
+              const extraBytes = Math.round((acc.extraUsedGb ?? 0) * GIB);
+              const usedBytes = folderBytes + extraBytes;
+              const limitGb =
+                typeof acc.quotaLimitGb === 'number' && acc.quotaLimitGb > 0
+                  ? acc.quotaLimitGb
+                  : 15;
+              const limitBytes = Math.round(limitGb * GIB);
+              const freeBytes = Math.max(0, limitBytes - usedBytes);
+              const pct =
+                limitBytes > 0 ? Math.min(100, Math.round((usedBytes / limitBytes) * 100)) : 0;
+              const computedUsedStr = Number((usedBytes / GIB).toFixed(2)).toString();
+              const usedFieldVal =
+                usedDraftText[acc.id] !== undefined ? usedDraftText[acc.id] : computedUsedStr;
+
+              return (
+                <div
+                  key={acc.id}
+                  className="space-y-2.5 rounded-xl border border-[#E1E3E1] bg-[#F8FAFD] p-3.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="truncate font-semibold text-[#1F1F1F]">
+                      #{idx + 1} · {acc.name}
+                    </span>
+                    <span className="font-mono text-[11px] font-semibold tabular-nums text-[#188038] shrink-0">
+                      Wolne: {formatBytes(freeBytes)}
+                    </span>
+                  </div>
+
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E1E3E1]">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        pct > 90 ? 'bg-[#D93025]' : pct > 75 ? 'bg-[#F29900]' : 'bg-[#0B57D0]'
+                      }`}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <span className="font-mono text-[11px] tabular-nums text-[#444746]">
+                      Zajęte: {formatBytes(usedBytes)} / {formatBytes(limitBytes)}
+                      {folderBytes > 0 ? ` (Drive: ${formatBytes(folderBytes)})` : ''}
+                    </span>
+
+                    <div className="flex items-center gap-2.5">
+                      <label className="flex items-center gap-1.5 text-[11px] font-medium text-[#444746]">
+                        <span>Zajęte (GB)</span>
+                        <input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          value={usedFieldVal}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setUsedDraftText((prev) => ({ ...prev, [acc.id]: raw }));
+                            const parsed = Number(raw.replace(',', '.'));
+                            if (Number.isFinite(parsed) && parsed >= 0) {
+                              const folderGb = folderBytes / GIB;
+                              const nextExtra = Math.max(
+                                0,
+                                Number((parsed - folderGb).toFixed(4))
+                              );
+                              setDraft((prev) =>
+                                prev.map((item) =>
+                                  item.id === acc.id ? { ...item, extraUsedGb: nextExtra } : item
+                                )
+                              );
+                            }
+                          }}
+                          onBlur={() => {
+                            setUsedDraftText((prev) => {
+                              const copy = { ...prev };
+                              delete copy[acc.id];
+                              return copy;
+                            });
+                          }}
+                          className="w-20 rounded-lg border border-[#C4C7C5] bg-white px-2 py-1 text-right font-mono text-[16px] sm:text-xs text-[#1F1F1F] tabular-nums focus:border-[#0B57D0] focus:outline-none"
+                        />
+                      </label>
+
+                      <label className="flex items-center gap-1.5 text-[11px] font-medium text-[#444746]">
+                        <span>Limit (GB)</span>
+                        <input
+                          type="number"
+                          min={0.1}
+                          step="0.5"
+                          value={limitGb}
+                          onChange={(e) => {
+                            const parsed = Number(e.target.value.replace(',', '.'));
+                            setDraft((prev) =>
+                              prev.map((item) =>
+                                item.id === acc.id
+                                  ? {
+                                      ...item,
+                                      quotaLimitGb:
+                                        Number.isFinite(parsed) && parsed > 0 ? parsed : 15,
+                                    }
+                                  : item
+                              )
+                            );
+                          }}
+                          className="w-20 rounded-lg border border-[#C4C7C5] bg-white px-2 py-1 text-right font-mono text-[16px] sm:text-xs text-[#1F1F1F] tabular-nums focus:border-[#0B57D0] focus:outline-none"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center justify-end gap-2 border-t border-[#E1E3E1] pt-3.5">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-full px-4 py-2 text-xs font-medium text-[#0B57D0] hover:bg-[#EDF2FA]"
+            >
+              Anuluj
+            </button>
+            <button
+              type="submit"
+              className="rounded-full bg-[#0B57D0] px-5 py-2 text-xs font-medium text-white hover:bg-[#0842A0]"
+            >
+              Zapisz limity
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+export function UnifiedDriveView({
+  serviceConfigured,
+  viewMode,
+  accounts,
+  storageMap,
+  storageLoading,
+  files,
+  sharedFiles,
+  loading,
+  error,
+  breadcrumbs,
+  savedFolders,
+  calculatingFolderId,
+  searchQuery,
+  activeNav,
+  selectedAccountFilter,
+  mobileSidebarOpen,
+  onCloseMobileSidebar,
+  onChangeNav,
+  onSelectAccountFilter,
+  onSetViewMode,
+  onNavigateFolder,
+  onNavigateBreadcrumb,
+  onNavigateUp,
+  onRefresh,
+  onRefreshStorage,
+  onUpdateAccountLimits,
+  onRequestUpload,
+  onRequestCreateFolder,
+  onOpenSetupModal,
+  onPreviewItem,
+  onRenameItem,
+  onDuplicateItem,
+  onShareItem,
+  onShowFileInfo,
+  onDeleteItem,
+  onBatchDeleteItems,
+  onTransferItems,
+  onCopyLink,
+  onSaveAndCalculateFolder,
+  onOpenSavedFolder,
+  onRemoveSavedFolder,
+}: UnifiedDriveViewProps) {
+  const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
+  const [sortBy, setSortBy] = useState<SortKey>('name');
+  const [sortAsc, setSortAsc] = useState<boolean>(true);
+  const [newMenuOpen, setNewMenuOpen] = useState(false);
+  const [fabMenuOpen, setFabMenuOpen] = useState(false);
+  const [openCardMenuId, setOpenCardMenuId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [selectionMenuOpen, setSelectionMenuOpen] = useState(false);
+  const [selectionTransferMenu, setSelectionTransferMenu] = useState<'copy' | 'move' | null>(null);
+  const [accountsExpanded, setAccountsExpanded] = useState(false);
+  const [limitsModalOpen, setLimitsModalOpen] = useState(false);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [dragTargetFolder, setDragTargetFolder] = useState<{
+    id: string;
+    name: string;
+    accountId: string;
+  } | null>(null);
+
+  const dragCounterRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const directUploadFolderRef = useRef<{ id: string; name: string; accountId: string } | null>(null);
+
+  // Close popover menus when clicking outside
+  useEffect(() => {
+    if (!newMenuOpen && !fabMenuOpen && !openCardMenuId && !selectionMenuOpen && !selectionTransferMenu) return;
+    const handleDocClick = () => {
+      setNewMenuOpen(false);
+      setFabMenuOpen(false);
+      setOpenCardMenuId(null);
+      setSelectionMenuOpen(false);
+      setSelectionTransferMenu(null);
+    };
+    window.addEventListener('click', handleDocClick);
+    return () => window.removeEventListener('click', handleDocClick);
+  }, [newMenuOpen, fabMenuOpen, openCardMenuId, selectionMenuOpen, selectionTransferMenu]);
+
+  // Clear selection when changing folder/tab/account filter or pressing Escape
+  useEffect(() => {
+    setSelectedIds(new Set());
+    setSelectionMenuOpen(false);
+    setSelectionTransferMenu(null);
+  }, [activeNav, selectedAccountFilter, breadcrumbs]);
+
+  // Selection keyboard shortcuts handled below after selectedItems handlers
+
+  const validAccounts = useMemo(
+    () => accounts.filter((a) => a.folderId.trim().length > 0),
+    [accounts]
+  );
+
+  // Total storage across all connected accounts
+  const storageTotals = useMemo(() => {
+    let used = 0;
+    let limit = 0;
+    for (const acc of validAccounts) {
+      const info = storageMap[acc.id];
+      const accLimit = info?.limitBytes ?? Math.round((acc.quotaLimitGb || 15) * GIB);
+      const accUsed = info?.usedBytes ?? Math.round((acc.extraUsedGb || 0) * GIB);
+      limit += accLimit;
+      used += accUsed;
+    }
+    const free = Math.max(0, limit - used);
+    const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+    return { used, limit, free, pct };
+  }, [validAccounts, storageMap]);
+
+  const savedFolderMap = useMemo(
+    () => new Map(savedFolders.map((f) => [f.id, f])),
+    [savedFolders]
+  );
+
+  const currentCrumb = breadcrumbs[breadcrumbs.length - 1];
+
+  const isSharedRoot = activeNav === 'shared' && breadcrumbs.length === 0;
+  const activeSourceFiles = isSharedRoot ? sharedFiles : files;
+
+  const filteredFiles = useMemo(() => {
+    const queryLower = searchQuery.trim().toLowerCase();
+
+    const list = activeSourceFiles.filter((item) => {
+      if (selectedAccountFilter !== 'all' && breadcrumbs.length === 0 && !isSharedRoot) {
+        if (item.sourceAccountId !== selectedAccountFilter) return false;
+      }
+      if (queryLower && !item.name.toLowerCase().includes(queryLower)) {
+        return false;
+      }
+      if (activeNav === 'recent' && isFolder(item.mimeType)) {
+        return false;
+      }
+      if (typeFilter === 'folders') return isFolder(item.mimeType);
+      if (typeFilter === 'images') return item.mimeType.startsWith('image/');
+      if (typeFilter === 'pdf') return item.mimeType === 'application/pdf';
+      if (typeFilter === 'docs') {
+        return (
+          item.mimeType.includes('document') ||
+          item.mimeType.includes('spreadsheet') ||
+          item.mimeType.includes('presentation') ||
+          item.mimeType.includes('word') ||
+          item.mimeType.includes('excel')
+        );
+      }
+      if (typeFilter === 'video') return item.mimeType.startsWith('video/');
+      return true;
+    });
+
+    const effectiveSort: SortKey = activeNav === 'recent' ? 'modified' : sortBy;
+
+    return [...list].sort((a, b) => {
+      const aFolder = isFolder(a.mimeType) ? 0 : 1;
+      const bFolder = isFolder(b.mimeType) ? 0 : 1;
+      if (aFolder !== bFolder && activeNav !== 'recent') return aFolder - bFolder;
+
+      let cmp = 0;
+      if (effectiveSort === 'modified') {
+        cmp =
+          new Date(b.modifiedTime || 0).getTime() - new Date(a.modifiedTime || 0).getTime();
+      } else if (effectiveSort === 'size') {
+        cmp = (Number(b.size) || 0) - (Number(a.size) || 0);
+      } else {
+        cmp = (a.name || '').localeCompare(b.name || '', 'pl', { sensitivity: 'base' });
+      }
+      return sortAsc ? cmp : -cmp;
+    });
+  }, [
+    activeSourceFiles,
+    isSharedRoot,
+    selectedAccountFilter,
+    breadcrumbs.length,
+    searchQuery,
+    activeNav,
+    typeFilter,
+    sortBy,
+    sortAsc,
+  ]);
+
+  const folderItems = filteredFiles.filter((f) => isFolder(f.mimeType));
+  const fileItems = filteredFiles.filter((f) => !isFolder(f.mimeType));
+
+  const selectedItems = useMemo(
+    () => filteredFiles.filter((f) => selectedIds.has(f.id)),
+    [filteredFiles, selectedIds]
+  );
+
+  const handleSelectItem = (e: React.MouseEvent, item: DriveFile) => {
+    e.stopPropagation();
+    setOpenCardMenuId(null);
+    setSelectionMenuOpen(false);
+    setSelectionTransferMenu(null);
+    if (e.ctrlKey || e.metaKey) {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(item.id)) next.delete(item.id);
+        else next.add(item.id);
+        return next;
+      });
+    } else {
+      setSelectedIds(new Set([item.id]));
+    }
+  };
+
+  const handleOpenItem = (e: React.MouseEvent, item: DriveFile) => {
+    e.stopPropagation();
+    setOpenCardMenuId(null);
+    if (isFolder(item.mimeType)) {
+      onNavigateFolder(item);
+    } else if (isPreviewable(item.mimeType)) {
+      onPreviewItem(item);
+    } else {
+      void downloadAuthorizedFile(
+        `/api/drive/preview/${encodeURIComponent(item.id)}?download=1`,
+        item.name
+      );
+    }
+  };
+
+  const handleDownloadSelected = () => {
+    const downloadable = selectedItems.filter((f) => !isFolder(f.mimeType));
+    for (const item of downloadable) {
+      void downloadAuthorizedFile(
+        `/api/drive/preview/${encodeURIComponent(item.id)}?download=1`,
+        item.name
+      );
+    }
+  };
+
+  const handleDeleteSelected = () => {
+    if (selectedItems.length === 0) return;
+    if (selectedItems.length === 1) {
+      onDeleteItem(selectedItems[0]);
+    } else if (onBatchDeleteItems) {
+      onBatchDeleteItems(selectedItems);
+      setSelectedIds(new Set());
+    } else {
+      onDeleteItem(selectedItems[0]);
+    }
+  };
+
+  const handleCopySelectedLink = () => {
+    if (selectedItems.length === 0) return;
+    if (onCopyLink) {
+      onCopyLink(selectedItems);
+    } else {
+      const links = selectedItems
+        .map((f) => f.webViewLink || `https://drive.google.com/file/d/${f.id}/view`)
+        .join('\n');
+      void navigator.clipboard?.writeText(links);
+    }
+  };
+
+  useEffect(() => {
+    if (selectedItems.length === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+        return;
+      }
+      if (e.key === 'Escape') {
+        setSelectedIds(new Set());
+        setSelectionMenuOpen(false);
+        setSelectionTransferMenu(null);
+      } else if (e.key === 'Delete') {
+        e.preventDefault();
+        if (selectedItems.length === 1) {
+          onDeleteItem(selectedItems[0]);
+        } else if (onBatchDeleteItems) {
+          onBatchDeleteItems(selectedItems);
+          setSelectedIds(new Set());
+        } else {
+          onDeleteItem(selectedItems[0]);
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === 'e') {
+        if (selectedItems.length === 1) {
+          e.preventDefault();
+          onRenameItem(selectedItems[0]);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedItems, onDeleteItem, onBatchDeleteItems, onRenameItem]);
+
+  const triggerFilePicker = (directFolder?: { id: string; name: string; accountId: string }) => {
+    if (!serviceConfigured || validAccounts.length === 0) {
+      onOpenSetupModal();
+      return;
+    }
+    directUploadFolderRef.current = directFolder || null;
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+      fileInputRef.current.click();
+    }
+    setNewMenuOpen(false);
+    setFabMenuOpen(false);
+    onCloseMobileSidebar();
+  };
+
+  const navItemClass = (isActive: boolean) =>
+    `flex w-full items-center gap-3 rounded-full px-3.5 py-2 text-[14px] transition-colors ${
+      isActive
+        ? 'bg-[#C2E7FF] font-medium text-[#001D35]'
+        : 'font-normal text-[#1F1F1F] hover:bg-[#E9EEF6]'
+    }`;
+
+  const sidebarContent = (
+    <div className="flex h-full flex-col justify-between px-3 pb-4 pt-1 select-none">
+      <div>
+        {/* + Nowy elevated Google Drive button */}
+        <div
+          className="relative mb-4"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            onClick={() => setNewMenuOpen((prev) => !prev)}
+            className="inline-flex items-center gap-3 rounded-2xl bg-white px-5 py-3.5 text-[14px] font-medium text-[#1F1F1F] shadow-[0_1px_2px_0_rgba(60,64,67,0.3),0_1px_3px_1px_rgba(60,64,67,0.15)] transition-all hover:bg-[#EDF2FA] hover:shadow-[0_1px_3px_0_rgba(60,64,67,0.3),0_4px_8px_3px_rgba(60,64,67,0.15)]"
+          >
+            <Plus className="h-5 w-5 text-[#1F1F1F]" />
+            <span>Nowy</span>
+          </button>
+
+          {newMenuOpen && (
+            <div className="absolute left-0 top-full z-40 mt-2 w-60 rounded-lg border border-[#E1E3E1] bg-white py-2 text-[14px] text-[#1F1F1F] shadow-[0_4px_12px_rgba(60,64,67,0.22)]">
+              <button
+                type="button"
+                onClick={() => triggerFilePicker()}
+                className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-[#F0F4F9]"
+              >
+                <Upload className="h-4 w-4 text-[#444746]" />
+                <span>Prześlij plik</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNewMenuOpen(false);
+                  onCloseMobileSidebar();
+                  if (!serviceConfigured || validAccounts.length === 0) {
+                    onOpenSetupModal();
+                  } else {
+                    onRequestCreateFolder();
+                  }
+                }}
+                className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-[#F0F4F9]"
+              >
+                <FolderPlus className="h-4 w-4 text-[#444746]" />
+                <span>Nowy folder</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Google Drive Sidebar Navigation */}
+        <nav className="space-y-0.5">
+          <button
+            type="button"
+            onClick={() => {
+              onChangeNav('home');
+              onSelectAccountFilter('all');
+              onCloseMobileSidebar();
+            }}
+            className={navItemClass(activeNav === 'home')}
+          >
+            <HardDrive className="h-[18px] w-[18px] shrink-0 text-[#444746]" />
+            <span className="truncate">Strona główna</span>
+          </button>
+
+          <div>
+            <div
+              className={`flex w-full items-center rounded-full pr-2 text-[14px] transition-colors ${
+                activeNav === 'drive' && selectedAccountFilter === 'all'
+                  ? 'bg-[#C2E7FF] font-medium text-[#001D35]'
+                  : 'font-normal text-[#1F1F1F] hover:bg-[#E9EEF6]'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => setAccountsExpanded((prev) => !prev)}
+                aria-label="Rozwiń konta"
+                className="flex h-8 w-6 shrink-0 items-center justify-center rounded-full text-[#444746] hover:bg-black/5"
+              >
+                {accountsExpanded ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onChangeNav('drive');
+                  onSelectAccountFilter('all');
+                  onCloseMobileSidebar();
+                }}
+                className="flex min-w-0 flex-1 items-center gap-2.5 py-2 text-left"
+              >
+                <HardDrive className="h-[18px] w-[18px] shrink-0" />
+                <span className="truncate">Mój dysk</span>
+              </button>
+            </div>
+
+            {accountsExpanded && validAccounts.length > 0 && (
+              <div className="mt-0.5 space-y-0.5 pl-6">
+                {validAccounts.map((acc, idx) => {
+                  const info = storageMap[acc.id];
+                  const isSel = activeNav === 'drive' && selectedAccountFilter === acc.id;
+                  return (
+                    <button
+                      key={acc.id}
+                      type="button"
+                      onClick={() => {
+                        onChangeNav('drive');
+                        onSelectAccountFilter(isSel ? 'all' : acc.id);
+                        onCloseMobileSidebar();
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-full px-3 py-1.5 text-left text-[13px] transition-colors ${
+                        isSel
+                          ? 'bg-[#C2E7FF] font-medium text-[#001D35]'
+                          : 'text-[#444746] hover:bg-[#E9EEF6] hover:text-[#1F1F1F]'
+                      }`}
+                    >
+                      <span className="truncate">
+                        #{idx + 1} {acc.name}
+                      </span>
+                      {info && !info.loading && (
+                        <span className="font-mono text-[11px] tabular-nums text-[#188038] shrink-0">
+                          {formatBytes(info.freeBytes)}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="my-2.5" />
+
+          <button
+            type="button"
+            onClick={() => {
+              onChangeNav('shared');
+              onCloseMobileSidebar();
+            }}
+            className={navItemClass(activeNav === 'shared')}
+          >
+            <Users className="h-[18px] w-[18px] shrink-0 text-[#444746]" />
+            <span className="truncate">Udostępnione mnie</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onChangeNav('recent');
+              onCloseMobileSidebar();
+            }}
+            className={navItemClass(activeNav === 'recent')}
+          >
+            <Clock className="h-[18px] w-[18px] shrink-0 text-[#444746]" />
+            <span className="truncate">Ostatnie</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onChangeNav('saved');
+              onCloseMobileSidebar();
+            }}
+            className={navItemClass(activeNav === 'saved')}
+          >
+            <Star className="h-[18px] w-[18px] shrink-0 text-[#444746]" />
+            <span className="flex-1 truncate text-left">Oznaczone gwiazdką</span>
+            {savedFolders.length > 0 && (
+              <span className="text-[11px] font-medium text-[#5F6368]">
+                {savedFolders.length}
+              </span>
+            )}
+          </button>
+
+          <div className="my-2.5" />
+
+          <button
+            type="button"
+            onClick={() => {
+              onChangeNav('trash');
+              onCloseMobileSidebar();
+            }}
+            className={navItemClass(activeNav === 'trash')}
+          >
+            <Trash2 className="h-[18px] w-[18px] shrink-0 text-[#444746]" />
+            <span className="truncate">Kosz</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onChangeNav('storage');
+              onCloseMobileSidebar();
+            }}
+            className={navItemClass(activeNav === 'storage')}
+          >
+            <Cloud className="h-[18px] w-[18px] shrink-0 text-[#444746]" />
+            <span className="truncate">Miejsce na dane</span>
+          </button>
+        </nav>
+
+        {/* Storage Quota Section (exact Google Drive style) */}
+        <div className="mt-2 px-3.5">
+          <div className="h-1 w-full overflow-hidden rounded-full bg-[#E1E3E1]">
+            <div
+              className={`h-full rounded-full transition-all ${
+                storageTotals.pct > 90
+                  ? 'bg-[#D93025]'
+                  : storageTotals.pct > 75
+                  ? 'bg-[#F29900]'
+                  : 'bg-[#0B57D0]'
+              }`}
+              style={{ width: `${storageTotals.pct}%` }}
+            />
+          </div>
+
+          <p className="mt-2 text-[13px] leading-snug text-[#444746]">
+            wykorzystano {formatBytes(storageTotals.used)} z{' '}
+            {formatBytes(storageTotals.limit)}
+          </p>
+        </div>
+      </div>
+
+      {/* Bottom quick status pill */}
+      {validAccounts.length > 0 && (
+        <div className="mt-4 px-3.5">
+          <button
+            type="button"
+            onClick={onRefreshStorage}
+            disabled={storageLoading}
+            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-[12px] text-[#444746] hover:bg-[#E9EEF6]"
+            title="Przelicz wolne miejsce na kontach"
+          >
+            <span>Połączone konta ({validAccounts.length})</span>
+            <RefreshCw className={`h-3.5 w-3.5 ${storageLoading ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+
+  const rootTitle =
+    activeNav === 'recent'
+      ? 'Ostatnie'
+      : activeNav === 'saved'
+      ? 'Oznaczone gwiazdką'
+      : activeNav === 'shared'
+      ? 'Udostępnione mnie'
+      : activeNav === 'trash'
+      ? 'Kosz'
+      : activeNav === 'storage'
+      ? 'Miejsce na dane'
+      : activeNav === 'home'
+      ? 'Strona główna'
+      : selectedAccountFilter !== 'all'
+      ? validAccounts.find((a) => a.id === selectedAccountFilter)?.name || 'Mój dysk'
+      : 'Mój dysk';
+
+  return (
+    <div className="flex flex-1 min-h-0 bg-[#F8FAFD] px-2 pb-3 sm:px-0 sm:pr-4">
+      {/* Hidden file picker */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const picked = e.target.files ? Array.from(e.target.files) : [];
+          e.target.value = '';
+          if (picked.length > 0) {
+            const direct = directUploadFolderRef.current;
+            directUploadFolderRef.current = null;
+            onRequestUpload(picked, direct || undefined);
+          }
+        }}
+      />
+
+      {/* Desktop Left Sidebar */}
+      <aside className="hidden w-64 shrink-0 bg-[#F8FAFD] md:block">{sidebarContent}</aside>
+
+      {/* Mobile Sidebar Drawer (respects iPhone notch & home indicator safe areas) */}
+      {mobileSidebarOpen && (
+        <div className="fixed inset-0 z-50 flex md:hidden">
+          <div className="fixed inset-0 bg-black/40" onClick={onCloseMobileSidebar} />
+          <aside className="relative z-10 flex h-full w-72 max-w-[85vw] flex-col overflow-y-auto bg-[#F8FAFD] pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] pl-[env(safe-area-inset-left)] shadow-2xl">
+            <div className="mb-2 flex items-center justify-between px-4">
+              <span className="text-[18px] font-medium text-[#444746]">Dysk</span>
+              <button
+                type="button"
+                onClick={onCloseMobileSidebar}
+                aria-label="Zamknij menu"
+                className="rounded-full p-1.5 text-[#444746] hover:bg-[#E9EEF6]"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="flex-1 min-h-0">{sidebarContent}</div>
+          </aside>
+        </div>
+      )}
+
+      {/* Main White Workspace Card (#FFFFFF rounded-2xl) */}
+      <section
+        onDragEnter={(e) => {
+          e.preventDefault();
+          dragCounterRef.current += 1;
+          if (serviceConfigured && validAccounts.length > 0) {
+            setIsDraggingOver(true);
+          }
+        }}
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+          if (serviceConfigured && validAccounts.length > 0 && !isDraggingOver) {
+            setIsDraggingOver(true);
+          }
+        }}
+        onDragLeave={(e) => {
+          e.preventDefault();
+          dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+          if (dragCounterRef.current === 0) {
+            setIsDraggingOver(false);
+            setDragTargetFolder(null);
+          }
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          dragCounterRef.current = 0;
+          setIsDraggingOver(false);
+          const target = dragTargetFolder;
+          setDragTargetFolder(null);
+          if (!serviceConfigured || validAccounts.length === 0) return;
+          const dropped = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+          if (dropped.length > 0) {
+            onRequestUpload(dropped, target || undefined);
+          }
+        }}
+        className={`relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl bg-white transition-all ${
+          isDraggingOver ? 'ring-2 ring-[#0B57D0]' : ''
+        }`}
+      >
+        {/* Drag-and-drop overlay */}
+        {isDraggingOver && !dragTargetFolder && (
+          <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-[#E8F0FE]/90">
+            <div className="rounded-2xl border-2 border-dashed border-[#0B57D0] bg-white px-8 py-6 text-center shadow-lg">
+              <Upload className="mx-auto h-8 w-8 text-[#0B57D0]" />
+              <p className="mt-2.5 text-[15px] font-medium text-[#001D35]">
+                Upuść pliki, aby wybrać konto docelowe i przesłać na Dysk
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* Workspace Top Header (Breadcrumbs + View Mode Pill + Filters + Nazwa Sort) */}
+        <div className="px-3 pt-3 pb-2 sm:px-5 sm:pt-4">
+          {/* Row 1: Breadcrumb Title + [ ≡ | ✓ ⊞ ] + (i) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3">
+            <nav className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto no-scrollbar sm:gap-1.5">
+              {breadcrumbs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onNavigateUp}
+                  aria-label="Wróć wyżej"
+                  className="mr-0.5 rounded-full p-1.5 text-[#444746] hover:bg-[#F0F4F9] shrink-0 sm:mr-1"
+                >
+                  <ArrowUp className="h-4 w-4" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  onChangeNav('drive');
+                  onNavigateBreadcrumb(-1);
+                }}
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[18px] sm:text-[22px] leading-tight whitespace-nowrap transition-colors ${
+                  breadcrumbs.length === 0
+                    ? 'font-normal text-[#1F1F1F] hover:bg-[#F0F4F9]'
+                    : 'font-normal text-[#444746] hover:bg-[#F0F4F9] hover:text-[#1F1F1F]'
+                }`}
+              >
+                <span>{rootTitle}</span>
+                {breadcrumbs.length === 0 && (
+                  <ChevronDown className="h-4 w-4 text-[#444746]" />
+                )}
+              </button>
+
+              {breadcrumbs.map((crumb, idx) => {
+                const isLast = idx === breadcrumbs.length - 1;
+                return (
+                  <div key={`${crumb.id}-${idx}`} className="flex items-center gap-1 shrink-0">
+                    <ChevronRight className="h-4 w-4 sm:h-5 sm:w-5 text-[#444746]" />
+                    <button
+                      type="button"
+                      onClick={() => onNavigateBreadcrumb(idx)}
+                      className={`inline-flex items-center gap-1 max-w-[160px] sm:max-w-[240px] truncate rounded-lg px-2 py-1 text-[18px] sm:text-[22px] leading-tight transition-colors ${
+                        isLast
+                          ? 'font-normal text-[#1F1F1F] hover:bg-[#F0F4F9]'
+                          : 'font-normal text-[#444746] hover:bg-[#F0F4F9]'
+                      }`}
+                    >
+                      <span className="truncate">{crumb.name}</span>
+                      {isLast && <ChevronDown className="h-4 w-4 shrink-0 text-[#444746]" />}
+                    </button>
+                    {isLast && (
+                      <Users className="ml-1 hidden h-4 w-4 text-[#444746] sm:inline-block" aria-hidden="true" />
+                    )}
+                  </div>
+                );
+              })}
+            </nav>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {/* Google Drive View Toggle Pill [ ≡ | ✓ ⊞ ] */}
+              <div
+                className="flex h-8 items-center overflow-hidden rounded-full border border-[#747775]"
+                role="group"
+                aria-label="Widok"
+              >
+                <button
+                  type="button"
+                  onClick={() => onSetViewMode('list')}
+                  title="Widok listy"
+                  className={`flex h-full items-center gap-1.5 px-3.5 text-xs font-medium transition-colors ${
+                    viewMode === 'list'
+                      ? 'bg-[#C2E7FF] text-[#001D35]'
+                      : 'bg-white text-[#444746] hover:bg-[#F0F4F9]'
+                  }`}
+                >
+                  {viewMode === 'list' && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
+                  <Menu className="h-4 w-4" />
+                </button>
+                <div className="h-full w-px bg-[#747775]" />
+                <button
+                  type="button"
+                  onClick={() => onSetViewMode('grid')}
+                  title="Widok siatki"
+                  className={`flex h-full items-center gap-1.5 px-3.5 text-xs font-medium transition-colors ${
+                    viewMode === 'grid'
+                      ? 'bg-[#C2E7FF] text-[#001D35]'
+                      : 'bg-white text-[#444746] hover:bg-[#F0F4F9]'
+                  }`}
+                >
+                  {viewMode === 'grid' && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
+                  <LayoutGrid className="h-4 w-4" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() =>
+                  validAccounts.length > 0 ? setLimitsModalOpen(true) : onOpenSetupModal()
+                }
+                title="Szczegóły miejsca na dyskach"
+                aria-label="Szczegóły"
+                className="flex h-8 w-8 items-center justify-center rounded-full text-[#444746] hover:bg-[#F0F4F9]"
+              >
+                <Info className="h-[18px] w-[18px]" />
+              </button>
+            </div>
+          </div>
+
+          {/* Row 2: Selection Action Pill Bar (when selected) OR Filter Pills */}
+          {activeNav !== 'saved' && activeNav !== 'trash' && activeNav !== 'storage' && (
+            selectedItems.length > 0 ? (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="relative mt-3 flex min-h-10 w-full flex-wrap items-center gap-1 rounded-2xl sm:rounded-full bg-[#F0F4F9] px-2 py-1"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedIds(new Set());
+                    setSelectionMenuOpen(false);
+                    setSelectionTransferMenu(null);
+                  }}
+                  title="Odznacz wszystko (Esc)"
+                  aria-label="Odznacz wszystko"
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+
+                <span className="mr-2 sm:mr-3 text-[13px] font-medium text-[#1F1F1F]">
+                  wybrano {selectedItems.length}
+                </span>
+
+                {selectedItems.length === 1 && (
+                  <button
+                    type="button"
+                    onClick={(e) => handleOpenItem(e, selectedItems[0])}
+                    className="mr-1 inline-flex h-7 items-center gap-1 rounded-full bg-[#C2E7FF] px-2.5 text-xs font-medium text-[#001D35] sm:hidden"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    {isFolder(selectedItems[0].mimeType) ? 'Otwórz' : 'Podgląd'}
+                  </button>
+                )}
+
+                {/* Skopiuj / Oddeleguj na inne konto */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectionMenuOpen(false);
+                      setSelectionTransferMenu((m) => (m === 'copy' ? null : 'copy'));
+                    }}
+                    title="Skopiuj na inne konto"
+                    aria-label="Skopiuj na inne konto"
+                    className={`flex h-8 w-8 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10 ${
+                      selectionTransferMenu === 'copy' ? 'bg-black/10 text-[#0B57D0]' : ''
+                    }`}
+                  >
+                    <UserPlus className="h-[17px] w-[17px]" />
+                  </button>
+                  {selectionTransferMenu === 'copy' && (
+                    <div className="absolute left-0 top-full z-40 mt-1.5 w-64 rounded-xl border border-[#E1E3E1] bg-white py-1.5 text-[13px] text-[#1F1F1F] shadow-xl">
+                      <p className="px-3.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#5F6368]">
+                        Skopiuj na konto
+                      </p>
+                      {validAccounts.map((acc) => {
+                        const info = storageMap[acc.id];
+                        return (
+                          <button
+                            key={acc.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectionTransferMenu(null);
+                              onTransferItems?.(selectedItems, acc.id, 'copy');
+                            }}
+                            className="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+                          >
+                            <span className="truncate font-medium">{acc.name}</span>
+                            {info && !info.loading && (
+                              <span className="font-mono text-[11px] text-[#188038] shrink-0">
+                                {formatBytes(info.freeBytes)}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Pobierz */}
+                <button
+                  type="button"
+                  disabled={selectedItems.every((f) => isFolder(f.mimeType))}
+                  onClick={handleDownloadSelected}
+                  title="Pobierz"
+                  aria-label="Pobierz"
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10 disabled:opacity-40"
+                >
+                  <Download className="h-[17px] w-[17px]" />
+                </button>
+
+                {/* Przenieś na inne konto */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectionMenuOpen(false);
+                      setSelectionTransferMenu((m) => (m === 'move' ? null : 'move'));
+                    }}
+                    title="Przenieś na inne konto"
+                    aria-label="Przenieś na inne konto"
+                    className={`flex h-8 w-8 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10 ${
+                      selectionTransferMenu === 'move' ? 'bg-black/10 text-[#0B57D0]' : ''
+                    }`}
+                  >
+                    <FolderInput className="h-[17px] w-[17px]" />
+                  </button>
+                  {selectionTransferMenu === 'move' && (
+                    <div className="absolute left-0 top-full z-40 mt-1.5 w-64 rounded-xl border border-[#E1E3E1] bg-white py-1.5 text-[13px] text-[#1F1F1F] shadow-xl">
+                      <p className="px-3.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#5F6368]">
+                        Przenieś na konto
+                      </p>
+                      {validAccounts.map((acc) => {
+                        const info = storageMap[acc.id];
+                        return (
+                          <button
+                            key={acc.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectionTransferMenu(null);
+                              onTransferItems?.(selectedItems, acc.id, 'move');
+                              setSelectedIds(new Set());
+                            }}
+                            className="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+                          >
+                            <span className="truncate font-medium">{acc.name}</span>
+                            {info && !info.loading && (
+                              <span className="font-mono text-[11px] text-[#188038] shrink-0">
+                                {formatBytes(info.freeBytes)}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Kosz */}
+                <button
+                  type="button"
+                  onClick={handleDeleteSelected}
+                  title="Przenieś do kosza"
+                  aria-label="Przenieś do kosza"
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-[#FCE8E6] hover:text-[#D93025]"
+                >
+                  <Trash2 className="h-[17px] w-[17px]" />
+                </button>
+
+                {/* Kopiuj link */}
+                <button
+                  type="button"
+                  onClick={handleCopySelectedLink}
+                  title="Kopiuj link"
+                  aria-label="Kopiuj link"
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10"
+                >
+                  <Link2 className="h-[17px] w-[17px]" />
+                </button>
+
+                {/* Więcej działań (⋮) */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectionTransferMenu(null);
+                      setSelectionMenuOpen((prev) => !prev);
+                    }}
+                    title="Więcej działań"
+                    aria-label="Więcej działań"
+                    className="flex h-8 w-8 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10"
+                  >
+                    <MoreVertical className="h-[17px] w-[17px]" />
+                  </button>
+                  {selectionMenuOpen && (
+                    <div className="absolute left-0 top-full z-40 mt-1.5 w-60 rounded-xl border border-[#E1E3E1] bg-white py-1.5 text-[13px] text-[#1F1F1F] shadow-xl">
+                      {selectedItems.length === 1 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              setSelectionMenuOpen(false);
+                              handleOpenItem(e, selectedItems[0]);
+                            }}
+                            className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+                          >
+                            <Eye className="h-4 w-4 text-[#444746]" />
+                            <span>{isFolder(selectedItems[0].mimeType) ? 'Otwórz folder' : 'Podgląd'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectionMenuOpen(false);
+                              onRenameItem(selectedItems[0]);
+                            }}
+                            className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+                          >
+                            <Pencil className="h-4 w-4 text-[#444746]" />
+                            <span>Zmień nazwę</span>
+                          </button>
+                          {!isFolder(selectedItems[0].mimeType) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectionMenuOpen(false);
+                                onDuplicateItem(selectedItems[0]);
+                              }}
+                              className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+                            >
+                              <Copy className="h-4 w-4 text-[#444746]" />
+                              <span>Utwórz kopię</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectionMenuOpen(false);
+                              onShareItem(selectedItems[0]);
+                            }}
+                            className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+                          >
+                            <UserPlus className="h-4 w-4 text-[#444746]" />
+                            <span>Udostępnij osobie...</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectionMenuOpen(false);
+                              onShowFileInfo(selectedItems[0]);
+                            }}
+                            className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+                          >
+                            <Info className="h-4 w-4 text-[#444746]" />
+                            <span>Informacje o pliku</span>
+                          </button>
+                        </>
+                      )}
+                      {selectedItems.some((f) => !isFolder(f.mimeType)) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectionMenuOpen(false);
+                            handleDownloadSelected();
+                          }}
+                          className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+                        >
+                          <Download className="h-4 w-4 text-[#444746]" />
+                          <span>Pobierz</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectionMenuOpen(false);
+                          handleCopySelectedLink();
+                        }}
+                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+                      >
+                        <Link2 className="h-4 w-4 text-[#444746]" />
+                        <span>Kopiuj link</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectionMenuOpen(false);
+                          handleDeleteSelected();
+                        }}
+                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left text-[#D93025] hover:bg-[#FCE8E6]"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                        <span>Przenieś do kosza</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="mt-3 flex items-center gap-2 overflow-x-auto no-scrollbar sm:flex-wrap">
+                <div className="relative shrink-0">
+                  <select
+                    value={typeFilter}
+                    onChange={(e) => setTypeFilter(e.target.value as TypeFilter)}
+                    aria-label="Typ elementu"
+                    className={`h-8 appearance-none rounded-lg border px-3 pr-7 text-[13px] font-medium transition-colors focus:outline-none cursor-pointer ${
+                      typeFilter !== 'all'
+                        ? 'border-[#C2E7FF] bg-[#C2E7FF] text-[#001D35]'
+                        : 'border-[#747775] bg-white text-[#444746] hover:bg-[#F0F4F9]'
+                    }`}
+                  >
+                    <option value="all">Typ elementu</option>
+                    <option value="folders">Foldery</option>
+                    <option value="images">Zdjęcia i obrazy</option>
+                    <option value="pdf">Dokumenty PDF</option>
+                    <option value="docs">Dokumenty i arkusze</option>
+                    <option value="video">Filmy</option>
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#444746]" />
+                </div>
+
+                <div className="relative shrink-0">
+                  <select
+                    value={selectedAccountFilter}
+                    onChange={(e) => onSelectAccountFilter(e.target.value)}
+                    aria-label="Konta"
+                    className={`h-8 appearance-none rounded-lg border px-3 pr-7 text-[13px] font-medium transition-colors focus:outline-none cursor-pointer ${
+                      selectedAccountFilter !== 'all'
+                        ? 'border-[#C2E7FF] bg-[#C2E7FF] text-[#001D35]'
+                        : 'border-[#747775] bg-white text-[#444746] hover:bg-[#F0F4F9]'
+                    }`}
+                  >
+                    <option value="all">Konta ({validAccounts.length})</option>
+                    {validAccounts.map((acc, idx) => (
+                      <option key={acc.id} value={acc.id}>
+                        #{idx + 1} {acc.name}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#444746]" />
+                </div>
+
+                <div className="relative shrink-0">
+                  <select
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value as SortKey)}
+                    aria-label="Zmodyfikowano"
+                    className={`h-8 appearance-none rounded-lg border px-3 pr-7 text-[13px] font-medium transition-colors focus:outline-none cursor-pointer ${
+                      sortBy !== 'name'
+                        ? 'border-[#C2E7FF] bg-[#C2E7FF] text-[#001D35]'
+                        : 'border-[#747775] bg-white text-[#444746] hover:bg-[#F0F4F9]'
+                    }`}
+                  >
+                    <option value="name">Zmodyfikowano</option>
+                    <option value="modified">Najnowsze na górze</option>
+                    <option value="size">Największe na górze</option>
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#444746]" />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => triggerFilePicker()}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#747775] bg-white px-3 text-[13px] font-medium text-[#444746] transition-colors hover:bg-[#F0F4F9]"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>Prześlij pliki</span>
+                </button>
+              </div>
+            )
+          )}
+
+          {/* Row 3: Sort indicator "Nazwa ↑" */}
+          {activeNav !== 'saved' &&
+            activeNav !== 'trash' &&
+            activeNav !== 'storage' &&
+            viewMode === 'grid' &&
+            filteredFiles.length > 0 && (
+              <div className="mt-3 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (sortBy === 'name') {
+                      setSortAsc((prev) => !prev);
+                    } else {
+                      setSortBy('name');
+                      setSortAsc(true);
+                    }
+                  }}
+                  className="inline-flex items-center gap-2 rounded-lg px-1.5 py-1 text-[13px] font-medium text-[#444746] hover:bg-[#F0F4F9]"
+                >
+                  <span>
+                    {sortBy === 'modified'
+                      ? 'Zmodyfikowano'
+                      : sortBy === 'size'
+                      ? 'Rozmiar'
+                      : 'Nazwa'}
+                  </span>
+                  <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#C2E7FF] text-[#001D35]">
+                    {sortAsc ? (
+                      <ArrowUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ArrowDown className="h-3.5 w-3.5" />
+                    )}
+                  </span>
+                </button>
+              </div>
+            )}
+        </div>
+
+        {/* Scrollable Content Body */}
+        <div
+          className="flex-1 overflow-y-auto px-5 pb-6 pt-2"
+          onClick={() => {
+            if (selectedIds.size > 0) {
+              setSelectedIds(new Set());
+              setSelectionMenuOpen(false);
+              setSelectionTransferMenu(null);
+            }
+          }}
+        >
+          {!serviceConfigured || (validAccounts.length === 0 && activeNav !== 'shared') ? (
+            <div className="flex h-full min-h-[360px] flex-col items-center justify-center p-6 text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-full bg-[#F0F4F9]">
+                <HardDrive className="h-7 w-7 text-[#0B57D0]" />
+              </div>
+              <p className="mt-4 text-[16px] font-medium text-[#1F1F1F]">
+                {!serviceConfigured
+                  ? 'Konto usługi nie jest skonfigurowane'
+                  : 'Brak dodanych kont Google Drive'}
+              </p>
+              <button
+                type="button"
+                onClick={onOpenSetupModal}
+                className="mt-4 rounded-full bg-[#0B57D0] px-5 py-2 text-[13px] font-medium text-white hover:bg-[#0842A0]"
+              >
+                Skonfiguruj konta
+              </button>
+            </div>
+          ) : activeNav === 'trash' ? (
+            <div className="flex h-full min-h-[320px] flex-col items-center justify-center text-center">
+              <Trash2 className="h-10 w-10 text-[#5F6368]" />
+              <p className="mt-3 text-[15px] font-medium text-[#1F1F1F]">Kosz jest pusty</p>
+              <p className="mt-1 text-[13px] text-[#444746]">
+                Elementy usunięte trafiają do kosza właściciela na Google Drive.
+              </p>
+            </div>
+          ) : activeNav === 'storage' ? (
+            <div className="max-w-3xl space-y-4 py-2">
+              <div className="flex items-center justify-between">
+                <p className="text-[14px] text-[#444746]">
+                  Łącznie wykorzystano{' '}
+                  <strong className="font-medium text-[#1F1F1F]">
+                    {formatBytes(storageTotals.used)}
+                  </strong>{' '}
+                  z{' '}
+                  <strong className="font-medium text-[#1F1F1F]">
+                    {formatBytes(storageTotals.limit)}
+                  </strong>{' '}
+                  ({formatBytes(storageTotals.free)} wolnego)
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setLimitsModalOpen(true)}
+                  className="rounded-full border border-[#747775] px-4 py-1.5 text-[13px] font-medium text-[#0B57D0] hover:bg-[#EDF2FA]"
+                >
+                  Zmień limity i zajęte miejsce
+                </button>
+              </div>
+              <div className="space-y-3">
+                {validAccounts.map((acc, idx) => {
+                  const info = storageMap[acc.id];
+                  const limitBytes =
+                    info?.limitBytes ?? Math.round((acc.quotaLimitGb || 15) * GIB);
+                  const usedBytes =
+                    info?.usedBytes ?? Math.round((acc.extraUsedGb || 0) * GIB);
+                  const freeBytes = Math.max(0, limitBytes - usedBytes);
+                  const pct =
+                    limitBytes > 0
+                      ? Math.min(100, Math.round((usedBytes / limitBytes) * 100))
+                      : 0;
+                  return (
+                    <div
+                      key={acc.id}
+                      className="rounded-xl border border-[#E1E3E1] bg-[#F8FAFD] p-4"
+                    >
+                      <div className="flex items-center justify-between text-[14px]">
+                        <span className="font-medium text-[#1F1F1F]">
+                          #{idx + 1} · {acc.name}
+                          {acc.email ? (
+                            <span className="ml-2 text-[12px] text-[#5F6368]">({acc.email})</span>
+                          ) : null}
+                        </span>
+                        <span className="font-mono text-[13px] font-medium text-[#188038]">
+                          Wolne: {formatBytes(freeBytes)}
+                        </span>
+                      </div>
+                      <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[#E1E3E1]">
+                        <div
+                          className={`h-full rounded-full ${
+                            pct > 90
+                              ? 'bg-[#D93025]'
+                              : pct > 75
+                              ? 'bg-[#F29900]'
+                              : 'bg-[#0B57D0]'
+                          }`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      <p className="mt-2 text-[12px] text-[#444746]">
+                        Wykorzystano {formatBytes(usedBytes)} z {formatBytes(limitBytes)}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : activeNav === 'saved' ? (
+            savedFolders.length === 0 ? (
+              <div className="flex h-full min-h-[320px] flex-col items-center justify-center text-center">
+                <Star className="h-10 w-10 text-[#5F6368]" />
+                <p className="mt-3 text-[15px] font-medium text-[#1F1F1F]">
+                  Brak oznaczonych folderów
+                </p>
+              </div>
+            ) : (
+              <div className="divide-y divide-[#E1E3E1] rounded-xl border border-[#E1E3E1]">
+                {savedFolders.map((folder) => {
+                  const isCalculating = calculatingFolderId === folder.id;
+                  const isDragHover = dragTargetFolder?.id === folder.id;
+                  return (
+                    <div
+                      key={folder.id}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setIsDraggingOver(true);
+                        if (dragTargetFolder?.id !== folder.id) {
+                          setDragTargetFolder({
+                            id: folder.id,
+                            name: folder.name,
+                            accountId: folder.accountId,
+                          });
+                        }
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        dragCounterRef.current = 0;
+                        setIsDraggingOver(false);
+                        setDragTargetFolder(null);
+                        const dropped = e.dataTransfer?.files
+                          ? Array.from(e.dataTransfer.files)
+                          : [];
+                        if (dropped.length > 0) {
+                          onRequestUpload(dropped, {
+                            id: folder.id,
+                            name: folder.name,
+                            accountId: folder.accountId,
+                          });
+                        }
+                      }}
+                      className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-[13px] ${
+                        isDragHover ? 'bg-[#D3E3FD]' : 'hover:bg-[#F0F4F9]'
+                      }`}
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
+                        <Folder className="h-5 w-5 shrink-0 fill-[#444746] text-[#444746]" />
+                        <div className="min-w-0">
+                          <p className="truncate font-medium text-[#1F1F1F]">{folder.name}</p>
+                          <p className="truncate text-[12px] text-[#5F6368]">
+                            {formatBytes(folder.totalBytes)} · {folder.fileCount} pl. ·{' '}
+                            {folder.folderCount} fold.
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onOpenSavedFolder(folder)}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3 py-1 text-[12px] font-medium text-[#1F1F1F] hover:bg-[#E9EEF6]"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                          Otwórz
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            triggerFilePicker({
+                              id: folder.id,
+                              name: folder.name,
+                              accountId: folder.accountId,
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-full bg-[#C2E7FF] px-3 py-1 text-[12px] font-medium text-[#001D35] hover:bg-[#B3DFFC]"
+                        >
+                          <Upload className="h-3.5 w-3.5" />
+                          Wyślij
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isCalculating}
+                          onClick={() =>
+                            onSaveAndCalculateFolder(
+                              folder.id,
+                              folder.name,
+                              folder.parentId,
+                              folder.pathLabel,
+                              folder.accountId
+                            )
+                          }
+                          aria-label="Przelicz"
+                          className="rounded-full p-1.5 text-[#444746] hover:bg-[#E1E5EA]"
+                        >
+                          {isCalculating ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-4 w-4" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRemoveSavedFolder(folder.id)}
+                          aria-label="Usuń z oznaczonych"
+                          className="rounded-full p-1.5 text-[#444746] hover:bg-[#FCE8E6] hover:text-[#D93025]"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : error ? (
+            <div className="flex h-full min-h-[320px] flex-col items-center justify-center text-center">
+              <p className="text-sm font-medium text-[#D93025]">{error}</p>
+              <button
+                type="button"
+                onClick={onRefresh}
+                className="mt-3 rounded-full border border-[#747775] px-4 py-1.5 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
+              >
+                Spróbuj ponownie
+              </button>
+            </div>
+          ) : loading ? (
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
+              {Array.from({ length: 8 }).map((_, i) => (
+                <div
+                  key={i}
+                  className="h-52 animate-pulse rounded-xl bg-[#F0F4F9]"
+                />
+              ))}
+            </div>
+          ) : filteredFiles.length === 0 ? (
+            <div className="flex h-full min-h-[320px] flex-col items-center justify-center p-6 text-center">
+              {activeNav === 'shared' && breadcrumbs.length === 0 ? (
+                <>
+                  <Users className="h-10 w-10 text-[#5F6368]" />
+                  <p className="mt-3 text-[15px] font-medium text-[#1F1F1F]">
+                    Brak plików udostępnionych Tobie
+                  </p>
+                  <p className="mt-1 max-w-sm text-[13px] text-[#5F6368]">
+                    Gdy ktoś udostępni Ci plik lub folder na Twój adres e-mail przez menu ⋮ →
+                    Udostępnij, pojawi się w tym miejscu.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="text-[15px] font-medium text-[#1F1F1F]">Brak plików w tym widoku</p>
+                  <button
+                    type="button"
+                    onClick={() => triggerFilePicker()}
+                    className="mt-3 inline-flex items-center gap-2 rounded-full bg-[#0B57D0] px-5 py-2 text-[13px] font-medium text-white hover:bg-[#0842A0]"
+                  >
+                    <Upload className="h-4 w-4" />
+                    Prześlij plik
+                  </button>
+                </>
+              )}
+            </div>
+          ) : viewMode === 'grid' ? (
+            <div className="space-y-6">
+              {/* Foldery Grid (Google Drive #F0F4F9 pills) */}
+              {folderItems.length > 0 && (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
+                  {folderItems.map((folder) => {
+                    const savedInfo = savedFolderMap.get(folder.id);
+                    const isCalculating = calculatingFolderId === folder.id;
+                    const isDragTarget = dragTargetFolder?.id === folder.id;
+                    const accId = folder.sourceAccountId || currentCrumb?.accountId || '';
+                    const menuOpen = openCardMenuId === `folder:${folder.id}`;
+                    const isSelected = selectedIds.has(folder.id);
+
+                    return (
+                      <div
+                        key={folder.id}
+                        onClick={(e) => handleSelectItem(e, folder)}
+                        onDoubleClick={(e) => handleOpenItem(e, folder)}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setIsDraggingOver(true);
+                          if (dragTargetFolder?.id !== folder.id) {
+                            setDragTargetFolder({
+                              id: folder.id,
+                              name: folder.name,
+                              accountId: accId,
+                            });
+                          }
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          dragCounterRef.current = 0;
+                          setIsDraggingOver(false);
+                          setDragTargetFolder(null);
+                          const dropped = e.dataTransfer?.files
+                            ? Array.from(e.dataTransfer.files)
+                            : [];
+                          if (dropped.length > 0) {
+                            onRequestUpload(dropped, {
+                              id: folder.id,
+                              name: folder.name,
+                              accountId: accId,
+                            });
+                          }
+                        }}
+                        className={`relative flex cursor-pointer select-none items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 transition-colors ${
+                          isDragTarget
+                            ? 'bg-[#D3E3FD] ring-2 ring-[#0B57D0]'
+                            : isSelected
+                            ? 'bg-[#C2E7FF] ring-2 ring-[#0B57D0]'
+                            : 'bg-[#F0F4F9] hover:bg-[#E1E5EA]'
+                        }`}
+                        title={`${folder.name} (kliknij 2×, aby otworzyć)`}
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-3 text-left">
+                          <Folder
+                            className={`h-5 w-5 shrink-0 ${
+                              isSelected
+                                ? 'fill-[#001D35] text-[#001D35]'
+                                : 'fill-[#444746] text-[#444746]'
+                            }`}
+                          />
+                          <div className="min-w-0">
+                            <span
+                              className={`block truncate text-[13px] font-medium ${
+                                isSelected ? 'text-[#001D35]' : 'text-[#1F1F1F]'
+                              }`}
+                            >
+                              {folder.name}
+                            </span>
+                            {folder.sharedByEmail && (
+                              <span className="block truncate text-[10px] text-[#0B57D0]">
+                                Od: {folder.sharedByEmail}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div
+                          className="relative shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOpenCardMenuId(menuOpen ? null : `folder:${folder.id}`)
+                            }
+                            aria-label="Więcej opcji"
+                            className="flex h-7 w-7 items-center justify-center rounded-full text-[#444746] hover:bg-black/10"
+                          >
+                            <MoreVertical className="h-4 w-4" />
+                          </button>
+
+                          {menuOpen && (
+                            <ItemContextMenu
+                              item={folder}
+                              validAccounts={validAccounts}
+                              storageMap={storageMap}
+                              savedInfo={savedInfo}
+                              isCalculating={isCalculating}
+                              currentCrumbId={currentCrumb?.id || ''}
+                              onClose={() => setOpenCardMenuId(null)}
+                              onOpenItem={() => onNavigateFolder(folder)}
+                              onTriggerUploadToFolder={() =>
+                                triggerFilePicker({
+                                  id: folder.id,
+                                  name: folder.name,
+                                  accountId: accId,
+                                })
+                              }
+                              onSaveAndCalculateFolder={() =>
+                                onSaveAndCalculateFolder(
+                                  folder.id,
+                                  folder.name,
+                                  currentCrumb?.id || '',
+                                  `/${folder.name}`,
+                                  accId
+                                )
+                              }
+                              onRenameItem={() => onRenameItem(folder)}
+                              onDuplicateItem={() => onDuplicateItem(folder)}
+                              onShareItem={() => onShareItem(folder)}
+                              onShowFileInfo={() => onShowFileInfo(folder)}
+                              onCopyLink={() => {
+                                if (onCopyLink) onCopyLink([folder]);
+                              }}
+                              onDeleteItem={() => onDeleteItem(folder)}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Pliki Grid (Google Drive #F0F4F9 cards with white thumbnail frame, #C2E7FF + #0B57D0 when selected) */}
+              {fileItems.length > 0 && (
+                <div className="grid grid-cols-2 gap-2.5 sm:gap-3.5 md:grid-cols-3 lg:grid-cols-4">
+                  {fileItems.map((item) => {
+                    const { Icon, colorClass } = getFileIconMeta(item.mimeType);
+                    const menuOpen = openCardMenuId === `file:${item.id}`;
+                    const isSelected = selectedIds.has(item.id);
+
+                    return (
+                      <div
+                        key={item.id}
+                        onClick={(e) => handleSelectItem(e, item)}
+                        onDoubleClick={(e) => handleOpenItem(e, item)}
+                        title={`${item.name} (kliknij 2×, aby otworzyć)`}
+                        className={`relative flex cursor-pointer select-none flex-col rounded-xl p-2.5 transition-colors ${
+                          isSelected
+                            ? 'bg-[#C2E7FF] ring-2 ring-[#0B57D0]'
+                            : 'bg-[#F0F4F9] hover:bg-[#E1E5EA]'
+                        }`}
+                      >
+                        <div className="mb-2 flex items-center justify-between gap-1.5 px-1">
+                          <div className="flex min-w-0 flex-1 items-center gap-2 text-left">
+                            <Icon className={`h-4 w-4 shrink-0 ${colorClass}`} />
+                            <div className="min-w-0 flex-1">
+                              <span
+                                className={`block truncate text-[13px] font-medium ${
+                                  isSelected ? 'text-[#001D35]' : 'text-[#1F1F1F]'
+                                }`}
+                              >
+                                {item.name}
+                              </span>
+                              {item.sharedByEmail && (
+                                <span className="block truncate text-[10px] text-[#0B57D0]">
+                                  Od: {item.sharedByEmail}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div
+                            className="relative shrink-0"
+                            onClick={(e) => e.stopPropagation()}
+                            onDoubleClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setOpenCardMenuId(menuOpen ? null : `file:${item.id}`)
+                              }
+                              aria-label="Więcej działań"
+                              className="flex h-7 w-7 items-center justify-center rounded-full text-[#444746] hover:bg-black/10"
+                            >
+                              <MoreVertical className="h-4 w-4" />
+                            </button>
+
+                            {menuOpen && (
+                              <ItemContextMenu
+                                item={item}
+                                validAccounts={validAccounts}
+                                storageMap={storageMap}
+                                isCalculating={false}
+                                currentCrumbId={currentCrumb?.id || ''}
+                                onClose={() => setOpenCardMenuId(null)}
+                                onOpenItem={() => {
+                                  if (isPreviewable(item.mimeType)) {
+                                    onPreviewItem(item);
+                                  } else {
+                                    void downloadAuthorizedFile(
+                                      `/api/drive/preview/${encodeURIComponent(item.id)}?download=1`,
+                                      item.name
+                                    );
+                                  }
+                                }}
+                                onRenameItem={() => onRenameItem(item)}
+                                onDuplicateItem={() => onDuplicateItem(item)}
+                                onShareItem={() => onShareItem(item)}
+                                onShowFileInfo={() => onShowFileInfo(item)}
+                                onCopyLink={() => {
+                                  if (onCopyLink) onCopyLink([item]);
+                                }}
+                                onTransferItems={(targetAccountId, mode) =>
+                                  onTransferItems?.([item], targetAccountId, mode)
+                                }
+                                onDeleteItem={() => onDeleteItem(item)}
+                              />
+                            )}
+                          </div>
+                        </div>
+
+                        <UnifiedThumbnail file={item} />
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : (
+            /* Google Drive List View */
+            <table className="w-full table-fixed border-collapse text-left text-[13px]">
+              <thead className="sticky top-0 z-10 border-b border-[#E1E3E1] bg-white text-[12px] font-medium text-[#444746]">
+                <tr>
+                  <th className="py-2.5 pl-3 pr-2 font-medium">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (sortBy === 'name') setSortAsc((prev) => !prev);
+                        else {
+                          setSortBy('name');
+                          setSortAsc(true);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 hover:text-[#1F1F1F]"
+                    >
+                      <span>Nazwa</span>
+                      {sortBy === 'name' &&
+                        (sortAsc ? (
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        ) : (
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        ))}
+                    </button>
+                  </th>
+                  <th className="hidden w-40 px-2 py-2.5 font-medium sm:table-cell">Konto</th>
+                  <th className="hidden w-36 px-2 py-2.5 font-medium lg:table-cell">
+                    Ostatnia modyfikacja
+                  </th>
+                  <th className="hidden w-24 px-2 py-2.5 text-right font-medium md:table-cell">
+                    Rozmiar pliku
+                  </th>
+                  <th className="w-28 py-2.5 pl-2 pr-3 text-right font-medium" />
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E1E3E1]">
+                {filteredFiles.map((item) => {
+                  const folder = isFolder(item.mimeType);
+                  const { Icon, colorClass } = getFileIconMeta(item.mimeType);
+                  const accId = item.sourceAccountId || currentCrumb?.accountId || '';
+                  const isSelected = selectedIds.has(item.id);
+                  const rowMenuOpen = openCardMenuId === `row:${item.id}`;
+                  const savedInfo = folder ? savedFolderMap.get(item.id) : undefined;
+                  const isCalculating = calculatingFolderId === item.id;
+
+                  return (
+                    <tr
+                      key={item.id}
+                      onClick={(e) => handleSelectItem(e, item)}
+                      onDoubleClick={(e) => handleOpenItem(e, item)}
+                      className={`h-11 cursor-pointer select-none transition-colors ${
+                        isSelected ? 'bg-[#C2E7FF] text-[#001D35]' : 'hover:bg-[#F0F4F9]'
+                      }`}
+                    >
+                      <td className="py-1.5 pl-3 pr-2">
+                        <div className="flex w-full min-w-0 items-center gap-3 text-left">
+                          <Icon
+                            className={`h-[18px] w-[18px] shrink-0 ${
+                              folder ? 'fill-[#444746] text-[#444746]' : colorClass
+                            }`}
+                          />
+                          <div className="min-w-0">
+                            <span
+                              className={`block truncate font-medium ${
+                                isSelected ? 'text-[#001D35]' : 'text-[#1F1F1F]'
+                              }`}
+                            >
+                              {item.name}
+                            </span>
+                            {item.sharedByEmail && (
+                              <span className="block truncate text-[10px] text-[#0B57D0]">
+                                Od: {item.sharedByEmail}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                      <td className="hidden truncate px-2 py-1.5 text-[#444746] sm:table-cell">
+                        {item.sharedByEmail
+                          ? item.sharedByEmail
+                          : item.sourceAccountName || currentCrumb?.accountName || 'Ja'}
+                      </td>
+                      <td className="hidden px-2 py-1.5 text-[#444746] lg:table-cell">
+                        {formatDate(item.modifiedTime)}
+                      </td>
+                      <td className="hidden px-2 py-1.5 text-right text-[#444746] md:table-cell">
+                        {folder ? '—' : formatBytes(item.size)}
+                      </td>
+                      <td
+                        className="py-1.5 pl-2 pr-3"
+                        onClick={(e) => e.stopPropagation()}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="relative flex items-center justify-end gap-0.5">
+                          {!folder && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void downloadAuthorizedFile(
+                                  `/api/drive/preview/${encodeURIComponent(item.id)}?download=1`,
+                                  item.name
+                                )
+                              }
+                              title="Pobierz"
+                              className="hidden sm:inline-flex rounded-full p-1.5 text-[#444746] hover:bg-black/10"
+                            >
+                              <Download className="h-4 w-4" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onRenameItem(item)}
+                            title="Zmień nazwę"
+                            className="hidden sm:inline-flex rounded-full p-1.5 text-[#444746] hover:bg-black/10"
+                          >
+                            <Pencil className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOpenCardMenuId(rowMenuOpen ? null : `row:${item.id}`)
+                            }
+                            title="Więcej opcji"
+                            aria-label="Więcej opcji"
+                            className="rounded-full p-1.5 text-[#444746] hover:bg-black/10"
+                          >
+                            <MoreVertical className="h-4 w-4" />
+                          </button>
+
+                          {rowMenuOpen && (
+                            <ItemContextMenu
+                              item={item}
+                              validAccounts={validAccounts}
+                              storageMap={storageMap}
+                              savedInfo={savedInfo}
+                              isCalculating={isCalculating}
+                              currentCrumbId={currentCrumb?.id || ''}
+                              onClose={() => setOpenCardMenuId(null)}
+                              onOpenItem={() => {
+                                if (folder) onNavigateFolder(item);
+                                else if (isPreviewable(item.mimeType)) onPreviewItem(item);
+                                else {
+                                  void downloadAuthorizedFile(
+                                    `/api/drive/preview/${encodeURIComponent(item.id)}?download=1`,
+                                    item.name
+                                  );
+                                }
+                              }}
+                              onTriggerUploadToFolder={
+                                folder
+                                  ? () =>
+                                      triggerFilePicker({
+                                        id: item.id,
+                                        name: item.name,
+                                        accountId: accId,
+                                      })
+                                  : undefined
+                              }
+                              onSaveAndCalculateFolder={
+                                folder
+                                  ? () =>
+                                      onSaveAndCalculateFolder(
+                                        item.id,
+                                        item.name,
+                                        currentCrumb?.id || '',
+                                        `/${item.name}`,
+                                        accId
+                                      )
+                                  : undefined
+                              }
+                              onRenameItem={() => onRenameItem(item)}
+                              onDuplicateItem={() => onDuplicateItem(item)}
+                              onShareItem={() => onShareItem(item)}
+                              onShowFileInfo={() => onShowFileInfo(item)}
+                              onCopyLink={() => {
+                                if (onCopyLink) onCopyLink([item]);
+                              }}
+                              onTransferItems={(targetAccountId, mode) =>
+                                onTransferItems?.([item], targetAccountId, mode)
+                              }
+                              onDeleteItem={() => onDeleteItem(item)}
+                            />
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </section>
+
+      {/* Mobile Floating Action Button (+ Nowy) anchored above iPhone home indicator */}
+      {activeNav !== 'trash' && (
+        <div
+          className="fixed right-4 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-30 md:hidden"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {fabMenuOpen && (
+            <div className="mb-2 w-48 rounded-2xl border border-[#E1E3E1] bg-white py-2 text-[14px] text-[#1F1F1F] shadow-2xl">
+              <button
+                type="button"
+                onClick={() => triggerFilePicker()}
+                className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-[#F0F4F9]"
+              >
+                <Upload className="h-4 w-4 text-[#444746]" />
+                <span>Prześlij plik</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFabMenuOpen(false);
+                  if (!serviceConfigured || validAccounts.length === 0) {
+                    onOpenSetupModal();
+                  } else {
+                    onRequestCreateFolder();
+                  }
+                }}
+                className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-[#F0F4F9]"
+              >
+                <FolderPlus className="h-4 w-4 text-[#444746]" />
+                <span>Nowy folder</span>
+              </button>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setFabMenuOpen((prev) => !prev)}
+            aria-label="Nowy element"
+            className="ml-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[#C2E7FF] text-[#001D35] shadow-[0_4px_12px_rgba(60,64,67,0.3)] transition-transform active:scale-95"
+          >
+            <Plus className="h-6 w-6" />
+          </button>
+        </div>
+      )}
+
+      {limitsModalOpen && (
+        <StorageLimitsModal
+          accounts={accounts}
+          storageMap={storageMap}
+          onSave={onUpdateAccountLimits}
+          onClose={() => setLimitsModalOpen(false)}
+        />
+      )}
+    </div>
+  );
+}
