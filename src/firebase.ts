@@ -23,8 +23,10 @@ import type {
   SharedItemRecord,
   WorkspaceSettings,
 } from './types/drive';
+import { handleBrowserDriveApi } from './utils/driveBrowserApi';
 
 export const DRIVE_OAUTH_SCOPES = ['https://www.googleapis.com/auth/drive'] as const;
+export const API_BASE_URL_STORAGE_KEY = 'dualdrive_api_base_url';
 
 export const DEFAULT_RTDB_URL_US = 'https://dysk-googl-default-rtdb.firebaseio.com';
 export const DEFAULT_RTDB_URL_EU =
@@ -206,6 +208,21 @@ export function getDriveOAuthTokenForAccount(
   );
 }
 
+export function getAllConnectedDriveOAuthTokens(): DriveOAuthTokenEntry[] {
+  const seenTokens = new Set<string>();
+  const result: DriveOAuthTokenEntry[] = [];
+  const pushValid = (entry: DriveOAuthTokenEntry | null | undefined) => {
+    if (!isTokenValid(entry)) return;
+    if (seenTokens.has(entry.accessToken)) return;
+    seenTokens.add(entry.accessToken);
+    result.push(entry);
+  };
+  pushValid(defaultDriveToken);
+  for (const entry of driveTokensByAccountId.values()) pushValid(entry);
+  for (const entry of driveTokensByEmail.values()) pushValid(entry);
+  return result;
+}
+
 function getOrCreateFirebaseApp(): FirebaseApp {
   if (cachedApp) return cachedApp;
   const existing = getApps().find((a) => a.name === 'dualdrive-rtdb');
@@ -325,10 +342,65 @@ export async function getCurrentIdToken(forceRefresh = false): Promise<string | 
   return user.getIdToken(forceRefresh);
 }
 
+export function getConfiguredApiBaseUrl(): string {
+  const fromStorage =
+    typeof window !== 'undefined' ? localStorage.getItem(API_BASE_URL_STORAGE_KEY)?.trim() : '';
+  const fromEnv = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
+  const chosen = (fromStorage || fromEnv || '').replace(/\/+$/, '');
+  return chosen;
+}
+
+let browserOnlyMode: boolean | null = null;
+
+function isGitHubPagesHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.location.hostname.toLowerCase().endsWith('.github.io');
+}
+
+export function isBrowserOnlyDriveMode(): boolean {
+  if (getConfiguredApiBaseUrl()) return false;
+  if (browserOnlyMode !== null) return browserOnlyMode;
+  if (isGitHubPagesHost()) {
+    browserOnlyMode = true;
+    return true;
+  }
+  return false;
+}
+
+export function resetBackendDetection(): void {
+  browserOnlyMode = null;
+}
+
+function getBrowserDriveContext() {
+  const user = cachedAuth?.currentUser;
+  return {
+    projectId: firebaseAppletConfig.projectId || 'dysk-googl',
+    userEmail: user?.email || '',
+    userName: user?.displayName || '',
+    getTokenForAccount: getDriveOAuthTokenForAccount,
+    getExplicitTokenForAccount: getExplicitDriveOAuthForAccount,
+    getDefaultToken: getDefaultDriveOAuthToken,
+    getAllTokens: getAllConnectedDriveOAuthTokens,
+  };
+}
+
+export function resolveApiUrl(rawUrl: string): string {
+  if (!rawUrl.startsWith('/api/')) return rawUrl;
+  const base = getConfiguredApiBaseUrl();
+  return base ? `${base}${rawUrl}` : rawUrl;
+}
+
 export async function authorizedFetch(
   input: RequestInfo | URL,
   init: RequestInit & { driveOAuthToken?: string | null } = {}
 ): Promise<Response> {
+  const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+  const isApiCall = urlStr.startsWith('/api/');
+
+  if (isApiCall && isBrowserOnlyDriveMode()) {
+    return handleBrowserDriveApi(urlStr, init, getBrowserDriveContext());
+  }
+
   const { driveOAuthToken, ...fetchInit } = init;
   const headers = new Headers(fetchInit.headers);
   headers.set('X-Requested-With', 'DualDrive');
@@ -339,11 +411,40 @@ export async function authorizedFetch(
   if (driveOAuthToken && !headers.has('X-Drive-OAuth-Token')) {
     headers.set('X-Drive-OAuth-Token', driveOAuthToken);
   }
-  return fetch(input, {
-    ...fetchInit,
-    headers,
-    credentials: 'same-origin',
-  });
+
+  const targetInput = typeof input === 'string' && isApiCall ? resolveApiUrl(input) : input;
+  const apiBase = getConfiguredApiBaseUrl();
+
+  try {
+    const res = await fetch(targetInput, {
+      ...fetchInit,
+      headers,
+      credentials: apiBase ? 'omit' : 'same-origin',
+    });
+
+    if (isApiCall && !apiBase) {
+      const cType = (res.headers.get('content-type') || '').toLowerCase();
+      const looksLikeStaticFallback =
+        res.status === 404 ||
+        res.status === 405 ||
+        (urlStr === '/api/drive/status' && cType.includes('text/html'));
+      if (looksLikeStaticFallback) {
+        browserOnlyMode = true;
+        return handleBrowserDriveApi(urlStr, init, getBrowserDriveContext());
+      }
+      if (urlStr === '/api/drive/status' && cType.includes('application/json')) {
+        browserOnlyMode = false;
+      }
+    }
+
+    return res;
+  } catch (err) {
+    if (isApiCall && !apiBase && urlStr === '/api/drive/status') {
+      browserOnlyMode = true;
+      return handleBrowserDriveApi(urlStr, init, getBrowserDriveContext());
+    }
+    throw err;
+  }
 }
 
 export function translateAuthError(err: unknown): { code: string; message: string } {

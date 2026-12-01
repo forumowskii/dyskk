@@ -126,6 +126,7 @@ export interface BreadcrumbItem {
 
 export interface ServiceStatus {
   configured: boolean;
+  mode?: 'server' | 'browser-oauth';
   clientEmail: string | null;
   projectId: string | null;
   error: string | null;

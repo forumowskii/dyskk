@@ -66,6 +66,8 @@ export type UnifiedNavTab = 'home' | 'drive' | 'shared' | 'recent' | 'saved' | '
 
 interface UnifiedDriveViewProps {
   serviceConfigured: boolean;
+  needsDriveOAuth?: boolean;
+  onConnectDriveOAuth?: () => void;
   viewMode: ViewMode;
   accounts: DriveAccountConfig[];
   storageMap: Record<string, AccountStorageInfo>;
@@ -718,6 +720,8 @@ function StorageLimitsModal({
 
 export function UnifiedDriveView({
   serviceConfigured,
+  needsDriveOAuth = false,
+  onConnectDriveOAuth,
   viewMode,
   accounts,
   storageMap,
@@ -1904,6 +1908,37 @@ export function UnifiedDriveView({
               >
                 Skonfiguruj konta
               </button>
+            </div>
+          ) : needsDriveOAuth && activeNav !== 'shared' ? (
+            <div className="flex h-full min-h-[360px] flex-col items-center justify-center p-6 text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-full bg-[#E8F0FE]">
+                <Cloud className="h-7 w-7 text-[#0B57D0]" />
+              </div>
+              <p className="mt-4 text-[16px] font-medium text-[#1F1F1F]">
+                Połącz konto Google Drive w tej sesji
+              </p>
+              <p className="mt-1.5 max-w-md text-[13px] text-[#5F6368]">
+                Aplikacja działa bezpośrednio w przeglądarce bez serwera pośredniczącego. Zautoryzuj
+                konto Google, aby wczytać i zarządzać plikami.
+              </p>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                {onConnectDriveOAuth && (
+                  <button
+                    type="button"
+                    onClick={onConnectDriveOAuth}
+                    className="rounded-full bg-[#0B57D0] px-5 py-2 text-[13px] font-medium text-white hover:bg-[#0842A0]"
+                  >
+                    Połącz Google Drive
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onOpenSetupModal}
+                  className="rounded-full border border-[#747775] bg-white px-4 py-2 text-[13px] font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
+                >
+                  Zarządzaj kontami
+                </button>
+              </div>
             </div>
           ) : activeNav === 'trash' ? (
             <div className="flex h-full min-h-[320px] flex-col items-center justify-center text-center">

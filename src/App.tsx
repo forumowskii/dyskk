@@ -29,22 +29,27 @@ import {
   authorizedFetch,
   connectDriveAccountOAuth,
   getCachedAuthUser,
+  getConfiguredApiBaseUrl,
   getCurrentIdToken,
   getDefaultDriveOAuthToken,
   getDriveOAuthTokenForAccount,
   getExplicitDriveOAuthForAccount,
   getSavedRtdbUrl,
+  isBrowserOnlyDriveMode,
   removeFolderFromRtdb,
+  resolveApiUrl,
   saveAccountsToRtdb,
   saveCachedAuthUser,
   saveShareToRtdb,
   signOutFirebase,
   subscribeAccountsFromRtdb,
   subscribeAuthState,
+  subscribeDriveOAuthTokens,
   subscribeFoldersFromRtdb,
   subscribeSharedWithMeFromRtdb,
   upsertFolderInRtdb,
 } from './firebase';
+import { uploadFileDirectlyToGoogleDrive } from './utils/driveBrowserApi';
 import type { AuthUserSummary } from './firebase';
 import type {
   AccountStorageInfo,
@@ -124,6 +129,7 @@ export default function App() {
   const [unifiedFiles, setUnifiedFiles] = useState<DriveFile[]>([]);
   const [unifiedLoading, setUnifiedLoading] = useState(false);
   const [unifiedError, setUnifiedError] = useState<string | null>(null);
+  const [unifiedNeedsOAuth, setUnifiedNeedsOAuth] = useState(false);
   const [unifiedSearchQuery, setUnifiedSearchQuery] = useState('');
   const unifiedSearchRef = useRef(unifiedSearchQuery);
   unifiedSearchRef.current = unifiedSearchQuery;
@@ -251,16 +257,19 @@ export default function App() {
 
       void (async () => {
         try {
-          const idToken = await user.getIdToken();
-          await fetch('/api/auth/session', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Requested-With': 'DualDrive',
-            },
-            credentials: 'same-origin',
-            body: JSON.stringify({ idToken }),
-          });
+          if (!isBrowserOnlyDriveMode()) {
+            const idToken = await user.getIdToken();
+            const apiBase = getConfiguredApiBaseUrl();
+            await fetch(resolveApiUrl('/api/auth/session'), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Requested-With': 'DualDrive',
+              },
+              credentials: apiBase ? 'omit' : 'same-origin',
+              body: JSON.stringify({ idToken }),
+            });
+          }
         } catch {
           // Bearer token fallback still covers API fetch calls
         } finally {
@@ -279,11 +288,14 @@ export default function App() {
 
   const handleLogout = useCallback(async () => {
     try {
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { 'X-Requested-With': 'DualDrive' },
-        credentials: 'same-origin',
-      }).catch(() => {});
+      if (!isBrowserOnlyDriveMode()) {
+        const apiBase = getConfiguredApiBaseUrl();
+        await fetch(resolveApiUrl('/api/auth/logout'), {
+          method: 'POST',
+          headers: { 'X-Requested-With': 'DualDrive' },
+          credentials: apiBase ? 'omit' : 'same-origin',
+        }).catch(() => {});
+      }
       localStorage.removeItem(ACCOUNTS_STORAGE_KEY);
       setAccounts([]);
       setAccountStorageMap({});
@@ -469,6 +481,7 @@ export default function App() {
     const query = unifiedSearchRef.current.trim();
     setUnifiedLoading(true);
     setUnifiedError(null);
+    setUnifiedNeedsOAuth(false);
 
     try {
       if (crumbs.length > 0) {
@@ -480,8 +493,18 @@ export default function App() {
           params.set('scope', 'folder');
         }
         const res = await authorizedFetch(`/api/drive/files?${params.toString()}`);
-        const data = (await res.json()) as { files?: DriveFile[]; error?: string };
+        const data = (await res.json()) as {
+          files?: DriveFile[];
+          error?: string;
+          code?: string;
+        };
         if (!res.ok) {
+          if (data.code === 'DRIVE_OAUTH_REQUIRED') {
+            setUnifiedNeedsOAuth(true);
+            setUnifiedFiles([]);
+            setUnifiedLoading(false);
+            return;
+          }
           throw new Error(data.error || 'Nie udało się wczytać folderu.');
         }
         const tagged = (data.files || []).map((f) => ({
@@ -505,8 +528,18 @@ export default function App() {
             search: query,
           }),
         });
-        const data = (await res.json()) as { files?: DriveFile[]; error?: string };
+        const data = (await res.json()) as {
+          files?: DriveFile[];
+          error?: string;
+          code?: string;
+        };
         if (!res.ok) {
+          if (data.code === 'DRIVE_OAUTH_REQUIRED') {
+            setUnifiedNeedsOAuth(true);
+            setUnifiedFiles([]);
+            setUnifiedLoading(false);
+            return;
+          }
           throw new Error(data.error || 'Nie udało się połączyć plików z kont.');
         }
         setUnifiedFiles(data.files || []);
@@ -528,6 +561,17 @@ export default function App() {
     }, delay);
     return () => clearTimeout(timer);
   }, [status?.configured, accountsStorageKey, unifiedCrumbKey, unifiedSearchQuery, fetchUnifiedFiles]);
+
+  // Refresh file list & storage whenever a Drive OAuth token is connected/changed in browser mode
+  useEffect(() => {
+    if (!status?.configured) return;
+    return subscribeDriveOAuthTokens(() => {
+      if (status.mode === 'browser-oauth') {
+        void fetchUnifiedFiles();
+        void refreshAccountsStorage();
+      }
+    });
+  }, [status?.configured, status?.mode, fetchUnifiedFiles, refreshAccountsStorage]);
 
   const calculateAndSaveFolderToRtdb = useCallback(
     async (
@@ -831,6 +875,21 @@ export default function App() {
         };
 
         try {
+          if (isBrowserOnlyDriveMode()) {
+            await uploadFileDirectlyToGoogleDrive({
+              file,
+              parentId: targetFolderId,
+              accessToken: driveOAuthToken,
+              onProgress: (pct) => {
+                setTransfers((prev) =>
+                  prev.map((t) => (t.id === transferId ? { ...t, progress: pct } : t))
+                );
+              },
+            });
+            markSuccess();
+            return;
+          }
+
           if (file.size === 0) {
             let token: string | null = null;
             try {
@@ -842,7 +901,7 @@ export default function App() {
             formData.append('parentId', targetFolderId);
             formData.append('file', file);
             const result = await sendFormUploadWithProgress(
-              `/api/drive/upload?parentId=${encodeURIComponent(targetFolderId)}`,
+              resolveApiUrl(`/api/drive/upload?parentId=${encodeURIComponent(targetFolderId)}`),
               formData,
               token,
               driveOAuthToken,
@@ -955,7 +1014,7 @@ export default function App() {
             }
 
             const chunkResult = await sendRawChunkWithProgress(
-              `/api/drive/upload/chunk/${encodeURIComponent(sessionId)}`,
+              resolveApiUrl(`/api/drive/upload/chunk/${encodeURIComponent(sessionId)}`),
               chunkBlob,
               chunkHeaders,
               (loadedInChunk) => {
@@ -1729,6 +1788,21 @@ export default function App() {
 
         <UnifiedDriveView
           serviceConfigured={Boolean(status?.configured)}
+          needsDriveOAuth={unifiedNeedsOAuth}
+          onConnectDriveOAuth={() => {
+            const firstAcc = accounts.find((a) => a.folderId.trim().length > 0) || accounts[0];
+            setOAuthConnectError(null);
+            setPendingOAuthAction({
+              accountId: firstAcc?.id || '',
+              accountName: firstAcc?.name || 'Dysk Google',
+              accountEmail: firstAcc?.email || '',
+              actionSummary: 'Połącz konto Google Drive, aby wczytać pliki i foldery',
+              retry: () => {
+                void fetchUnifiedFiles();
+                void refreshAccountsStorage();
+              },
+            });
+          }}
           viewMode={viewMode}
           accounts={accounts}
           storageMap={accountStorageMap}

@@ -20,8 +20,10 @@ import {
   authorizedFetch,
   connectDriveAccountOAuth,
   disconnectDriveAccountOAuth,
+  getAllConnectedDriveOAuthTokens,
   getExplicitDriveOAuthForAccount,
   subscribeDriveOAuthTokens,
+  translateAuthError,
 } from '../firebase';
 import type {
   AccountStorageInfo,
@@ -110,9 +112,8 @@ export function SetupModal({
         updateAccountField(acc.id, 'email', entry.email);
       }
     } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Nie udało się połączyć konta Google Drive.';
-      setOAuthErrors((prev) => ({ ...prev, [acc.id]: msg }));
+      const translated = translateAuthError(err);
+      setOAuthErrors((prev) => ({ ...prev, [acc.id]: translated.message }));
     } finally {
       setConnectingAccountId(null);
     }
@@ -136,10 +137,13 @@ export function SetupModal({
   };
 
   useEffect(() => {
-    if (status?.configured) {
+    if (
+      status?.configured &&
+      (status.mode !== 'browser-oauth' || getAllConnectedDriveOAuthTokens().length > 0)
+    ) {
       void handleDetectFolders();
     }
-  }, [status?.configured]);
+  }, [status?.configured, status?.mode]);
 
   const handleCopyEmail = async () => {
     if (!status?.clientEmail) return;
@@ -381,14 +385,16 @@ export function SetupModal({
                   <AlertTriangle className="h-4 w-4 shrink-0 text-[#F29900]" />
                 )}
                 <div className="min-w-0">
-                  <span className="block text-[11px] text-[#5F6368]">Konto usługi</span>
+                  <span className="block text-[11px] text-[#5F6368]">
+                    {status?.mode === 'browser-oauth' ? 'Tryb połączenia' : 'Konto usługi'}
+                  </span>
                   <span className="block truncate font-mono text-xs text-[#1F1F1F]">
                     {status?.clientEmail || status?.error || 'Brak konfiguracji'}
                   </span>
                 </div>
               </div>
               <div className="flex items-center gap-1 shrink-0">
-                {status?.clientEmail && (
+                {status?.clientEmail && status?.mode !== 'browser-oauth' && (
                   <button
                     type="button"
                     onClick={handleCopyEmail}
