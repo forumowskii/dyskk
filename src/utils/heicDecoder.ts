@@ -2,6 +2,8 @@ const MAX_CONCURRENT_HEIC_DECODES = 2;
 
 let activeHeicDecodes = 0;
 const decodeQueue: Array<() => void> = [];
+let nativeHeicSupport: boolean | null = null;
+let prewarmStarted = false;
 
 function acquireDecodeSlot(): Promise<void> {
   if (activeHeicDecodes < MAX_CONCURRENT_HEIC_DECODES) {
@@ -22,6 +24,14 @@ function releaseDecodeSlot() {
   if (next) {
     next();
   }
+}
+
+export function prewarmHeicDecoder(): void {
+  if (prewarmStarted || nativeHeicSupport === true) return;
+  prewarmStarted = true;
+  void import('heic-to').catch(() => {
+    prewarmStarted = false;
+  });
 }
 
 const HEIC_BRANDS = new Set([
@@ -86,7 +96,6 @@ export async function isRawHeicBlob(
     if (HEIC_BRANDS.has(majorBrand)) {
       return true;
     }
-    // Check compatible brands (starting at byte 16, 4 bytes each)
     for (let offset = 16; offset + 4 <= head.length; offset += 4) {
       const brand = readAscii(head, offset, 4).toLowerCase();
       if (HEIC_BRANDS.has(brand)) {
@@ -115,23 +124,53 @@ export async function isRawHeicBlob(
   return false;
 }
 
-async function tryNativeBitmapToJpeg(blob: Blob, quality: number): Promise<Blob | null> {
-  if (typeof createImageBitmap !== 'function' || typeof document === 'undefined') {
+async function encodeBitmapToJpeg(
+  bitmap: ImageBitmap,
+  quality: number,
+  maxDimension?: number
+): Promise<Blob | null> {
+  if (typeof document === 'undefined') return null;
+
+  let targetW = bitmap.width;
+  let targetH = bitmap.height;
+  if (maxDimension && maxDimension > 0 && Math.max(targetW, targetH) > maxDimension) {
+    const ratio = maxDimension / Math.max(targetW, targetH);
+    targetW = Math.max(1, Math.round(targetW * ratio));
+    targetH = Math.max(1, Math.round(targetH * ratio));
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+
+  return await new Promise<Blob | null>((resolve) => {
+    canvas.toBlob((out) => resolve(out), 'image/jpeg', quality);
+  });
+}
+
+async function tryNativeBitmapToJpeg(
+  blob: Blob,
+  quality: number,
+  maxDimension?: number
+): Promise<Blob | null> {
+  if (nativeHeicSupport === false) return null;
+  if (typeof createImageBitmap !== 'function') {
+    nativeHeicSupport = false;
     return null;
   }
+
   let bitmap: ImageBitmap | null = null;
   try {
     bitmap = await createImageBitmap(blob);
-    const canvas = document.createElement('canvas');
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-    ctx.drawImage(bitmap, 0, 0);
-    return await new Promise<Blob | null>((resolve) => {
-      canvas.toBlob((out) => resolve(out), 'image/jpeg', quality);
-    });
+    nativeHeicSupport = true;
+    return await encodeBitmapToJpeg(bitmap, quality, maxDimension);
   } catch {
+    if (nativeHeicSupport === null) {
+      nativeHeicSupport = false;
+    }
     return null;
   } finally {
     bitmap?.close();
@@ -140,33 +179,49 @@ async function tryNativeBitmapToJpeg(blob: Blob, quality: number): Promise<Blob 
 
 export async function convertHeicBlobToJpeg(
   blob: Blob,
-  options?: { quality?: number; signal?: AbortSignal }
+  options?: { quality?: number; maxDimension?: number; signal?: AbortSignal }
 ): Promise<Blob> {
   if (options?.signal?.aborted) {
     throw new DOMException('Aborted', 'AbortError');
   }
 
-  const quality = options?.quality ?? 0.9;
+  const quality = options?.quality ?? 0.88;
+  const maxDimension = options?.maxDimension;
+
+  // Fast path: hardware/native HEIC decoding on Safari/macOS/iOS/Edge-HEVC (~20ms)
+  if (nativeHeicSupport !== false) {
+    const nativeJpeg = await tryNativeBitmapToJpeg(blob, quality, maxDimension);
+    if (nativeJpeg) {
+      return nativeJpeg;
+    }
+  }
 
   await acquireDecodeSlot();
   try {
     if (options?.signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
-    try {
-      const { heicTo } = await import('heic-to');
-      return await heicTo({
-        blob,
-        type: 'image/jpeg',
-        quality,
-      });
-    } catch (primaryErr) {
-      const nativeJpeg = await tryNativeBitmapToJpeg(blob, quality);
-      if (nativeJpeg) {
-        return nativeJpeg;
+
+    const { heicTo } = await import('heic-to');
+
+    if (maxDimension && maxDimension > 0 && typeof createImageBitmap === 'function') {
+      let bitmap: ImageBitmap | null = null;
+      try {
+        bitmap = await heicTo({ blob, type: 'bitmap' });
+        const scaled = await encodeBitmapToJpeg(bitmap, quality, maxDimension);
+        if (scaled) {
+          return scaled;
+        }
+      } finally {
+        bitmap?.close();
       }
-      throw primaryErr;
     }
+
+    return await heicTo({
+      blob,
+      type: 'image/jpeg',
+      quality,
+    });
   } finally {
     releaseDecodeSlot();
   }

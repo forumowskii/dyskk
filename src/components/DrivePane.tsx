@@ -31,12 +31,18 @@ import type {
   SavedFolderRecord,
   ViewMode,
 } from '../types/drive';
-import { downloadAuthorizedFile, useAuthorizedMediaUrl } from '../utils/authorizedMedia';
+import { isBrowserOnlyDriveMode } from '../firebase';
+import {
+  downloadAuthorizedFile,
+  hasThumbnailFailed,
+  useAuthorizedMediaUrl,
+} from '../utils/authorizedMedia';
 import {
   extractFolderIdFromInput,
   formatBytes,
   formatDate,
   getFileIconMeta,
+  getSafeGoogleThumbnailUrl,
   isFolder,
   isHeicFile,
   isPreviewable,
@@ -97,20 +103,37 @@ function GridThumbnail({
   onClick: () => void;
 }) {
   const [thumbImgFailed, setThumbImgFailed] = useState(false);
-  const { objectUrl, loading, error } = useAuthorizedMediaUrl(
-    `/api/drive/thumbnail/${encodeURIComponent(file.id)}?size=480`,
-    { fileName: file.name, mimeType: file.mimeType, heicQuality: 0.78 }
-  );
+  const [directThumbFailed, setDirectThumbFailed] = useState(false);
+
+  const browserOnly = isBrowserOnlyDriveMode();
+  const directThumbUrl =
+    browserOnly && !directThumbFailed
+      ? getSafeGoogleThumbnailUrl(file.thumbnailLink, 480)
+      : null;
+
   const heic = isHeicFile(file.mimeType, file.name);
+  const skipKnownFailedThumb = heic && hasThumbnailFailed(file.id);
+
+  const { objectUrl, loading, error } = useAuthorizedMediaUrl(
+    !directThumbUrl && !skipKnownFailedThumb
+      ? `/api/drive/thumbnail/${encodeURIComponent(file.id)}?size=480`
+      : null,
+    { fileName: file.name, mimeType: file.mimeType, heicQuality: 0.78, maxDimension: 640 }
+  );
+
   const numericSize = Number(file.size) || 0;
   const shouldDecodeHeicFallback =
-    heic && (error || thumbImgFailed) && numericSize <= 25 * 1024 * 1024;
+    heic &&
+    (directThumbFailed || skipKnownFailedThumb || (!directThumbUrl && (error || thumbImgFailed))) &&
+    numericSize <= 25 * 1024 * 1024;
   const heicFallback = useAuthorizedMediaUrl(
     shouldDecodeHeicFallback ? `/api/drive/preview/${encodeURIComponent(file.id)}` : null,
-    { fileName: file.name, mimeType: file.mimeType, heicQuality: 0.78 }
+    { fileName: file.name, mimeType: file.mimeType, heicQuality: 0.78, maxDimension: 640 }
   );
-  const activeThumbUrl = (!thumbImgFailed && objectUrl) || heicFallback.objectUrl;
-  const isWaiting = loading || (shouldDecodeHeicFallback && heicFallback.loading);
+  const activeThumbUrl =
+    directThumbUrl || (!thumbImgFailed && objectUrl) || heicFallback.objectUrl;
+  const isWaiting =
+    (!directThumbUrl && loading) || (shouldDecodeHeicFallback && heicFallback.loading);
   const { Icon, colorClass, label } = getFileIconMeta(file.mimeType, file.name);
 
   return (
@@ -124,12 +147,15 @@ function GridThumbnail({
         <img
           src={activeThumbUrl}
           alt={file.name}
+          referrerPolicy={activeThumbUrl === directThumbUrl ? 'no-referrer' : undefined}
           onError={() => {
-            if (objectUrl && activeThumbUrl === objectUrl && !thumbImgFailed) {
+            if (directThumbUrl && activeThumbUrl === directThumbUrl && !directThumbFailed) {
+              setDirectThumbFailed(true);
+            } else if (objectUrl && activeThumbUrl === objectUrl && !thumbImgFailed) {
               setThumbImgFailed(true);
             }
           }}
-          className="h-full w-full object-cover transition-transform duration-200 group-hover/thumb:scale-[1.03]"
+          className="pointer-events-none h-full w-full select-none object-cover transition-transform duration-200 group-hover/thumb:scale-[1.03]"
         />
       ) : isWaiting ? (
         <div className="h-full w-full animate-pulse bg-slate-800/40" />

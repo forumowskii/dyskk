@@ -16,7 +16,7 @@ interface GlobalSearchPanelProps {
   configured: boolean;
   accounts: DriveAccountConfig[];
   savedFolders?: SavedFolderRecord[];
-  onPreview: (file: DriveFile) => void;
+  onPreview: (file: DriveFile, pool?: DriveFile[]) => void;
   onTransferToAccount: (file: DriveFile, targetAccountId: string, mode: 'copy' | 'move') => void;
   onTransferToSavedFolder?: (
     file: DriveFile,
@@ -223,7 +223,7 @@ export function GlobalSearchPanel({
                     {previewOk && (
                       <button
                         type="button"
-                        onClick={() => onPreview(file)}
+                        onClick={() => onPreview(file, results)}
                         className="inline-flex items-center gap-1 rounded-full border border-[#C4C7C5] px-2.5 py-1 text-[11px] text-[#1F1F1F] hover:bg-white whitespace-nowrap shrink-0"
                       >
                         <Eye className="h-3 w-3" />

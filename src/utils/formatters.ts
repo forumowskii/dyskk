@@ -248,3 +248,28 @@ export function getSafeDriveExternalUrl(
     ? `https://drive.google.com/drive/folders/${safeId}`
     : `https://drive.google.com/file/d/${safeId}/view`;
 }
+
+export function getSafeGoogleThumbnailUrl(
+  rawUrl: string | undefined | null,
+  targetSize = 480
+): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    const isGoogleThumbHost =
+      host === 'drive.google.com' ||
+      host.endsWith('.googleusercontent.com') ||
+      host.endsWith('.ggpht.com');
+    if (!isGoogleThumbHost) return null;
+    const clamped = Math.max(120, Math.min(2400, Math.round(targetSize)));
+    const str = parsed.toString();
+    if (/=s\d+(-[a-zA-Z0-9_-]+)?$/.test(str)) {
+      return str.replace(/=s\d+(-[a-zA-Z0-9_-]+)?$/, `=s${clamped}`);
+    }
+    return str;
+  } catch {
+    return null;
+  }
+}

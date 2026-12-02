@@ -1,13 +1,20 @@
 import { useEffect, useState } from 'react';
 import { authorizedFetch } from '../firebase';
-import { convertHeicBlobToJpeg, isRawHeicBlob } from './heicDecoder';
+import { isHeicFile } from './formatters';
+import {
+  convertHeicBlobToJpeg,
+  isRawHeicBlob,
+  prewarmHeicDecoder,
+} from './heicDecoder';
 
 const MAX_MEDIA_CACHE = 400;
 const MAX_CONCURRENT_THUMB_FETCHES = 6;
+const FAILED_THUMB_TTL_MS = 3 * 60 * 1000;
 
 const mediaBlobCache = new Map<string, string>();
 const decodedImageUrls = new Set<string>();
 const inflightRequests = new Map<string, Promise<string>>();
+const failedThumbnailIds = new Map<string, number>();
 
 let activeThumbFetches = 0;
 const thumbQueue: Array<() => void> = [];
@@ -31,6 +38,37 @@ function releaseThumbSlot() {
   if (next) {
     next();
   }
+}
+
+function extractFileIdFromThumbnailUrl(url: string): string | null {
+  const prefix = '/api/drive/thumbnail/';
+  const idx = url.indexOf(prefix);
+  if (idx === -1) return null;
+  const rest = url.slice(idx + prefix.length);
+  const qIdx = rest.indexOf('?');
+  const raw = qIdx === -1 ? rest : rest.slice(0, qIdx);
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+export function hasThumbnailFailed(fileId: string): boolean {
+  const ts = failedThumbnailIds.get(fileId);
+  if (!ts) return false;
+  if (Date.now() - ts > FAILED_THUMB_TTL_MS) {
+    failedThumbnailIds.delete(fileId);
+    return false;
+  }
+  return true;
+}
+
+function markThumbnailFailed(fileId: string): void {
+  if (failedThumbnailIds.size > 1000) {
+    failedThumbnailIds.clear();
+  }
+  failedThumbnailIds.set(fileId, Date.now());
 }
 
 function rememberBlobUrl(url: string, blobUrl: string, isImageBlob: boolean) {
@@ -106,6 +144,7 @@ interface FetchBlobOptions {
   fileName?: string;
   mimeType?: string;
   heicQuality?: number;
+  maxDimension?: number;
 }
 
 function fetchAuthorizedBlobUrl(url: string, options?: FetchBlobOptions): Promise<string> {
@@ -117,6 +156,10 @@ function fetchAuthorizedBlobUrl(url: string, options?: FetchBlobOptions): Promis
   }
 
   const isThumbnail = url.includes('/api/drive/thumbnail/');
+
+  if (isHeicFile(options?.mimeType, options?.fileName)) {
+    prewarmHeicDecoder();
+  }
 
   // For thumbnails (and non-abortable requests), deduplicate via inflightRequests
   if (isThumbnail || !options?.signal) {
@@ -135,15 +178,25 @@ function fetchAuthorizedBlobUrl(url: string, options?: FetchBlobOptions): Promis
         signal: isThumbnail ? undefined : options?.signal,
       });
       if (!res.ok) {
+        if (isThumbnail) {
+          const thumbId = extractFileIdFromThumbnailUrl(url);
+          if (thumbId) markThumbnailFailed(thumbId);
+        }
         throw new Error(`HTTP ${res.status}`);
       }
+      if (isThumbnail) {
+        const thumbId = extractFileIdFromThumbnailUrl(url);
+        if (thumbId) failedThumbnailIds.delete(thumbId);
+      }
+
       let blob = await readResponseBlobWithProgress(res, options?.onProgress);
       let isImageBlob = blob.type.startsWith('image/') && blob.type !== 'image/svg+xml';
 
       if (await isRawHeicBlob(blob, options?.fileName, options?.mimeType)) {
         options?.onDecodingHeic?.();
         blob = await convertHeicBlobToJpeg(blob, {
-          quality: options?.heicQuality ?? 0.9,
+          quality: options?.heicQuality ?? 0.88,
+          maxDimension: options?.maxDimension,
           signal: isThumbnail ? undefined : options?.signal,
         });
         isImageBlob = true;
@@ -168,13 +221,20 @@ function fetchAuthorizedBlobUrl(url: string, options?: FetchBlobOptions): Promis
 
 export function preloadAuthorizedMediaUrl(
   url: string | null | undefined,
-  options?: { fileName?: string; mimeType?: string }
+  options?: {
+    fileName?: string;
+    mimeType?: string;
+    heicQuality?: number;
+    maxDimension?: number;
+  }
 ) {
   if (!url) return;
   if (mediaBlobCache.has(url) || inflightRequests.has(url)) return;
   void fetchAuthorizedBlobUrl(url, {
     fileName: options?.fileName,
     mimeType: options?.mimeType,
+    heicQuality: options?.heicQuality,
+    maxDimension: options?.maxDimension,
   }).catch(() => {
     // Ignore background prefetch errors
   });
@@ -187,6 +247,7 @@ export function useAuthorizedMediaUrl(
     fileName?: string;
     mimeType?: string;
     heicQuality?: number;
+    maxDimension?: number;
   }
 ): {
   objectUrl: string | null;
@@ -205,6 +266,7 @@ export function useAuthorizedMediaUrl(
   const fileName = options?.fileName;
   const mimeType = options?.mimeType;
   const heicQuality = options?.heicQuality;
+  const maxDimension = options?.maxDimension;
 
   useEffect(() => {
     if (!url) {
@@ -241,6 +303,7 @@ export function useAuthorizedMediaUrl(
         fileName,
         mimeType,
         heicQuality,
+        maxDimension,
         onProgress: (pct) => {
           if (!cancelled) setProgress(pct);
         },
@@ -275,7 +338,7 @@ export function useAuthorizedMediaUrl(
       }
       abortController.abort();
     };
-  }, [url, delayMs, fileName, mimeType, heicQuality]);
+  }, [url, delayMs, fileName, mimeType, heicQuality, maxDimension]);
 
   return { objectUrl, loading, decodingHeic, error, progress };
 }

@@ -43,9 +43,11 @@ import type {
   SavedFolderRecord,
   ViewMode,
 } from '../types/drive';
+import { isBrowserOnlyDriveMode } from '../firebase';
 import {
   downloadAuthorizedFile,
   getCachedThumbnailUrlForFile,
+  hasThumbnailFailed,
   useAuthorizedMediaUrl,
 } from '../utils/authorizedMedia';
 import {
@@ -54,10 +56,13 @@ import {
   formatDate,
   getFileIconMeta,
   getSafeDriveExternalUrl,
+  getSafeGoogleThumbnailUrl,
   isFolder,
   isHeicFile,
   isPreviewable,
+  isPreviewableImage,
 } from '../utils/formatters';
+import { prewarmHeicDecoder } from '../utils/heicDecoder';
 import { DriveApiHelpBanner, isDriveApiDisabledError } from './DriveApiHelpBanner';
 
 interface UnifiedBreadcrumb extends BreadcrumbItem {
@@ -107,7 +112,7 @@ interface UnifiedDriveViewProps {
   ) => void;
   onRequestCreateFolder: () => void;
   onOpenSetupModal: () => void;
-  onPreviewItem: (file: DriveFile) => void;
+  onPreviewItem: (file: DriveFile, pool?: DriveFile[]) => void;
   onToggleStar?: (file: DriveFile) => void;
   onRenameItem: (file: DriveFile) => void;
   onDuplicateItem: (file: DriveFile) => void;
@@ -579,23 +584,42 @@ function UnifiedThumbnail({
   }, [inView, file.id]);
 
   const [thumbImgFailed, setThumbImgFailed] = useState(false);
+  const [directThumbFailed, setDirectThumbFailed] = useState(false);
 
-  const { objectUrl, loading, error } = useAuthorizedMediaUrl(
-    inView ? `/api/drive/thumbnail/${encodeURIComponent(file.id)}?size=480` : null,
-    { fileName: file.name, mimeType: file.mimeType, heicQuality: 0.78 }
-  );
+  const browserOnly = isBrowserOnlyDriveMode();
+  const directThumbUrl =
+    inView && browserOnly && !directThumbFailed
+      ? getSafeGoogleThumbnailUrl(file.thumbnailLink, 480)
+      : null;
 
   const heic = isHeicFile(file.mimeType, file.name);
-  const numericSize = Number(file.size) || 0;
-  const shouldDecodeHeicFallback =
-    inView && heic && (error || thumbImgFailed) && numericSize <= 25 * 1024 * 1024;
-  const heicFallback = useAuthorizedMediaUrl(
-    shouldDecodeHeicFallback ? `/api/drive/preview/${encodeURIComponent(file.id)}` : null,
-    { fileName: file.name, mimeType: file.mimeType, heicQuality: 0.78 }
+  const skipKnownFailedThumb = heic && hasThumbnailFailed(file.id);
+
+  const { objectUrl, loading, error } = useAuthorizedMediaUrl(
+    inView && !directThumbUrl && !skipKnownFailedThumb
+      ? `/api/drive/thumbnail/${encodeURIComponent(file.id)}?size=480`
+      : null,
+    { fileName: file.name, mimeType: file.mimeType, heicQuality: 0.78, maxDimension: 640 }
   );
 
-  const activeThumbUrl = (!thumbImgFailed && objectUrl) || heicFallback.objectUrl;
-  const isWaiting = !inView || loading || (shouldDecodeHeicFallback && heicFallback.loading);
+  const numericSize = Number(file.size) || 0;
+  const shouldDecodeHeicFallback =
+    inView &&
+    heic &&
+    (directThumbFailed || skipKnownFailedThumb || (!directThumbUrl && (error || thumbImgFailed))) &&
+    numericSize <= 25 * 1024 * 1024;
+
+  const heicFallback = useAuthorizedMediaUrl(
+    shouldDecodeHeicFallback ? `/api/drive/preview/${encodeURIComponent(file.id)}` : null,
+    { fileName: file.name, mimeType: file.mimeType, heicQuality: 0.78, maxDimension: 640 }
+  );
+
+  const activeThumbUrl =
+    directThumbUrl || (!thumbImgFailed && objectUrl) || heicFallback.objectUrl;
+  const isWaiting =
+    !inView ||
+    (!directThumbUrl && loading) ||
+    (shouldDecodeHeicFallback && heicFallback.loading);
 
   const { Icon, colorClass, label } = getFileIconMeta(file.mimeType, file.name);
 
@@ -610,12 +634,15 @@ function UnifiedThumbnail({
           alt={file.name}
           loading="lazy"
           draggable={false}
+          referrerPolicy={activeThumbUrl === directThumbUrl ? 'no-referrer' : undefined}
           onError={() => {
-            if (objectUrl && activeThumbUrl === objectUrl && !thumbImgFailed) {
+            if (directThumbUrl && activeThumbUrl === directThumbUrl && !directThumbFailed) {
+              setDirectThumbFailed(true);
+            } else if (objectUrl && activeThumbUrl === objectUrl && !thumbImgFailed) {
               setThumbImgFailed(true);
             }
           }}
-          className="h-full w-full object-cover transition-transform duration-200 group-hover/thumb:scale-[1.02]"
+          className="pointer-events-none h-full w-full select-none object-cover transition-transform duration-200 group-hover/thumb:scale-[1.02]"
         />
       ) : isWaiting ? (
         <div className="h-full w-full animate-pulse bg-[#E9EEF6]" />
@@ -1033,7 +1060,9 @@ export function UnifiedDriveView({
         return false;
       }
       if (typeFilter === 'folders') return isFolder(item.mimeType);
-      if (typeFilter === 'images') return item.mimeType.startsWith('image/');
+      if (typeFilter === 'images') {
+        return isPreviewableImage(item.mimeType, item.name) || item.mimeType.startsWith('image/');
+      }
       if (typeFilter === 'pdf') return item.mimeType === 'application/pdf';
       if (typeFilter === 'docs') {
         return (
@@ -1081,6 +1110,12 @@ export function UnifiedDriveView({
   const folderItems = filteredFiles.filter((f) => isFolder(f.mimeType));
   const fileItems = filteredFiles.filter((f) => !isFolder(f.mimeType));
 
+  useEffect(() => {
+    if (fileItems.some((f) => isHeicFile(f.mimeType, f.name))) {
+      prewarmHeicDecoder();
+    }
+  }, [fileItems]);
+
   const selectedItems = useMemo(
     () => filteredFiles.filter((f) => selectedIds.has(f.id)),
     [filteredFiles, selectedIds]
@@ -1109,7 +1144,7 @@ export function UnifiedDriveView({
     if (isFolder(item.mimeType)) {
       onNavigateFolder(item);
     } else if (isPreviewable(item.mimeType, item.name)) {
-      onPreviewItem(item);
+      onPreviewItem(item, filteredFiles);
     } else {
       void downloadAuthorizedFile(
         `/api/drive/preview/${encodeURIComponent(item.id)}?download=1`,
@@ -1957,26 +1992,28 @@ export function UnifiedDriveView({
                   <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#444746]" />
                 </div>
 
-                <div className="relative shrink-0">
-                  <select
-                    value={selectedAccountFilter}
-                    onChange={(e) => onSelectAccountFilter(e.target.value)}
-                    aria-label="Konta"
-                    className={`h-8 appearance-none rounded-lg border px-3 pr-7 text-[13px] font-medium transition-colors focus:outline-none cursor-pointer ${
-                      selectedAccountFilter !== 'all'
-                        ? 'border-[#C2E7FF] bg-[#C2E7FF] text-[#001D35]'
-                        : 'border-[#747775] bg-white text-[#444746] hover:bg-[#F0F4F9]'
-                    }`}
-                  >
-                    <option value="all">Konta ({validAccounts.length})</option>
-                    {validAccounts.map((acc, idx) => (
-                      <option key={acc.id} value={acc.id}>
-                        #{idx + 1} {acc.name}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#444746]" />
-                </div>
+                {activeNav !== 'home' && (
+                  <div className="relative shrink-0">
+                    <select
+                      value={selectedAccountFilter}
+                      onChange={(e) => onSelectAccountFilter(e.target.value)}
+                      aria-label="Konta"
+                      className={`h-8 appearance-none rounded-lg border px-3 pr-7 text-[13px] font-medium transition-colors focus:outline-none cursor-pointer ${
+                        selectedAccountFilter !== 'all'
+                          ? 'border-[#C2E7FF] bg-[#C2E7FF] text-[#001D35]'
+                          : 'border-[#747775] bg-white text-[#444746] hover:bg-[#F0F4F9]'
+                      }`}
+                    >
+                      <option value="all">Konta ({validAccounts.length})</option>
+                      {validAccounts.map((acc, idx) => (
+                        <option key={acc.id} value={acc.id}>
+                          #{idx + 1} {acc.name}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#444746]" />
+                  </div>
+                )}
 
                 <div className="relative shrink-0">
                   <select
@@ -1996,14 +2033,16 @@ export function UnifiedDriveView({
                   <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#444746]" />
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => triggerFilePicker()}
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#747775] bg-white px-3 text-[13px] font-medium text-[#444746] transition-colors hover:bg-[#F0F4F9]"
-                >
-                  <Upload className="h-3.5 w-3.5" />
-                  <span>Prześlij pliki</span>
-                </button>
+                {activeNav !== 'home' && (
+                  <button
+                    type="button"
+                    onClick={() => triggerFilePicker()}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#747775] bg-white px-3 text-[13px] font-medium text-[#444746] transition-colors hover:bg-[#F0F4F9]"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Prześlij pliki</span>
+                  </button>
+                )}
               </div>
             )
           )}
@@ -2779,7 +2818,7 @@ export function UnifiedDriveView({
           onOpenItem={() => {
             const target = openCardMenu.item;
             if (isFolder(target.mimeType)) onNavigateFolder(target);
-            else if (isPreviewable(target.mimeType, target.name)) onPreviewItem(target);
+            else if (isPreviewable(target.mimeType, target.name)) onPreviewItem(target, filteredFiles);
             else {
               void downloadAuthorizedFile(
                 `/api/drive/preview/${encodeURIComponent(target.id)}?download=1`,

@@ -14,9 +14,11 @@ import {
   X,
 } from 'lucide-react';
 import type { DriveFile } from '../types/drive';
+import { isBrowserOnlyDriveMode } from '../firebase';
 import {
   downloadAuthorizedFile,
   getCachedThumbnailUrlForFile,
+  hasThumbnailFailed,
   preloadAuthorizedMediaUrl,
   useAuthorizedMediaUrl,
 } from '../utils/authorizedMedia';
@@ -24,10 +26,12 @@ import {
   formatBytes,
   formatDate,
   getFileIconMeta,
+  getSafeGoogleThumbnailUrl,
   isBrowserNativeImage,
   isHeicFile,
   isPreviewableImage,
 } from '../utils/formatters';
+import { prewarmHeicDecoder } from '../utils/heicDecoder';
 
 const AUTO_LOAD_ORIGINAL_MAX_BYTES = 15 * 1024 * 1024; // 15 MB
 
@@ -39,6 +43,8 @@ interface PreviewModalProps {
   hasNext: boolean;
   prevFileId?: string | null;
   nextFileId?: string | null;
+  prevFile?: DriveFile | null;
+  nextFile?: DriveFile | null;
   currentIndex: number;
   totalCount: number;
   onPrev: () => void;
@@ -54,6 +60,8 @@ export function PreviewModal({
   hasNext,
   prevFileId,
   nextFileId,
+  prevFile,
+  nextFile,
   currentIndex,
   totalCount,
   onPrev,
@@ -84,6 +92,7 @@ export function PreviewModal({
   const [fullImgFailed, setFullImgFailed] = useState(false);
   const [fastImgFailed, setFastImgFailed] = useState(false);
   const [stage0ImgFailed, setStage0ImgFailed] = useState(false);
+  const [directThumbFailed, setDirectThumbFailed] = useState(false);
 
   const isImg = isPreviewableImage(file.mimeType, file.name);
   const isHeic = isHeicFile(file.mimeType, file.name);
@@ -96,16 +105,33 @@ export function PreviewModal({
 
   const { Icon: FileTypeIcon, colorClass } = getFileIconMeta(file.mimeType, file.name);
   const encodedId = encodeURIComponent(file.id);
-  const fastThumbUrl = isImg ? `/api/drive/thumbnail/${encodedId}?size=2048` : null;
+  const browserOnly = isBrowserOnlyDriveMode();
+  const directGoogleThumbUrl =
+    isImg && browserOnly && !directThumbFailed
+      ? getSafeGoogleThumbnailUrl(file.thumbnailLink, 2048)
+      : null;
 
   const cachedStage0 = isImg ? getCachedThumbnailUrlForFile(file.id) : null;
+  const skipKnownFailedThumb =
+    isHeic && hasThumbnailFailed(file.id) && !cachedStage0;
+
+  const fastThumbUrl =
+    isImg && !directGoogleThumbUrl && !skipKnownFailedThumb
+      ? `/api/drive/thumbnail/${encodedId}?size=2048`
+      : null;
+
   const fastMedia = useAuthorizedMediaUrl(fastThumbUrl, {
     fileName: file.name,
     mimeType: file.mimeType,
     heicQuality: 0.9,
+    maxDimension: 2200,
   });
 
-  const fastThumbUnavailable = fastMedia.error || fastImgFailed;
+  const fastThumbUnavailable =
+    Boolean(directGoogleThumbUrl ? directThumbFailed : false) ||
+    skipKnownFailedThumb ||
+    (!directGoogleThumbUrl && (fastMedia.error || fastImgFailed));
+
   const shouldLoadHeicOriginal =
     isHeic && (fastThumbUnavailable || forceLoadOriginal || (zoom > 1.1 && !isLargeOriginal));
 
@@ -125,30 +151,65 @@ export function PreviewModal({
     delayMs: isImg && !forceLoadOriginal && !fastThumbUnavailable && zoom <= 1 ? 180 : 0,
     fileName: file.name,
     mimeType: file.mimeType,
-    heicQuality: 0.92,
+    heicQuality: 0.9,
+    maxDimension: forceLoadOriginal ? undefined : 2200,
   });
 
   const fastLoaded =
+    Boolean(directGoogleThumbUrl && !directThumbFailed) ||
     Boolean(fastMedia.objectUrl && !fastImgFailed) ||
     Boolean(cachedStage0 && !stage0ImgFailed);
   const fastError = fastThumbUnavailable;
   const fullLoaded = Boolean(fullMedia.objectUrl && !fullImgFailed);
   const fullError = fullMedia.error || fullImgFailed;
 
-  // Prefetch adjacent photo high-res thumbnails once current fast preview is ready
+  useEffect(() => {
+    if (isHeic) {
+      prewarmHeicDecoder();
+    }
+  }, [isHeic]);
+
+  // Prefetch adjacent photos (including pre-decoding adjacent HEIC when thumbnail isn't available)
   useEffect(() => {
     if (!isImg || (!fastLoaded && !fullLoaded)) return;
-    if (nextFileId) {
-      preloadAuthorizedMediaUrl(
-        `/api/drive/thumbnail/${encodeURIComponent(nextFileId)}?size=2048`
-      );
+    const targets: Array<{ id?: string | null; item?: DriveFile | null }> = [
+      { id: nextFile?.id || nextFileId, item: nextFile },
+      { id: prevFile?.id || prevFileId, item: prevFile },
+    ];
+    for (const target of targets) {
+      if (!target.id) continue;
+      const targetEnc = encodeURIComponent(target.id);
+      const targetItem = target.item;
+      const targetHeic = targetItem
+        ? isHeicFile(targetItem.mimeType, targetItem.name)
+        : false;
+      const directAdjUrl =
+        browserOnly && targetItem
+          ? getSafeGoogleThumbnailUrl(targetItem.thumbnailLink, 2048)
+          : null;
+
+      if (directAdjUrl) {
+        const img = new Image();
+        img.referrerPolicy = 'no-referrer';
+        img.src = directAdjUrl;
+        continue;
+      }
+
+      if (targetHeic && (hasThumbnailFailed(target.id) || (targetItem && !targetItem.thumbnailLink))) {
+        preloadAuthorizedMediaUrl(`/api/drive/preview/${targetEnc}`, {
+          fileName: targetItem?.name,
+          mimeType: targetItem?.mimeType,
+          heicQuality: 0.9,
+          maxDimension: 2200,
+        });
+      } else {
+        preloadAuthorizedMediaUrl(`/api/drive/thumbnail/${targetEnc}?size=2048`, {
+          fileName: targetItem?.name,
+          mimeType: targetItem?.mimeType,
+        });
+      }
     }
-    if (prevFileId) {
-      preloadAuthorizedMediaUrl(
-        `/api/drive/thumbnail/${encodeURIComponent(prevFileId)}?size=2048`
-      );
-    }
-  }, [isImg, fastLoaded, fullLoaded, nextFileId, prevFileId]);
+  }, [isImg, fastLoaded, fullLoaded, nextFileId, prevFileId, nextFile, prevFile, browserOnly]);
 
   // Lock background page scroll while lightbox is open
   useEffect(() => {
@@ -169,6 +230,7 @@ export function PreviewModal({
     setFullImgFailed(false);
     setFastImgFailed(false);
     setStage0ImgFailed(false);
+    setDirectThumbFailed(false);
     setForceLoadOriginal(false);
     setOpenMenu(null);
   }, [file.id]);
@@ -291,13 +353,14 @@ export function PreviewModal({
   const activeImageSrc =
     (!fullImgFailed && fullMedia.objectUrl) ||
     (!fastImgFailed && fastMedia.objectUrl) ||
+    (!directThumbFailed && directGoogleThumbUrl) ||
     (!stage0ImgFailed && cachedStage0) ||
     null;
 
   const hasPreviewError = isImg
     ? !fullPreviewUrl
-      ? fastError && (!cachedStage0 || stage0ImgFailed)
-      : fastError && fullError && (!cachedStage0 || stage0ImgFailed)
+      ? fastError && (!cachedStage0 || stage0ImgFailed) && (!directGoogleThumbUrl || directThumbFailed)
+      : fastError && fullError && (!cachedStage0 || stage0ImgFailed) && (!directGoogleThumbUrl || directThumbFailed)
     : fullError;
 
   const showInitialSpinner = isImg
@@ -726,6 +789,7 @@ export function PreviewModal({
               src={activeImageSrc}
               alt={file.name}
               draggable={false}
+              referrerPolicy={activeImageSrc === directGoogleThumbUrl ? 'no-referrer' : undefined}
               onError={() => {
                 if (fullMedia.objectUrl && activeImageSrc === fullMedia.objectUrl && !fullImgFailed) {
                   setFullImgFailed(true);
@@ -735,12 +799,19 @@ export function PreviewModal({
                   !fastImgFailed
                 ) {
                   setFastImgFailed(true);
+                } else if (
+                  directGoogleThumbUrl &&
+                  activeImageSrc === directGoogleThumbUrl &&
+                  !directThumbFailed
+                ) {
+                  setDirectThumbFailed(true);
                 } else if (cachedStage0 && activeImageSrc === cachedStage0 && !stage0ImgFailed) {
                   setStage0ImgFailed(true);
                 }
               }}
-              className="max-h-[76dvh] max-w-[95vw] sm:max-h-[80dvh] sm:max-w-[84vw] select-none rounded object-contain shadow-2xl"
+              className="pointer-events-none max-h-[76dvh] max-w-[95vw] sm:max-h-[80dvh] sm:max-w-[84vw] select-none rounded object-contain shadow-2xl"
             />
+            <div className="pointer-events-auto absolute inset-0" aria-hidden="true" />
           </div>
         ) : fullMedia.objectUrl ? (
           <iframe

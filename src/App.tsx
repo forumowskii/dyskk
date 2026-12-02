@@ -173,6 +173,7 @@ export default function App() {
   const [approvedUids, setApprovedUids] = useState<Set<string>>(() => new Set());
   const [requestsError, setRequestsError] = useState<string | null>(null);
   const [previewTarget, setPreviewTarget] = useState<DriveFile | null>(null);
+  const [previewPool, setPreviewPool] = useState<DriveFile[] | null>(null);
   const [shareTarget, setShareTarget] = useState<DriveFile | null>(null);
   const [infoTarget, setInfoTarget] = useState<DriveFile | null>(null);
 
@@ -1985,7 +1986,10 @@ export default function App() {
               configured={Boolean(status?.configured)}
               accounts={accounts}
               savedFolders={savedFolders}
-              onPreview={(file) => setPreviewTarget(file)}
+              onPreview={(file, pool) => {
+                setPreviewPool(pool || null);
+                setPreviewTarget(file);
+              }}
               onTransferToAccount={(file, targetAccountId, mode) =>
                 void handleTransferToSpecificAccount(file, targetAccountId, mode)
               }
@@ -2096,7 +2100,10 @@ export default function App() {
           onRequestUpload={handleUnifiedRequestUpload}
           onRequestCreateFolder={() => setPromptModal({ mode: 'create-folder' })}
           onOpenSetupModal={() => setSetupOpen(true)}
-          onPreviewItem={(file) => setPreviewTarget(file)}
+          onPreviewItem={(file, pool) => {
+            setPreviewPool(pool || null);
+            setPreviewTarget(file);
+          }}
           onToggleStar={(file) => void handleToggleStar(file)}
           onRenameItem={(file) => setPromptModal({ mode: 'rename', targetFile: file })}
           onDuplicateItem={(file) => void handleDuplicateItem(file)}
@@ -2292,7 +2299,8 @@ export default function App() {
 
       {previewTarget &&
         (() => {
-          const previewableFiles = activePreviewPool.filter(
+          const sourcePool = previewPool || activePreviewPool;
+          const previewableFiles = sourcePool.filter(
             (f) => !isFolder(f.mimeType) && isPreviewable(f.mimeType, f.name)
           );
           const currentIdx = previewableFiles.findIndex((f) => f.id === previewTarget.id);
@@ -2308,6 +2316,8 @@ export default function App() {
               hasNext={hasNext}
               prevFileId={hasPrev ? previewableFiles[currentIdx - 1].id : null}
               nextFileId={hasNext ? previewableFiles[currentIdx + 1].id : null}
+              prevFile={hasPrev ? previewableFiles[currentIdx - 1] : null}
+              nextFile={hasNext ? previewableFiles[currentIdx + 1] : null}
               currentIndex={currentIdx}
               totalCount={previewableFiles.length}
               onPrev={() => {
@@ -2320,7 +2330,10 @@ export default function App() {
                   setPreviewTarget(previewableFiles[currentIdx + 1]);
                 }
               }}
-              onClose={() => setPreviewTarget(null)}
+              onClose={() => {
+                setPreviewTarget(null);
+                setPreviewPool(null);
+              }}
             />
           );
         })()}
