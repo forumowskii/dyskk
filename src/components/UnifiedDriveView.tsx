@@ -54,6 +54,7 @@ import {
   extractFolderIdFromInput,
   formatBytes,
   formatDate,
+  getEffectiveMimeType,
   getFileIconMeta,
   getSafeDriveExternalUrl,
   getSafeGoogleThumbnailUrl,
@@ -187,8 +188,8 @@ function ItemContextMenu({
   onDeleteItem: () => void;
 }) {
   const [submenu, setSubmenu] = useState<'open' | 'share' | 'organize' | null>(null);
-  const folder = isFolder(item.mimeType);
-  const previewOk = !folder && isPreviewable(item.mimeType, item.name);
+  const folder = isFolder(item.mimeType, item.shortcutDetails);
+  const previewOk = !folder && isPreviewable(item.mimeType, item.name, item.shortcutDetails);
   const driveLink = getSafeDriveExternalUrl(item.webViewLink, item.id, folder);
 
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
@@ -592,14 +593,15 @@ function UnifiedThumbnail({
       ? getSafeGoogleThumbnailUrl(file.thumbnailLink, 480)
       : null;
 
-  const heic = isHeicFile(file.mimeType, file.name);
+  const effectiveMime = getEffectiveMimeType(file.mimeType, file.shortcutDetails);
+  const heic = isHeicFile(effectiveMime, file.name);
   const skipKnownFailedThumb = heic && hasThumbnailFailed(file.id);
 
   const { objectUrl, loading, error } = useAuthorizedMediaUrl(
     inView && !directThumbUrl && !skipKnownFailedThumb
       ? `/api/drive/thumbnail/${encodeURIComponent(file.id)}?size=480`
       : null,
-    { fileName: file.name, mimeType: file.mimeType, heicQuality: 0.78, maxDimension: 640 }
+    { fileName: file.name, mimeType: effectiveMime, heicQuality: 0.78, maxDimension: 640 }
   );
 
   const numericSize = Number(file.size) || 0;
@@ -611,7 +613,7 @@ function UnifiedThumbnail({
 
   const heicFallback = useAuthorizedMediaUrl(
     shouldDecodeHeicFallback ? `/api/drive/preview/${encodeURIComponent(file.id)}` : null,
-    { fileName: file.name, mimeType: file.mimeType, heicQuality: 0.78, maxDimension: 640 }
+    { fileName: file.name, mimeType: effectiveMime, heicQuality: 0.78, maxDimension: 640 }
   );
 
   const activeThumbUrl =
@@ -621,7 +623,11 @@ function UnifiedThumbnail({
     (!directThumbUrl && loading) ||
     (shouldDecodeHeicFallback && heicFallback.loading);
 
-  const { Icon, colorClass, label } = getFileIconMeta(file.mimeType, file.name);
+  const { Icon, colorClass, label } = getFileIconMeta(
+    file.mimeType,
+    file.name,
+    file.shortcutDetails
+  );
 
   return (
     <div
@@ -915,6 +921,7 @@ export function UnifiedDriveView({
   const dragCounterRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const directUploadFolderRef = useRef<{ id: string; name: string; accountId: string } | null>(null);
+  const selectionAnchorIdRef = useRef<string | null>(null);
 
   // Close popover menus when clicking outside or resizing window
   useEffect(() => {
@@ -942,6 +949,7 @@ export function UnifiedDriveView({
   // Clear selection when changing folder/tab/account filter
   useEffect(() => {
     setSelectedIds(new Set());
+    selectionAnchorIdRef.current = null;
     setSelectionMenuOpen(false);
     setSelectionTransferMenu(null);
     setOpenCardMenu(null);
@@ -1056,32 +1064,34 @@ export function UnifiedDriveView({
       if (queryLower && !item.name.toLowerCase().includes(queryLower)) {
         return false;
       }
-      if (activeNav === 'recent' && isFolder(item.mimeType)) {
+      const effMime = getEffectiveMimeType(item.mimeType, item.shortcutDetails);
+      const folder = isFolder(item.mimeType, item.shortcutDetails);
+      if (activeNav === 'recent' && folder) {
         return false;
       }
-      if (typeFilter === 'folders') return isFolder(item.mimeType);
+      if (typeFilter === 'folders') return folder;
       if (typeFilter === 'images') {
-        return isPreviewableImage(item.mimeType, item.name) || item.mimeType.startsWith('image/');
+        return isPreviewableImage(effMime, item.name) || effMime.startsWith('image/');
       }
-      if (typeFilter === 'pdf') return item.mimeType === 'application/pdf';
+      if (typeFilter === 'pdf') return effMime === 'application/pdf';
       if (typeFilter === 'docs') {
         return (
-          item.mimeType.includes('document') ||
-          item.mimeType.includes('spreadsheet') ||
-          item.mimeType.includes('presentation') ||
-          item.mimeType.includes('word') ||
-          item.mimeType.includes('excel')
+          effMime.includes('document') ||
+          effMime.includes('spreadsheet') ||
+          effMime.includes('presentation') ||
+          effMime.includes('word') ||
+          effMime.includes('excel')
         );
       }
-      if (typeFilter === 'video') return item.mimeType.startsWith('video/');
+      if (typeFilter === 'video') return effMime.startsWith('video/');
       return true;
     });
 
     const effectiveSort: SortKey = activeNav === 'recent' ? 'modified' : sortBy;
 
     return [...list].sort((a, b) => {
-      const aFolder = isFolder(a.mimeType) ? 0 : 1;
-      const bFolder = isFolder(b.mimeType) ? 0 : 1;
+      const aFolder = isFolder(a.mimeType, a.shortcutDetails) ? 0 : 1;
+      const bFolder = isFolder(b.mimeType, b.shortcutDetails) ? 0 : 1;
       if (aFolder !== bFolder && activeNav !== 'recent') return aFolder - bFolder;
 
       let cmp = 0;
@@ -1107,11 +1117,22 @@ export function UnifiedDriveView({
     sortAsc,
   ]);
 
-  const folderItems = filteredFiles.filter((f) => isFolder(f.mimeType));
-  const fileItems = filteredFiles.filter((f) => !isFolder(f.mimeType));
+  const folderItems = useMemo(
+    () => filteredFiles.filter((f) => isFolder(f.mimeType, f.shortcutDetails)),
+    [filteredFiles]
+  );
+  const fileItems = useMemo(
+    () => filteredFiles.filter((f) => !isFolder(f.mimeType, f.shortcutDetails)),
+    [filteredFiles]
+  );
+
+  const visualOrderedItems = useMemo(
+    () => (viewMode === 'grid' ? [...folderItems, ...fileItems] : filteredFiles),
+    [viewMode, folderItems, fileItems, filteredFiles]
+  );
 
   useEffect(() => {
-    if (fileItems.some((f) => isHeicFile(f.mimeType, f.name))) {
+    if (fileItems.some((f) => isHeicFile(getEffectiveMimeType(f.mimeType, f.shortcutDetails), f.name))) {
       prewarmHeicDecoder();
     }
   }, [fileItems]);
@@ -1126,7 +1147,39 @@ export function UnifiedDriveView({
     setOpenCardMenu(null);
     setSelectionMenuOpen(false);
     setSelectionTransferMenu(null);
+
+    if (e.shiftKey) {
+      window.getSelection()?.removeAllRanges();
+      const orderedIds = visualOrderedItems.map((f) => f.id);
+      const targetIdx = orderedIds.indexOf(item.id);
+      let anchorId = selectionAnchorIdRef.current;
+      if (!anchorId || !orderedIds.includes(anchorId)) {
+        anchorId = orderedIds.find((id) => selectedIds.has(id)) ?? null;
+      }
+      const anchorIdx = anchorId ? orderedIds.indexOf(anchorId) : -1;
+
+      if (anchorIdx !== -1 && targetIdx !== -1) {
+        const start = Math.min(anchorIdx, targetIdx);
+        const end = Math.max(anchorIdx, targetIdx);
+        const rangeIds = orderedIds.slice(start, end + 1);
+        if (!selectionAnchorIdRef.current) {
+          selectionAnchorIdRef.current = anchorId;
+        }
+        if (e.ctrlKey || e.metaKey) {
+          setSelectedIds((prev) => {
+            const next = new Set(prev);
+            for (const id of rangeIds) next.add(id);
+            return next;
+          });
+        } else {
+          setSelectedIds(new Set(rangeIds));
+        }
+        return;
+      }
+    }
+
     if (e.ctrlKey || e.metaKey) {
+      selectionAnchorIdRef.current = item.id;
       setSelectedIds((prev) => {
         const next = new Set(prev);
         if (next.has(item.id)) next.delete(item.id);
@@ -1134,6 +1187,7 @@ export function UnifiedDriveView({
         return next;
       });
     } else {
+      selectionAnchorIdRef.current = item.id;
       setSelectedIds(new Set([item.id]));
     }
   };
@@ -1141,9 +1195,9 @@ export function UnifiedDriveView({
   const handleOpenItem = (e: React.MouseEvent, item: DriveFile) => {
     e.stopPropagation();
     setOpenCardMenu(null);
-    if (isFolder(item.mimeType)) {
+    if (isFolder(item.mimeType, item.shortcutDetails)) {
       onNavigateFolder(item);
-    } else if (isPreviewable(item.mimeType, item.name)) {
+    } else if (isPreviewable(item.mimeType, item.name, item.shortcutDetails)) {
       onPreviewItem(item, filteredFiles);
     } else {
       void downloadAuthorizedFile(
@@ -1154,7 +1208,7 @@ export function UnifiedDriveView({
   };
 
   const handleDownloadSelected = () => {
-    const downloadable = selectedItems.filter((f) => !isFolder(f.mimeType));
+    const downloadable = selectedItems.filter((f) => !isFolder(f.mimeType, f.shortcutDetails));
     for (const item of downloadable) {
       void downloadAuthorizedFile(
         `/api/drive/preview/${encodeURIComponent(item.id)}?download=1`,
@@ -1197,6 +1251,7 @@ export function UnifiedDriveView({
       }
       if (e.key === 'Escape') {
         setSelectedIds(new Set());
+        selectionAnchorIdRef.current = null;
         setSelectionMenuOpen(false);
         setSelectionTransferMenu(null);
       } else if (e.key === 'Delete') {
@@ -1670,6 +1725,7 @@ export function UnifiedDriveView({
                   type="button"
                   onClick={() => {
                     setSelectedIds(new Set());
+                    selectionAnchorIdRef.current = null;
                     setSelectionMenuOpen(false);
                     setSelectionTransferMenu(null);
                   }}
@@ -1691,7 +1747,9 @@ export function UnifiedDriveView({
                     className="mr-1 inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-[#C2E7FF] px-2.5 text-xs font-medium text-[#001D35] sm:hidden"
                   >
                     <Eye className="h-3.5 w-3.5" />
-                    {isFolder(selectedItems[0].mimeType) ? 'Otwórz' : 'Podgląd'}
+                    {isFolder(selectedItems[0].mimeType, selectedItems[0].shortcutDetails)
+                      ? 'Otwórz'
+                      : 'Podgląd'}
                   </button>
                 )}
 
@@ -1744,7 +1802,7 @@ export function UnifiedDriveView({
                 {/* Pobierz */}
                 <button
                   type="button"
-                  disabled={selectedItems.every((f) => isFolder(f.mimeType))}
+                  disabled={selectedItems.every((f) => isFolder(f.mimeType, f.shortcutDetails))}
                   onClick={handleDownloadSelected}
                   title="Pobierz"
                   aria-label="Pobierz"
@@ -1880,7 +1938,11 @@ export function UnifiedDriveView({
                             className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
                           >
                             <Eye className="h-4 w-4 text-[#444746]" />
-                            <span>{isFolder(selectedItems[0].mimeType) ? 'Otwórz folder' : 'Podgląd'}</span>
+                            <span>
+                              {isFolder(selectedItems[0].mimeType, selectedItems[0].shortcutDetails)
+                                ? 'Otwórz folder'
+                                : 'Podgląd'}
+                            </span>
                           </button>
                           <button
                             type="button"
@@ -1893,7 +1955,7 @@ export function UnifiedDriveView({
                             <Pencil className="h-4 w-4 text-[#444746]" />
                             <span>Zmień nazwę</span>
                           </button>
-                          {!isFolder(selectedItems[0].mimeType) && (
+                          {!isFolder(selectedItems[0].mimeType, selectedItems[0].shortcutDetails) && (
                             <button
                               type="button"
                               onClick={() => {
@@ -1930,7 +1992,7 @@ export function UnifiedDriveView({
                           </button>
                         </>
                       )}
-                      {selectedItems.some((f) => !isFolder(f.mimeType)) && (
+                      {selectedItems.some((f) => !isFolder(f.mimeType, f.shortcutDetails)) && (
                         <button
                           type="button"
                           onClick={() => {
@@ -2095,6 +2157,7 @@ export function UnifiedDriveView({
           onClick={() => {
             if (selectedIds.size > 0) {
               setSelectedIds(new Set());
+              selectionAnchorIdRef.current = null;
               setSelectionMenuOpen(false);
               setSelectionTransferMenu(null);
             }
@@ -2300,6 +2363,9 @@ export function UnifiedDriveView({
                     return (
                       <div
                         key={folder.id}
+                        onMouseDown={(e) => {
+                          if (e.shiftKey) e.preventDefault();
+                        }}
                         onClick={(e) => handleSelectItem(e, folder)}
                         onDoubleClick={(e) => handleOpenItem(e, folder)}
                         onDragOver={(e) => {
@@ -2421,7 +2487,11 @@ export function UnifiedDriveView({
               {fileItems.length > 0 && (
                 <div className="grid grid-cols-2 gap-2.5 sm:gap-3.5 md:grid-cols-3 lg:grid-cols-4">
                   {fileItems.map((item) => {
-                    const { Icon, colorClass } = getFileIconMeta(item.mimeType, item.name);
+                    const { Icon, colorClass } = getFileIconMeta(
+                      item.mimeType,
+                      item.name,
+                      item.shortcutDetails
+                    );
                     const accId = item.sourceAccountId || currentCrumb?.accountId || '';
                     const isSelected = selectedIds.has(item.id);
                     const isStarred = starredIds.has(item.id);
@@ -2429,6 +2499,9 @@ export function UnifiedDriveView({
                     return (
                       <div
                         key={item.id}
+                        onMouseDown={(e) => {
+                          if (e.shiftKey) e.preventDefault();
+                        }}
                         onClick={(e) => handleSelectItem(e, item)}
                         onDoubleClick={(e) => handleOpenItem(e, item)}
                         title={`${item.name} (kliknij 2×, aby otworzyć)`}
@@ -2555,8 +2628,12 @@ export function UnifiedDriveView({
               </thead>
               <tbody className="divide-y divide-[#E1E3E1]">
                 {filteredFiles.map((item) => {
-                  const folder = isFolder(item.mimeType);
-                  const { Icon, colorClass } = getFileIconMeta(item.mimeType, item.name);
+                  const folder = isFolder(item.mimeType, item.shortcutDetails);
+                  const { Icon, colorClass } = getFileIconMeta(
+                    item.mimeType,
+                    item.name,
+                    item.shortcutDetails
+                  );
                   const accId = item.sourceAccountId || currentCrumb?.accountId || '';
                   const isSelected = selectedIds.has(item.id);
                   const isStarred = starredIds.has(item.id);
@@ -2564,6 +2641,9 @@ export function UnifiedDriveView({
                   return (
                     <tr
                       key={item.id}
+                      onMouseDown={(e) => {
+                        if (e.shiftKey) e.preventDefault();
+                      }}
                       onClick={(e) => handleSelectItem(e, item)}
                       onDoubleClick={(e) => handleOpenItem(e, item)}
                       className={`h-11 cursor-pointer select-none transition-colors ${
@@ -2807,7 +2887,7 @@ export function UnifiedDriveView({
           validAccounts={validAccounts}
           storageMap={storageMap}
           savedInfo={
-            isFolder(openCardMenu.item.mimeType)
+            isFolder(openCardMenu.item.mimeType, openCardMenu.item.shortcutDetails)
               ? savedFolderMap.get(openCardMenu.item.id)
               : undefined
           }
@@ -2817,8 +2897,9 @@ export function UnifiedDriveView({
           onClose={() => setOpenCardMenu(null)}
           onOpenItem={() => {
             const target = openCardMenu.item;
-            if (isFolder(target.mimeType)) onNavigateFolder(target);
-            else if (isPreviewable(target.mimeType, target.name)) onPreviewItem(target, filteredFiles);
+            if (isFolder(target.mimeType, target.shortcutDetails)) onNavigateFolder(target);
+            else if (isPreviewable(target.mimeType, target.name, target.shortcutDetails))
+              onPreviewItem(target, filteredFiles);
             else {
               void downloadAuthorizedFile(
                 `/api/drive/preview/${encodeURIComponent(target.id)}?download=1`,
@@ -2828,20 +2909,20 @@ export function UnifiedDriveView({
           }}
           onToggleStar={onToggleStar ? () => onToggleStar(openCardMenu.item) : undefined}
           onTriggerUploadToFolder={
-            isFolder(openCardMenu.item.mimeType)
+            isFolder(openCardMenu.item.mimeType, openCardMenu.item.shortcutDetails)
               ? () =>
                   triggerFilePicker({
-                    id: openCardMenu.item.id,
+                    id: openCardMenu.item.shortcutDetails?.targetId || openCardMenu.item.id,
                     name: openCardMenu.item.name,
                     accountId: openCardMenu.accId,
                   })
               : undefined
           }
           onSaveAndCalculateFolder={
-            isFolder(openCardMenu.item.mimeType)
+            isFolder(openCardMenu.item.mimeType, openCardMenu.item.shortcutDetails)
               ? () =>
                   onSaveAndCalculateFolder(
-                    openCardMenu.item.id,
+                    openCardMenu.item.shortcutDetails?.targetId || openCardMenu.item.id,
                     openCardMenu.item.name,
                     currentCrumb?.id || '',
                     `/${openCardMenu.item.name}`,
@@ -2857,7 +2938,7 @@ export function UnifiedDriveView({
             if (onCopyLink) onCopyLink([openCardMenu.item]);
           }}
           onTransferItems={
-            !isFolder(openCardMenu.item.mimeType)
+            !isFolder(openCardMenu.item.mimeType, openCardMenu.item.shortcutDetails)
               ? (targetAccountId, mode) =>
                   onTransferItems?.([openCardMenu.item], targetAccountId, mode)
               : undefined

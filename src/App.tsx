@@ -73,7 +73,13 @@ import type {
   TransferProgressItem,
   ViewMode,
 } from './types/drive';
-import { extractFolderIdFromInput, formatBytes, isFolder, isPreviewable } from './utils/formatters';
+import {
+  extractFolderIdFromInput,
+  formatBytes,
+  getEffectiveDriveId,
+  isFolder,
+  isPreviewable,
+} from './utils/formatters';
 
 interface UnifiedBreadcrumb extends BreadcrumbItem {
   accountId: string;
@@ -510,10 +516,13 @@ export default function App() {
         body: JSON.stringify({
           accounts: valid.map((a) => ({
             id: a.id,
-            folderId: a.folderId,
-            additionalFolderIds: (a.additionalFolders || []).map((lf) => lf.folderId),
+            folderId: extractFolderIdFromInput(a.folderId),
+            additionalFolderIds: (a.additionalFolders || [])
+              .map((lf) => extractFolderIdFromInput(lf.folderId))
+              .filter(Boolean),
             quotaLimitGb: a.quotaLimitGb || 15,
             extraUsedGb: a.extraUsedGb || 0,
+            oauthToken: resolveAccountInfo(a.id).explicitToken || undefined,
           })),
         }),
       });
@@ -549,7 +558,10 @@ export default function App() {
     }
   }, [status?.configured, accountsStorageKey, refreshAccountsStorage]);
 
+  const unifiedFetchSeqRef = useRef(0);
+
   const fetchUnifiedFiles = useCallback(async () => {
+    const reqSeq = ++unifiedFetchSeqRef.current;
     const valid = accountsRef.current.filter((a) => a.folderId.trim().length > 0);
     const crumbs = unifiedBreadcrumbsRef.current;
     if (valid.length === 0 && crumbs.length === 0) {
@@ -567,33 +579,73 @@ export default function App() {
     try {
       if (crumbs.length > 0) {
         const activeCrumb = crumbs[crumbs.length - 1];
-        const params = new URLSearchParams();
-        params.set('folderId', activeCrumb.id);
-        if (query) {
-          params.set('search', query);
-          params.set('scope', 'folder');
-        }
-        const res = await authorizedFetch(`/api/drive/files?${params.toString()}`);
-        const data = await readJsonSafe<{
-          files?: DriveFile[];
-          error?: string;
-          code?: string;
-        }>(res, 'Nie udało się wczytać folderu.');
-        if (!res.ok) {
-          if (data.code === 'DRIVE_OAUTH_REQUIRED') {
-            setUnifiedNeedsOAuth(true);
-            setUnifiedFiles([]);
-            setUnifiedLoading(false);
-            return;
+        const activeAccountToken = resolveAccountInfo(activeCrumb.accountId).token;
+        const allFiles: DriveFile[] = [];
+        let pageToken: string | null = null;
+        let pageCount = 0;
+
+        do {
+          if (reqSeq !== unifiedFetchSeqRef.current) return;
+          const params = new URLSearchParams();
+          params.set('folderId', activeCrumb.id);
+          if (query) {
+            params.set('search', query);
+            params.set('scope', 'folder');
           }
-          throw new Error(data.error || 'Nie udało się wczytać folderu.');
-        }
-        const tagged = (data.files || []).map((f) => ({
-          ...f,
-          sourceAccountId: activeCrumb.accountId,
-          sourceAccountName: activeCrumb.accountName,
-        }));
-        setUnifiedFiles(tagged);
+          if (pageToken) {
+            params.set('pageToken', pageToken);
+          }
+
+          const res = await authorizedFetch(`/api/drive/files?${params.toString()}`, {
+            driveOAuthToken: activeAccountToken,
+          });
+          const data = await readJsonSafe<{
+            files?: DriveFile[];
+            nextPageToken?: string | null;
+            error?: string;
+            code?: string;
+          }>(res, 'Nie udało się wczytać folderu.');
+          if (reqSeq !== unifiedFetchSeqRef.current) return;
+          if (!res.ok) {
+            if (data.code === 'DRIVE_OAUTH_REQUIRED') {
+              setUnifiedNeedsOAuth(true);
+              setUnifiedFiles([]);
+              setUnifiedLoading(false);
+              return;
+            }
+            throw new Error(data.error || 'Nie udało się wczytać folderu.');
+          }
+          const tagged = (data.files || []).map((f) => ({
+            ...f,
+            sourceAccountId: activeCrumb.accountId,
+            sourceAccountName: activeCrumb.accountName,
+          }));
+          allFiles.push(...tagged);
+          pageToken = data.nextPageToken || null;
+          pageCount += 1;
+
+          if (pageToken) {
+            const seenSoFar = new Set<string>();
+            setUnifiedFiles(
+              allFiles.filter((f) => {
+                if (!f.id || seenSoFar.has(f.id)) return false;
+                seenSoFar.add(f.id);
+                return true;
+              })
+            );
+            setUnifiedLoading(false);
+          }
+        } while (pageToken && pageCount < 100);
+
+        if (reqSeq !== unifiedFetchSeqRef.current) return;
+        const seen = new Set<string>();
+        setUnifiedFiles(
+          allFiles.filter((f) => {
+            if (!f.id || seen.has(f.id)) return false;
+            seen.add(f.id);
+            return true;
+          })
+        );
       } else {
         const res = await authorizedFetch('/api/drive/files-merged', {
           method: 'POST',
@@ -603,8 +655,11 @@ export default function App() {
               id: a.id,
               name: a.name,
               email: a.email,
-              folderId: a.folderId,
-              additionalFolderIds: (a.additionalFolders || []).map((lf) => lf.folderId),
+              folderId: extractFolderIdFromInput(a.folderId),
+              additionalFolderIds: (a.additionalFolders || [])
+                .map((lf) => extractFolderIdFromInput(lf.folderId))
+                .filter(Boolean),
+              oauthToken: resolveAccountInfo(a.id).explicitToken || undefined,
             })),
             search: query,
           }),
@@ -614,6 +669,7 @@ export default function App() {
           error?: string;
           code?: string;
         }>(res, 'Nie udało się połączyć plików z kont.');
+        if (reqSeq !== unifiedFetchSeqRef.current) return;
         if (!res.ok) {
           if (data.code === 'DRIVE_OAUTH_REQUIRED') {
             setUnifiedNeedsOAuth(true);
@@ -625,10 +681,14 @@ export default function App() {
         }
         setUnifiedFiles(data.files || []);
       }
-      setUnifiedLoading(false);
+      if (reqSeq === unifiedFetchSeqRef.current) {
+        setUnifiedLoading(false);
+      }
     } catch (err) {
-      setUnifiedLoading(false);
-      setUnifiedError(err instanceof Error ? err.message : 'Błąd ładowania połączonego dysku.');
+      if (reqSeq === unifiedFetchSeqRef.current) {
+        setUnifiedLoading(false);
+        setUnifiedError(err instanceof Error ? err.message : 'Błąd ładowania połączonego dysku.');
+      }
     }
   }, []);
 
@@ -2066,11 +2126,12 @@ export default function App() {
               parentCrumb?.accountName ||
               folder.sharedByEmail ||
               '';
+            const targetFolderId = getEffectiveDriveId(folder);
             setUnifiedNav('drive');
             setUnifiedSearchQuery('');
             setUnifiedBreadcrumbs((prev) => [
               ...prev,
-              { id: folder.id, name: folder.name, accountId, accountName },
+              { id: targetFolderId, name: folder.name, accountId, accountName },
             ]);
           }}
           onNavigateBreadcrumb={(idx) => {
@@ -2301,7 +2362,9 @@ export default function App() {
         (() => {
           const sourcePool = previewPool || activePreviewPool;
           const previewableFiles = sourcePool.filter(
-            (f) => !isFolder(f.mimeType) && isPreviewable(f.mimeType, f.name)
+            (f) =>
+              !isFolder(f.mimeType, f.shortcutDetails) &&
+              isPreviewable(f.mimeType, f.name, f.shortcutDetails)
           );
           const currentIdx = previewableFiles.findIndex((f) => f.id === previewTarget.id);
           const hasPrev = currentIdx > 0;

@@ -2,10 +2,12 @@ import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
+import fs from 'fs';
 import { google } from 'googleapis';
 import type { drive_v3 } from 'googleapis';
 import http from 'http';
 import multer from 'multer';
+import os from 'os';
 import path from 'path';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
@@ -20,9 +22,28 @@ const FIREBASE_ISSUER = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
 const FIREBASE_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
 const SESSION_COOKIE_NAME = 'dualdrive_session';
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const SESSION_SIGNING_KEY =
-  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function resolveSessionSigningKey(): string {
+  const fromEnv = process.env.SESSION_SECRET?.trim();
+  if (fromEnv) return fromEnv;
+  const secretPath = path.join(os.tmpdir(), '.dualdrive-session-secret');
+  try {
+    const existing = fs.readFileSync(secretPath, 'utf8').trim();
+    if (existing.length >= 32) return existing;
+  } catch {
+    // Secret file doesn't exist yet
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.writeFileSync(secretPath, generated, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // Fallback to in-memory key if tmpdir is unwritable
+  }
+  return generated;
+}
+
+const SESSION_SIGNING_KEY = resolveSessionSigningKey();
 
 const jwtVerifierClient = new google.auth.OAuth2();
 let cachedFirebaseCerts: Record<string, string> | null = null;
@@ -35,6 +56,9 @@ interface AuthenticatedUser {
 }
 
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
+const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
+const DRIVE_LIST_FIELDS =
+  'nextPageToken, files(id, name, mimeType, size, modifiedTime, createdTime, parents, owners(displayName, emailAddress), webViewLink, iconLink, thumbnailLink, hasThumbnail, driveId, shortcutDetails(targetId, targetMimeType), capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren))';
 
 const GOOGLE_EXPORT_MAP: Record<string, { mimeType: string; extension: string }> = {
   'application/vnd.google-apps.document': {
@@ -204,11 +228,13 @@ interface CachedFileMeta {
   mimeType: string;
   size?: string;
   thumbnailLink?: string;
+  shortcutTargetId?: string;
+  shortcutTargetMimeType?: string;
   expiresAt: number;
 }
 
 const FILE_META_CACHE_TTL_MS = 5 * 60 * 1000;
-const FILE_META_CACHE_MAX = 2500;
+const FILE_META_CACHE_MAX = 5000;
 const fileMetaCache = new Map<string, CachedFileMeta>();
 
 interface CachedThumbEntry {
@@ -340,6 +366,7 @@ function cacheFileMetaList(
     mimeType?: string | null;
     size?: string | null;
     thumbnailLink?: string | null;
+    shortcutDetails?: { targetId?: string | null; targetMimeType?: string | null } | null;
   }>
 ) {
   const now = Date.now();
@@ -353,6 +380,8 @@ function cacheFileMetaList(
       mimeType: f.mimeType,
       size: f.size || undefined,
       thumbnailLink: f.thumbnailLink || undefined,
+      shortcutTargetId: f.shortcutDetails?.targetId || undefined,
+      shortcutTargetMimeType: f.shortcutDetails?.targetMimeType || undefined,
       expiresAt: now + FILE_META_CACHE_TTL_MS,
     });
   }
@@ -454,21 +483,108 @@ function getAuthFromReq(req: Request): GoogleAuthClient | null {
   return (req as Request & { driveAuth?: GoogleAuthClient | null }).driveAuth ?? null;
 }
 
-function extractDriveOAuthToken(req: Request): string | null {
-  const raw = req.headers['x-drive-oauth-token'];
-  const val = Array.isArray(raw) ? raw[0] : raw;
-  if (typeof val !== 'string') return null;
-  const trimmed = val.trim();
+function sanitizeOAuthToken(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 4096 || /[\s\r\n]/.test(trimmed)) {
     return null;
   }
   return trimmed;
 }
 
+function extractDriveOAuthToken(req: Request): string | null {
+  const raw = req.headers['x-drive-oauth-token'];
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  return sanitizeOAuthToken(val);
+}
+
 function getDriveClientForToken(oauthToken: string): drive_v3.Drive {
   const oauth2Client = new google.auth.OAuth2();
   oauth2Client.setCredentials({ access_token: oauthToken });
   return google.drive({ version: 'v3', auth: oauth2Client });
+}
+
+interface DriveCandidate {
+  drive: drive_v3.Drive;
+  oauthToken: string | null;
+}
+
+function getDriveCandidatesForReq(
+  req: Request,
+  preferredOAuthToken?: string | null
+): DriveCandidate[] {
+  const candidates: DriveCandidate[] = [];
+  const seenTokens = new Set<string>();
+  const cleanPreferred = sanitizeOAuthToken(preferredOAuthToken);
+  const headerToken = extractDriveOAuthToken(req);
+
+  for (const tok of [cleanPreferred, headerToken]) {
+    if (tok && !seenTokens.has(tok)) {
+      seenTokens.add(tok);
+      candidates.push({ drive: getDriveClientForToken(tok), oauthToken: tok });
+    }
+  }
+  const saDrive = getDriveFromReq(req);
+  if (saDrive) {
+    candidates.push({ drive: saDrive, oauthToken: null });
+  }
+  return candidates;
+}
+
+async function runDriveReadWithFallback<T>(
+  candidates: DriveCandidate[],
+  fn: (candidate: DriveCandidate) => Promise<T>
+): Promise<{ result: T; candidate: DriveCandidate }> {
+  let lastErr: unknown;
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    try {
+      const result = await fn(candidate);
+      return { result, candidate };
+    } catch (err) {
+      lastErr = err;
+      const parsed = extractDriveErrorMessage(err);
+      const retryable = parsed.status === 401 || parsed.status === 403 || parsed.status === 404;
+      if (i < candidates.length - 1 && retryable) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr || new Error('Połącz główne konto Google Drive, aby wykonać tę operację.');
+}
+
+async function listDriveFilesPage(
+  drive: drive_v3.Drive,
+  q: string,
+  fields: string,
+  pageToken?: string,
+  pageSize = 1000
+) {
+  try {
+    return await drive.files.list({
+      q,
+      fields,
+      pageSize,
+      pageToken,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+      corpora: 'allDrives',
+    });
+  } catch (err) {
+    const parsed = extractDriveErrorMessage(err);
+    if (parsed.status === 400) {
+      return drive.files.list({
+        q,
+        fields,
+        pageSize,
+        pageToken,
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      });
+    }
+    throw err;
+  }
 }
 
 function getWriteDriveForReq(req: Request): {
@@ -621,15 +737,28 @@ function isHttpsRequest(req: Request): boolean {
   if (typeof forwarded === 'string' && forwarded.split(',')[0].trim() === 'https') {
     return true;
   }
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin.startsWith('https://')) {
+    return true;
+  }
+  const referer = req.headers.referer;
+  if (typeof referer === 'string' && referer.startsWith('https://')) {
+    return true;
+  }
   return req.secure;
 }
 
 function setSessionCookieHeader(req: Request, res: Response, token: string, maxAgeSeconds: number) {
   const https = isHttpsRequest(req);
+  const expiresUtc =
+    maxAgeSeconds > 0
+      ? new Date(Date.now() + maxAgeSeconds * 1000).toUTCString()
+      : 'Thu, 01 Jan 1970 00:00:00 GMT';
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     `Max-Age=${maxAgeSeconds}`,
+    `Expires=${expiresUtc}`,
     'HttpOnly',
   ];
   if (https) {
@@ -843,7 +972,7 @@ async function startServer() {
           fields:
             'files(id, name, mimeType, modifiedTime, parents, owners(displayName, emailAddress), driveId, capabilities(canAddChildren, canEdit))',
           orderBy: 'modifiedTime desc',
-          pageSize: 100,
+          pageSize: 500,
           supportsAllDrives: true,
           includeItemsFromAllDrives: true,
         }),
@@ -887,7 +1016,7 @@ async function startServer() {
       return;
     }
 
-    const { drive } = getWriteDriveForReq(req);
+    const candidates = getDriveCandidatesForReq(req);
     try {
       if (fileId === 'root') {
         res.json({
@@ -900,13 +1029,16 @@ async function startServer() {
         return;
       }
 
-      const fileRes = await drive.files.get({
-        fileId,
-        fields:
-          'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), driveId, capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren)',
-        supportsAllDrives: true,
-      });
+      const { result: fileRes } = await runDriveReadWithFallback(candidates, ({ drive }) =>
+        drive.files.get({
+          fileId,
+          fields:
+            'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), driveId, shortcutDetails(targetId, targetMimeType), capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren)',
+          supportsAllDrives: true,
+        })
+      );
 
+      cacheFileMetaList([fileRes.data]);
       res.json({ file: fileRes.data });
     } catch (err) {
       const parsed = extractDriveErrorMessage(err);
@@ -926,29 +1058,69 @@ async function startServer() {
       return;
     }
 
-    const { drive } = getWriteDriveForReq(req);
+    const candidates = getDriveCandidatesForReq(req);
     try {
-      const queryParts: string[] = ['trashed = false'];
-
-      if (search) {
-        const escaped = escapeDriveQueryString(search);
-        queryParts.push(`name contains '${escaped}'`);
-        if (searchScope === 'folder' && isValidDriveId(folderId)) {
-          queryParts.push(`'${folderId}' in parents`);
+      const { result: listRes } = await runDriveReadWithFallback(candidates, async ({ drive }) => {
+        let effectiveFolderId = folderId;
+        const cachedFolder = folderId ? getCachedFileMeta(folderId) : null;
+        if (cachedFolder?.mimeType === SHORTCUT_MIME && cachedFolder.shortcutTargetId) {
+          effectiveFolderId = cachedFolder.shortcutTargetId;
         }
-      } else {
-        queryParts.push(`'${folderId}' in parents`);
-      }
 
-      const listRes = await drive.files.list({
-        q: queryParts.join(' and '),
-        fields:
-          'nextPageToken, files(id, name, mimeType, size, modifiedTime, createdTime, parents, owners(displayName, emailAddress), webViewLink, iconLink, thumbnailLink, hasThumbnail, driveId, capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren))',
-        orderBy: 'folder,name',
-        pageSize: 100,
-        pageToken,
-        supportsAllDrives: true,
-        includeItemsFromAllDrives: true,
+        const buildQuery = (fId: string) => {
+          const queryParts: string[] = ['trashed = false'];
+          if (search) {
+            const escaped = escapeDriveQueryString(search);
+            queryParts.push(`name contains '${escaped}'`);
+            if (searchScope === 'folder' && isValidDriveId(fId)) {
+              queryParts.push(`'${fId}' in parents`);
+            }
+          } else {
+            queryParts.push(`'${fId}' in parents`);
+          }
+          return queryParts.join(' and ');
+        };
+
+        let firstAttempt = await listDriveFilesPage(
+          drive,
+          buildQuery(effectiveFolderId),
+          DRIVE_LIST_FIELDS,
+          pageToken,
+          1000
+        );
+
+        // If queried folderId is a Google Drive Shortcut, resolve targetId transparently
+        if (
+          !pageToken &&
+          !search &&
+          isValidDriveId(effectiveFolderId) &&
+          effectiveFolderId !== 'root' &&
+          (firstAttempt.data.files || []).length === 0
+        ) {
+          const metaRes = await drive.files
+            .get({
+              fileId: effectiveFolderId,
+              fields: 'id, mimeType, shortcutDetails(targetId, targetMimeType)',
+              supportsAllDrives: true,
+            })
+            .catch(() => null);
+          const targetId = metaRes?.data?.shortcutDetails?.targetId;
+          if (
+            metaRes?.data?.mimeType === SHORTCUT_MIME &&
+            targetId &&
+            isValidDriveId(targetId)
+          ) {
+            cacheFileMetaList([metaRes.data]);
+            firstAttempt = await listDriveFilesPage(
+              drive,
+              buildQuery(targetId),
+              DRIVE_LIST_FIELDS,
+              undefined,
+              1000
+            );
+          }
+        }
+        return firstAttempt;
       });
 
       const listed = listRes.data.files || [];
@@ -972,18 +1144,20 @@ async function startServer() {
       return;
     }
 
-    const { drive } = getWriteDriveForReq(req);
+    const candidates = getDriveCandidatesForReq(req);
     try {
       const escaped = escapeDriveQueryString(q);
-      const listRes = await drive.files.list({
-        q: `name contains '${escaped}' and trashed = false`,
-        fields:
-          'files(id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), webViewLink, thumbnailLink, driveId, capabilities(canEdit, canRename, canTrash, canDelete))',
-        orderBy: 'modifiedTime desc',
-        pageSize: 60,
-        supportsAllDrives: true,
-        includeItemsFromAllDrives: true,
-      });
+      const { result: listRes } = await runDriveReadWithFallback(candidates, ({ drive }) =>
+        drive.files.list({
+          q: `name contains '${escaped}' and trashed = false`,
+          fields:
+            'files(id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), webViewLink, thumbnailLink, driveId, shortcutDetails(targetId, targetMimeType), capabilities(canEdit, canRename, canTrash, canDelete))',
+          orderBy: 'modifiedTime desc',
+          pageSize: 500,
+          supportsAllDrives: true,
+          includeItemsFromAllDrives: true,
+        })
+      );
 
       const listed = listRes.data.files || [];
       cacheFileMetaList(listed);
@@ -1016,95 +1190,135 @@ async function startServer() {
       return;
     }
 
-    const { drive, oauthToken } = getWriteDriveForReq(req);
-    const auth = getAuthFromReq(req);
+    const candidates = getDriveCandidatesForReq(req);
+    const saAuth = getAuthFromReq(req);
 
     try {
-      const cached = getCachedFileMeta(fileId);
-      let thumbUrl = cached?.thumbnailLink;
-      let mimeType = cached?.mimeType || '';
-      let fileName = cached?.name || '';
-      let fetchedFresh = false;
+      const result = await runDriveReadWithFallback(candidates, async ({ drive, oauthToken }) => {
+        const cached = getCachedFileMeta(fileId);
+        let targetId =
+          cached?.mimeType === SHORTCUT_MIME &&
+          cached.shortcutTargetId &&
+          isValidDriveId(cached.shortcutTargetId)
+            ? cached.shortcutTargetId
+            : fileId;
+        let thumbUrl = targetId === fileId ? cached?.thumbnailLink : getCachedFileMeta(targetId)?.thumbnailLink;
+        let mimeType = (targetId === fileId ? cached?.mimeType : getCachedFileMeta(targetId)?.mimeType) || '';
+        let fileName = (targetId === fileId ? cached?.name : getCachedFileMeta(targetId)?.name) || '';
+        let fetchedFresh = false;
 
-      const refreshMeta = async () => {
-        if (fetchedFresh) return;
-        fetchedFresh = true;
-        const metaRes = await drive.files.get({
-          fileId,
-          fields: 'id, name, mimeType, thumbnailLink',
-          supportsAllDrives: true,
-        });
-        thumbUrl = metaRes.data.thumbnailLink || undefined;
-        mimeType = metaRes.data.mimeType || mimeType;
-        fileName = metaRes.data.name || fileName;
-        cacheFileMetaList([metaRes.data]);
-      };
-
-      if (!cached || !thumbUrl) {
-        await refreshMeta();
-      }
-
-      const tryFetchThumbnail = async (candidateUrl: string): Promise<boolean> => {
-        if (!isTrustedGoogleThumbnailUrl(candidateUrl)) return false;
-        const sizedUrl = resizeGoogleThumbnailUrl(candidateUrl, requestedSize);
-        const token = oauthToken || (auth ? await getCachedGoogleAccessToken(auth) : null);
-        const headers: Record<string, string> = {};
-        if (token) {
-          headers['Authorization'] = `Bearer ${token}`;
-        }
-
-        const thumbResp = await fetch(sizedUrl, { headers });
-        if (!thumbResp.ok) return false;
-        const contentType = thumbResp.headers.get('content-type') || 'image/jpeg';
-        if (!contentType.startsWith('image/') || contentType === 'image/svg+xml') {
-          return false;
-        }
-        const arrBuf = await thumbResp.arrayBuffer();
-        const buf = Buffer.from(arrBuf);
-        setCachedThumbBuffer(cacheKey, buf, contentType);
-        res.setHeader('Content-Type', contentType);
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Cache-Control', 'private, max-age=3600');
-        res.send(buf);
-        return true;
-      };
-
-      if (thumbUrl) {
-        if (await tryFetchThumbnail(thumbUrl)) {
-          return;
-        }
-        // Cached thumbnailLink may have expired; refresh metadata once and retry
-        if (!fetchedFresh) {
-          const prevThumb = thumbUrl;
-          await refreshMeta();
-          if (thumbUrl && thumbUrl !== prevThumb && (await tryFetchThumbnail(thumbUrl))) {
+        const refreshMeta = async () => {
+          if (fetchedFresh) return;
+          fetchedFresh = true;
+          const metaRes = await drive.files.get({
+            fileId: targetId,
+            fields: 'id, name, mimeType, thumbnailLink, shortcutDetails(targetId, targetMimeType)',
+            supportsAllDrives: true,
+          });
+          if (
+            metaRes.data.mimeType === SHORTCUT_MIME &&
+            metaRes.data.shortcutDetails?.targetId &&
+            isValidDriveId(metaRes.data.shortcutDetails.targetId)
+          ) {
+            cacheFileMetaList([metaRes.data]);
+            targetId = metaRes.data.shortcutDetails.targetId;
+            const targetMetaRes = await drive.files.get({
+              fileId: targetId,
+              fields: 'id, name, mimeType, thumbnailLink',
+              supportsAllDrives: true,
+            });
+            thumbUrl = targetMetaRes.data.thumbnailLink || undefined;
+            mimeType = targetMetaRes.data.mimeType || mimeType;
+            fileName = targetMetaRes.data.name || fileName;
+            cacheFileMetaList([targetMetaRes.data]);
             return;
           }
-        }
-      }
+          thumbUrl = metaRes.data.thumbnailLink || undefined;
+          mimeType = metaRes.data.mimeType || mimeType;
+          fileName = metaRes.data.name || fileName;
+          cacheFileMetaList([metaRes.data]);
+        };
 
-      // Fallback for raw native image files when Google hasn't generated a thumbnailLink yet
-      const lowerMime = mimeType.toLowerCase();
-      const lowerName = fileName.toLowerCase();
-      const isRawUnrenderable =
-        lowerMime.includes('heic') ||
-        lowerMime.includes('heif') ||
-        lowerName.endsWith('.heic') ||
-        lowerName.endsWith('.heif') ||
-        lowerName.endsWith('.hif');
-      if (mimeType.startsWith('image/') && mimeType !== 'image/svg+xml' && !isRawUnrenderable) {
-        const mediaRes = await drive.files.get(
-          { fileId, alt: 'media', supportsAllDrives: true },
-          { responseType: 'stream' }
-        );
-        res.setHeader('Content-Type', mimeType);
+        if (!cached || !thumbUrl || mimeType === SHORTCUT_MIME) {
+          await refreshMeta();
+        }
+
+        const tryFetchThumbnail = async (
+          candidateUrl: string
+        ): Promise<{ buffer: Buffer; contentType: string } | null> => {
+          if (!isTrustedGoogleThumbnailUrl(candidateUrl)) return null;
+          const sizedUrl = resizeGoogleThumbnailUrl(candidateUrl, requestedSize);
+          const token = oauthToken || (saAuth ? await getCachedGoogleAccessToken(saAuth) : null);
+          const headers: Record<string, string> = {};
+          if (token) {
+            headers['Authorization'] = `Bearer ${token}`;
+          }
+
+          const thumbResp = await fetch(sizedUrl, { headers });
+          if (!thumbResp.ok) return null;
+          const contentType = thumbResp.headers.get('content-type') || 'image/jpeg';
+          if (!contentType.startsWith('image/') || contentType === 'image/svg+xml') {
+            return null;
+          }
+          const arrBuf = await thumbResp.arrayBuffer();
+          return { buffer: Buffer.from(arrBuf), contentType };
+        };
+
+        if (thumbUrl) {
+          const hit = await tryFetchThumbnail(thumbUrl);
+          if (hit) {
+            return { kind: 'buffer' as const, ...hit };
+          }
+          if (!fetchedFresh) {
+            const prevThumb = thumbUrl;
+            await refreshMeta();
+            if (thumbUrl && thumbUrl !== prevThumb) {
+              const hitRetry = await tryFetchThumbnail(thumbUrl);
+              if (hitRetry) {
+                return { kind: 'buffer' as const, ...hitRetry };
+              }
+            }
+          }
+        }
+
+        const lowerMime = mimeType.toLowerCase();
+        const lowerName = fileName.toLowerCase();
+        const isRawUnrenderable =
+          lowerMime.includes('heic') ||
+          lowerMime.includes('heif') ||
+          lowerName.endsWith('.heic') ||
+          lowerName.endsWith('.heif') ||
+          lowerName.endsWith('.hif');
+        if (mimeType.startsWith('image/') && mimeType !== 'image/svg+xml' && !isRawUnrenderable) {
+          const mediaRes = await drive.files.get(
+            { fileId: targetId, alt: 'media', supportsAllDrives: true },
+            { responseType: 'stream' }
+          );
+          return {
+            kind: 'stream' as const,
+            stream: mediaRes.data as unknown as Readable,
+            contentType: mimeType,
+          };
+        }
+
+        const notFoundErr = new Error('Brak miniatury') as Error & { status?: number };
+        notFoundErr.status = 404;
+        throw notFoundErr;
+      });
+
+      if (result.result.kind === 'buffer') {
+        setCachedThumbBuffer(cacheKey, result.result.buffer, result.result.contentType);
+        res.setHeader('Content-Type', result.result.contentType);
         res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Cache-Control', 'private, max-age=1800');
-        (mediaRes.data as unknown as Readable).pipe(res);
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        res.send(result.result.buffer);
         return;
       }
 
-      res.status(404).end();
+      res.setHeader('Content-Type', result.result.contentType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=1800');
+      result.result.stream.pipe(res);
     } catch {
       if (!res.headersSent) {
         res.status(404).end();
@@ -1159,26 +1373,38 @@ async function startServer() {
         const listRes: {
           data: {
             nextPageToken?: string | null;
-            files?: Array<{ id?: string | null; mimeType?: string | null; size?: string | null }>;
+            files?: Array<{
+              id?: string | null;
+              mimeType?: string | null;
+              size?: string | null;
+              shortcutDetails?: { targetId?: string | null; targetMimeType?: string | null } | null;
+            }>;
           };
-        } = await drive.files.list({
-          q: `'${currentId}' in parents and trashed = false`,
-          fields: 'nextPageToken, files(id, mimeType, size)',
-          pageSize: 500,
+        } = await listDriveFilesPage(
+          drive,
+          `'${currentId}' in parents and trashed = false`,
+          'nextPageToken, files(id, mimeType, size, shortcutDetails(targetId, targetMimeType))',
           pageToken,
-          supportsAllDrives: true,
-          includeItemsFromAllDrives: true,
-        });
+          1000
+        );
 
         const items = listRes.data.files || [];
         for (const item of items) {
           if (!item.id) continue;
-          if (item.mimeType === FOLDER_MIME) {
-            if (!visited.has(item.id)) {
+          const effMime =
+            item.mimeType === SHORTCUT_MIME && item.shortcutDetails?.targetMimeType
+              ? item.shortcutDetails.targetMimeType
+              : item.mimeType;
+          const effId =
+            item.mimeType === SHORTCUT_MIME && item.shortcutDetails?.targetId
+              ? item.shortcutDetails.targetId
+              : item.id;
+          if (effMime === FOLDER_MIME && isValidDriveId(effId)) {
+            if (!visited.has(effId)) {
               folderCount += 1;
               if (visited.size < MAX_FOLDERS) {
-                visited.add(item.id);
-                queue.push(item.id);
+                visited.add(effId);
+                queue.push(effId);
               } else {
                 truncated = true;
               }
@@ -1226,6 +1452,7 @@ async function startServer() {
       email?: string;
       folderId: string;
       additionalFolderIds?: string[];
+      oauthToken?: string;
     }
 
     const validAccounts: MergedAccountInput[] = rawAccounts
@@ -1244,7 +1471,6 @@ async function startServer() {
       return;
     }
 
-    const { drive } = getWriteDriveForReq(req);
     try {
       const folderQueries: Array<{ acc: MergedAccountInput; fId: string }> = [];
       for (const acc of validAccounts) {
@@ -1262,24 +1488,73 @@ async function startServer() {
 
       const results = await Promise.all(
         folderQueries.map(async ({ acc, fId }) => {
-          const queryParts = ['trashed = false', `'${fId}' in parents`];
-          if (search) {
-            queryParts.push(`name contains '${escapeDriveQueryString(search)}'`);
-          }
+          const candidates = getDriveCandidatesForReq(req, acc.oauthToken);
           try {
-            const listRes = await drive.files.list({
-              q: queryParts.join(' and '),
-              fields:
-                'files(id, name, mimeType, size, modifiedTime, createdTime, parents, owners(displayName, emailAddress), webViewLink, iconLink, thumbnailLink, hasThumbnail, driveId, capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren))',
-              orderBy: 'folder,name',
-              pageSize: 100,
-              supportsAllDrives: true,
-              includeItemsFromAllDrives: true,
-            });
+            const { result: folderFiles } = await runDriveReadWithFallback(
+              candidates,
+              async ({ drive }) => {
+                let targetFolderId = fId;
+                const cachedMeta = getCachedFileMeta(fId);
+                if (
+                  cachedMeta?.mimeType === SHORTCUT_MIME &&
+                  cachedMeta.shortcutTargetId &&
+                  isValidDriveId(cachedMeta.shortcutTargetId)
+                ) {
+                  targetFolderId = cachedMeta.shortcutTargetId;
+                }
+
+                const fetchAllPages = async (parentIdToQuery: string) => {
+                  const collected: drive_v3.Schema$File[] = [];
+                  let pageToken: string | undefined;
+                  let pageCount = 0;
+                  const queryParts = ['trashed = false', `'${parentIdToQuery}' in parents`];
+                  if (search) {
+                    queryParts.push(`name contains '${escapeDriveQueryString(search)}'`);
+                  }
+                  const query = queryParts.join(' and ');
+
+                  do {
+                    const listRes = await listDriveFilesPage(
+                      drive,
+                      query,
+                      DRIVE_LIST_FIELDS,
+                      pageToken,
+                      1000
+                    );
+                    const batch = listRes.data.files || [];
+                    collected.push(...batch);
+                    pageToken = listRes.data.nextPageToken || undefined;
+                    pageCount += 1;
+                  } while (pageToken && pageCount < 100);
+                  return collected;
+                };
+
+                let collected = await fetchAllPages(targetFolderId);
+                if (!search && targetFolderId !== 'root' && collected.length === 0) {
+                  const metaRes = await drive.files
+                    .get({
+                      fileId: targetFolderId,
+                      fields: 'id, mimeType, shortcutDetails(targetId, targetMimeType)',
+                      supportsAllDrives: true,
+                    })
+                    .catch(() => null);
+                  const shortcutTarget = metaRes?.data?.shortcutDetails?.targetId;
+                  if (
+                    metaRes?.data?.mimeType === SHORTCUT_MIME &&
+                    shortcutTarget &&
+                    isValidDriveId(shortcutTarget)
+                  ) {
+                    cacheFileMetaList([metaRes.data]);
+                    collected = await fetchAllPages(shortcutTarget);
+                  }
+                }
+                return collected;
+              }
+            );
+
             successCount += 1;
-            const listed = listRes.data.files || [];
-            cacheFileMetaList(listed);
-            return listed.map((f) => ({
+            cacheFileMetaList(folderFiles);
+            return folderFiles.map((f) => ({
               ...f,
               sourceAccountId: acc.id,
               sourceAccountName: acc.name || 'Konto',
@@ -1307,8 +1582,16 @@ async function startServer() {
           return true;
         })
         .sort((a, b) => {
-          const aFolder = a.mimeType === FOLDER_MIME ? 0 : 1;
-          const bFolder = b.mimeType === FOLDER_MIME ? 0 : 1;
+          const aEffMime =
+            a.mimeType === SHORTCUT_MIME && a.shortcutDetails?.targetMimeType
+              ? a.shortcutDetails.targetMimeType
+              : a.mimeType;
+          const bEffMime =
+            b.mimeType === SHORTCUT_MIME && b.shortcutDetails?.targetMimeType
+              ? b.shortcutDetails.targetMimeType
+              : b.mimeType;
+          const aFolder = aEffMime === FOLDER_MIME ? 0 : 1;
+          const bFolder = bEffMime === FOLDER_MIME ? 0 : 1;
           if (aFolder !== bFolder) return aFolder - bFolder;
           return (a.name || '').localeCompare(b.name || '', 'pl', { sensitivity: 'base' });
         });
@@ -1329,6 +1612,7 @@ async function startServer() {
       additionalFolderIds?: string[];
       quotaLimitGb?: number;
       extraUsedGb?: number;
+      oauthToken?: string;
     }
 
     const validAccounts: StorageAccountInput[] = rawAccounts
@@ -1342,7 +1626,6 @@ async function startServer() {
       )
       .slice(0, 30);
 
-    const { drive } = getWriteDriveForReq(req);
     const items = await Promise.all(
       validAccounts.map(async (acc) => {
         const limitGb =
@@ -1359,9 +1642,12 @@ async function startServer() {
           ? acc.additionalFolderIds.filter(isValidDriveId)
           : [];
         const allRootIds = [acc.folderId, ...extraFolderIds];
+        const candidates = getDriveCandidatesForReq(req, acc.oauthToken);
 
         try {
-          const stats = await computeFolderStats(drive, allRootIds);
+          const { result: stats } = await runDriveReadWithFallback(candidates, ({ drive }) =>
+            computeFolderStats(drive, allRootIds)
+          );
           const totalUsed = stats.totalBytes + extraBytes;
           return {
             accountId: acc.id,
@@ -1403,9 +1689,11 @@ async function startServer() {
       return;
     }
 
-    const { drive } = getWriteDriveForReq(req);
+    const candidates = getDriveCandidatesForReq(req);
     try {
-      const stats = await computeFolderStats(drive, folderId);
+      const { result: stats } = await runDriveReadWithFallback(candidates, ({ drive }) =>
+        computeFolderStats(drive, folderId)
+      );
       res.json(stats);
     } catch (err) {
       const parsed = extractDriveErrorMessage(err);
@@ -2147,8 +2435,8 @@ async function startServer() {
       }
     }
 
-    const { drive, oauthToken } = getWriteDriveForReq(req);
-    const auth = getAuthFromReq(req);
+    const candidates = getDriveCandidatesForReq(req);
+    const saAuth = getAuthFromReq(req);
     const upstreamAbort = new AbortController();
     req.on('close', () => {
       if (!res.writableEnded) {
@@ -2157,85 +2445,132 @@ async function startServer() {
     });
 
     try {
-      const cached = getCachedFileMeta(fileId);
-      let fileName = cached?.name || '';
-      let rawMime = cached?.mimeType || '';
-      let knownSize = cached?.size ? Number(cached.size) : 0;
+      const { result: previewPayload } = await runDriveReadWithFallback(
+        candidates,
+        async ({ drive, oauthToken }) => {
+          const cached = getCachedFileMeta(fileId);
+          let targetId =
+            cached?.mimeType === SHORTCUT_MIME &&
+            cached.shortcutTargetId &&
+            isValidDriveId(cached.shortcutTargetId)
+              ? cached.shortcutTargetId
+              : fileId;
+          let fileName =
+            (targetId === fileId ? cached?.name : getCachedFileMeta(targetId)?.name) || '';
+          let rawMime =
+            (targetId === fileId ? cached?.mimeType : getCachedFileMeta(targetId)?.mimeType) || '';
+          let knownSize = cached?.size ? Number(cached.size) : 0;
 
-      if (!fileName || !rawMime) {
-        const metaRes = await drive.files.get({
-          fileId,
-          fields: 'id, name, mimeType, size, thumbnailLink',
-          supportsAllDrives: true,
-        });
-        fileName = metaRes.data.name || 'plik';
-        rawMime = metaRes.data.mimeType || 'application/octet-stream';
-        knownSize = metaRes.data.size ? Number(metaRes.data.size) : 0;
-        cacheFileMetaList([metaRes.data]);
-      }
-
-      const token = oauthToken || (auth ? await getCachedGoogleAccessToken(auth) : null);
-      let targetMime = rawMime;
-      const lowerFileName = fileName.toLowerCase();
-      if (
-        (!targetMime || targetMime === 'application/octet-stream') &&
-        (lowerFileName.endsWith('.heic') ||
-          lowerFileName.endsWith('.heif') ||
-          lowerFileName.endsWith('.hif'))
-      ) {
-        targetMime = lowerFileName.endsWith('.heif') ? 'image/heif' : 'image/heic';
-      }
-      let stream: Readable;
-      let contentLengthHeader: string | null =
-        Number.isFinite(knownSize) && knownSize > 0 ? String(knownSize) : null;
-
-      if (rawMime.startsWith('application/vnd.google-apps.')) {
-        targetMime = 'application/pdf';
-        contentLengthHeader = null;
-        if (token) {
-          const exportResp = await fetch(
-            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
-              fileId
-            )}/export?mimeType=application%2Fpdf`,
-            {
-              headers: { Authorization: `Bearer ${token}` },
-              signal: upstreamAbort.signal,
+          if (!fileName || !rawMime || rawMime === SHORTCUT_MIME) {
+            const metaRes = await drive.files.get({
+              fileId: targetId,
+              fields: 'id, name, mimeType, size, thumbnailLink, shortcutDetails(targetId, targetMimeType)',
+              supportsAllDrives: true,
+            });
+            if (
+              metaRes.data.mimeType === SHORTCUT_MIME &&
+              metaRes.data.shortcutDetails?.targetId &&
+              isValidDriveId(metaRes.data.shortcutDetails.targetId)
+            ) {
+              cacheFileMetaList([metaRes.data]);
+              targetId = metaRes.data.shortcutDetails.targetId;
+              const targetMetaRes = await drive.files.get({
+                fileId: targetId,
+                fields: 'id, name, mimeType, size, thumbnailLink',
+                supportsAllDrives: true,
+              });
+              fileName = targetMetaRes.data.name || 'plik';
+              rawMime = targetMetaRes.data.mimeType || 'application/octet-stream';
+              knownSize = targetMetaRes.data.size ? Number(targetMetaRes.data.size) : 0;
+              cacheFileMetaList([targetMetaRes.data]);
+            } else {
+              fileName = metaRes.data.name || 'plik';
+              rawMime = metaRes.data.mimeType || 'application/octet-stream';
+              knownSize = metaRes.data.size ? Number(metaRes.data.size) : 0;
+              cacheFileMetaList([metaRes.data]);
             }
-          );
-          if (!exportResp.ok || !exportResp.body) {
-            throw new Error(`Eksport pliku nie powiódł się (HTTP ${exportResp.status}).`);
           }
-          contentLengthHeader = exportResp.headers.get('content-length');
-          stream = Readable.fromWeb(exportResp.body as unknown as import('stream/web').ReadableStream);
-        } else {
-          const exportRes = await drive.files.export(
-            { fileId, mimeType: 'application/pdf' },
-            { responseType: 'stream' }
-          );
-          stream = exportRes.data as unknown as Readable;
-        }
-      } else if (token) {
-        const mediaResp = await fetch(
-          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
-            fileId
-          )}?alt=media&supportsAllDrives=true`,
-          {
-            headers: { Authorization: `Bearer ${token}` },
-            signal: upstreamAbort.signal,
+
+          const token = oauthToken || (saAuth ? await getCachedGoogleAccessToken(saAuth) : null);
+          let targetMime = rawMime;
+          const lowerFileName = fileName.toLowerCase();
+          if (
+            (!targetMime || targetMime === 'application/octet-stream') &&
+            (lowerFileName.endsWith('.heic') ||
+              lowerFileName.endsWith('.heif') ||
+              lowerFileName.endsWith('.hif'))
+          ) {
+            targetMime = lowerFileName.endsWith('.heif') ? 'image/heif' : 'image/heic';
           }
-        );
-        if (!mediaResp.ok || !mediaResp.body) {
-          throw new Error(`Pobieranie pliku nie powiodło się (HTTP ${mediaResp.status}).`);
+          let stream: Readable;
+          let contentLengthHeader: string | null =
+            Number.isFinite(knownSize) && knownSize > 0 ? String(knownSize) : null;
+
+          if (rawMime.startsWith('application/vnd.google-apps.')) {
+            targetMime = 'application/pdf';
+            contentLengthHeader = null;
+            if (token) {
+              const exportResp = await fetch(
+                `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+                  targetId
+                )}/export?mimeType=application%2Fpdf`,
+                {
+                  headers: { Authorization: `Bearer ${token}` },
+                  signal: upstreamAbort.signal,
+                }
+              );
+              if (!exportResp.ok || !exportResp.body) {
+                const exportErr = new Error(
+                  `Eksport pliku nie powiódł się (HTTP ${exportResp.status}).`
+                ) as Error & { status?: number };
+                exportErr.status = exportResp.status;
+                throw exportErr;
+              }
+              contentLengthHeader = exportResp.headers.get('content-length');
+              stream = Readable.fromWeb(
+                exportResp.body as unknown as import('stream/web').ReadableStream
+              );
+            } else {
+              const exportRes = await drive.files.export(
+                { fileId: targetId, mimeType: 'application/pdf' },
+                { responseType: 'stream' }
+              );
+              stream = exportRes.data as unknown as Readable;
+            }
+          } else if (token) {
+            const mediaResp = await fetch(
+              `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+                targetId
+              )}?alt=media&supportsAllDrives=true`,
+              {
+                headers: { Authorization: `Bearer ${token}` },
+                signal: upstreamAbort.signal,
+              }
+            );
+            if (!mediaResp.ok || !mediaResp.body) {
+              const mediaErr = new Error(
+                `Pobieranie pliku nie powiodło się (HTTP ${mediaResp.status}).`
+              ) as Error & { status?: number };
+              mediaErr.status = mediaResp.status;
+              throw mediaErr;
+            }
+            contentLengthHeader = mediaResp.headers.get('content-length') || contentLengthHeader;
+            stream = Readable.fromWeb(
+              mediaResp.body as unknown as import('stream/web').ReadableStream
+            );
+          } else {
+            const mediaRes = await drive.files.get(
+              { fileId: targetId, alt: 'media', supportsAllDrives: true },
+              { responseType: 'stream' }
+            );
+            stream = mediaRes.data as unknown as Readable;
+          }
+
+          return { fileName, targetMime, stream, contentLengthHeader };
         }
-        contentLengthHeader = mediaResp.headers.get('content-length') || contentLengthHeader;
-        stream = Readable.fromWeb(mediaResp.body as unknown as import('stream/web').ReadableStream);
-      } else {
-        const mediaRes = await drive.files.get(
-          { fileId, alt: 'media', supportsAllDrives: true },
-          { responseType: 'stream' }
-        );
-        stream = mediaRes.data as unknown as Readable;
-      }
+      );
+
+      const { fileName, targetMime, stream, contentLengthHeader } = previewPayload;
 
       const safeInline = !forceDownload && isSafeInlineMime(targetMime);
       const headerMime = safeInline ? targetMime : 'application/octet-stream';

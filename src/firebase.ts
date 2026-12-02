@@ -2,9 +2,13 @@ import { getApps, initializeApp } from 'firebase/app';
 import type { FirebaseApp } from 'firebase/app';
 import {
   browserLocalPersistence,
+  browserPopupRedirectResolver,
+  browserSessionPersistence,
   createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  initializeAuth,
   onAuthStateChanged,
   sendPasswordResetEmail,
   setPersistence,
@@ -38,6 +42,7 @@ export const DEFAULT_RTDB_URL_EU =
   'https://dysk-googl-default-rtdb.europe-west1.firebasedatabase.app';
 export const RTDB_URL_STORAGE_KEY = 'dualdrive_rtdb_url';
 export const AUTH_CACHE_STORAGE_KEY = 'dualdrive_auth_cache_v1';
+export const DRIVE_OAUTH_STORAGE_KEY = 'dualdrive_drive_oauth_v1';
 
 export interface AuthUserSummary {
   uid: string;
@@ -83,7 +88,15 @@ export interface DriveOAuthTokenEntry {
 const driveTokensByAccountId = new Map<string, DriveOAuthTokenEntry>();
 const driveTokensByEmail = new Map<string, DriveOAuthTokenEntry>();
 let defaultDriveToken: DriveOAuthTokenEntry | null = null;
+let hydratedOAuthUid: string | null = null;
 const driveTokenListeners = new Set<() => void>();
+
+interface PersistedDriveOAuthState {
+  ownerUid: string;
+  defaultToken: DriveOAuthTokenEntry | null;
+  byAccountId: Record<string, DriveOAuthTokenEntry>;
+  byEmail: Record<string, DriveOAuthTokenEntry>;
+}
 
 function notifyDriveTokenListeners(): void {
   driveTokenListeners.forEach((listener) => {
@@ -99,10 +112,141 @@ function isTokenValid(entry: DriveOAuthTokenEntry | null | undefined): entry is 
   return Boolean(entry && entry.accessToken && entry.expiresAt > Date.now() + 30_000);
 }
 
-export function clearAllDriveOAuthTokens(): void {
+function persistDriveOAuthState(explicitUid?: string): void {
+  if (typeof window === 'undefined') return;
+  const uid = explicitUid || cachedAuth?.currentUser?.uid || hydratedOAuthUid || getCachedAuthUser()?.uid || '';
+  if (!uid) return;
+
+  const byAccountId: Record<string, DriveOAuthTokenEntry> = {};
+  for (const [key, val] of driveTokensByAccountId.entries()) {
+    if (isTokenValid(val)) {
+      byAccountId[key] = val;
+    } else {
+      driveTokensByAccountId.delete(key);
+    }
+  }
+
+  const byEmail: Record<string, DriveOAuthTokenEntry> = {};
+  for (const [key, val] of driveTokensByEmail.entries()) {
+    if (isTokenValid(val)) {
+      byEmail[key] = val;
+    } else {
+      driveTokensByEmail.delete(key);
+    }
+  }
+
+  if (!isTokenValid(defaultDriveToken)) {
+    defaultDriveToken = null;
+  }
+
+  const payload: PersistedDriveOAuthState = {
+    ownerUid: uid,
+    defaultToken: defaultDriveToken,
+    byAccountId,
+    byEmail,
+  };
+  const serialized = JSON.stringify(payload);
+  try {
+    localStorage.setItem(DRIVE_OAUTH_STORAGE_KEY, serialized);
+  } catch {
+    // Ignore storage quota error
+  }
+  try {
+    sessionStorage.setItem(DRIVE_OAUTH_STORAGE_KEY, serialized);
+  } catch {
+    // Ignore sessionStorage error
+  }
+}
+
+function clearPersistedDriveOAuthState(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(DRIVE_OAUTH_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+  try {
+    sessionStorage.removeItem(DRIVE_OAUTH_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export function restoreDriveOAuthTokensForUid(uid: string): boolean {
+  if (!uid || typeof window === 'undefined') return false;
+  if (hydratedOAuthUid === uid && getAllConnectedDriveOAuthTokens().length > 0) {
+    return true;
+  }
+
+  let raw = '';
+  try {
+    raw = localStorage.getItem(DRIVE_OAUTH_STORAGE_KEY) || '';
+  } catch {
+    raw = '';
+  }
+  if (!raw) {
+    try {
+      raw = sessionStorage.getItem(DRIVE_OAUTH_STORAGE_KEY) || '';
+    } catch {
+      raw = '';
+    }
+  }
+  if (!raw) {
+    hydratedOAuthUid = uid;
+    return false;
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as Partial<PersistedDriveOAuthState>;
+    if (!parsed || parsed.ownerUid !== uid) {
+      if (parsed?.ownerUid && parsed.ownerUid !== uid) {
+        clearPersistedDriveOAuthState();
+      }
+      hydratedOAuthUid = uid;
+      return false;
+    }
+
+    let restoredAny = false;
+    if (isTokenValid(parsed.defaultToken)) {
+      defaultDriveToken = parsed.defaultToken;
+      restoredAny = true;
+    }
+    if (parsed.byAccountId && typeof parsed.byAccountId === 'object') {
+      for (const [accId, entry] of Object.entries(parsed.byAccountId)) {
+        if (accId && isTokenValid(entry)) {
+          driveTokensByAccountId.set(accId, entry);
+          restoredAny = true;
+        }
+      }
+    }
+    if (parsed.byEmail && typeof parsed.byEmail === 'object') {
+      for (const [emailKey, entry] of Object.entries(parsed.byEmail)) {
+        if (emailKey && isTokenValid(entry)) {
+          driveTokensByEmail.set(emailKey.toLowerCase(), entry);
+          restoredAny = true;
+        }
+      }
+    }
+    hydratedOAuthUid = uid;
+    if (restoredAny) {
+      persistDriveOAuthState(uid);
+      notifyDriveTokenListeners();
+    }
+    return restoredAny;
+  } catch {
+    hydratedOAuthUid = uid;
+    return false;
+  }
+}
+
+export function clearAllDriveOAuthTokens(clearStorage = true): void {
   driveTokensByAccountId.clear();
   driveTokensByEmail.clear();
   defaultDriveToken = null;
+  hydratedOAuthUid = null;
+  if (clearStorage) {
+    clearPersistedDriveOAuthState();
+  }
   notifyDriveTokenListeners();
 }
 
@@ -175,6 +319,7 @@ export async function connectDriveAccountOAuth(
       driveTokensByAccountId.set(targetAccountId, entry);
     }
     defaultDriveToken = entry;
+    persistDriveOAuthState(auth.currentUser?.uid || result.user.uid);
     notifyDriveTokenListeners();
     return entry;
   } finally {
@@ -196,6 +341,7 @@ export function disconnectDriveAccountOAuth(accountId?: string, accountEmail?: s
   } else if (!accountId) {
     defaultDriveToken = null;
   }
+  persistDriveOAuthState();
   notifyDriveTokenListeners();
 }
 
@@ -259,7 +405,19 @@ function getOrCreateFirebaseApp(): FirebaseApp {
 
 export function getFirebaseAuth(): Auth {
   if (!cachedAuth) {
-    cachedAuth = getAuth(getOrCreateFirebaseApp());
+    const app = getOrCreateFirebaseApp();
+    try {
+      cachedAuth = initializeAuth(app, {
+        persistence: [
+          browserLocalPersistence,
+          indexedDBLocalPersistence,
+          browserSessionPersistence,
+        ],
+        popupRedirectResolver: browserPopupRedirectResolver,
+      });
+    } catch {
+      cachedAuth = getAuth(app);
+    }
     cachedAuth.languageCode = 'pl';
     persistencePromise = setPersistence(cachedAuth, browserLocalPersistence).catch(() => {});
   }
@@ -311,15 +469,25 @@ export function clearCachedAuthUser(): void {
 export function subscribeAuthState(onChange: (user: User | null) => void): () => void {
   const auth = getFirebaseAuth();
   let active = true;
+  const authWithReady = auth as Auth & { authStateReady?: () => Promise<void> };
+  const readyPromise =
+    typeof authWithReady.authStateReady === 'function'
+      ? authWithReady.authStateReady().catch(() => {})
+      : Promise.resolve();
+
   const unsub = onAuthStateChanged(auth, (user) => {
     void (async () => {
+      await readyPromise;
       if (user && googleSignInBarrier) {
         await googleSignInBarrier;
       }
       if (!active) return;
       if (!user) {
-        clearAllDriveOAuthTokens();
+        clearAllDriveOAuthTokens(true);
+        onChange(null);
+        return;
       }
+      restoreDriveOAuthTokensForUid(user.uid);
       onChange(user);
     })();
   });
@@ -358,6 +526,7 @@ export async function signInWithGoogle(): Promise<User> {
         driveTokensByEmail.set(entry.email.toLowerCase(), entry);
       }
       defaultDriveToken = entry;
+      persistDriveOAuthState(cred.user.uid);
       notifyDriveTokenListeners();
     }
     return cred.user;
@@ -393,7 +562,7 @@ export async function resetPasswordWithEmail(email: string): Promise<void> {
 export async function signOutFirebase(): Promise<void> {
   const auth = getFirebaseAuth();
   clearCachedAuthUser();
-  clearAllDriveOAuthTokens();
+  clearAllDriveOAuthTokens(true);
   if (cachedDriveOAuthAuth) {
     await signOut(cachedDriveOAuthAuth).catch(() => {});
   }
@@ -402,6 +571,10 @@ export async function signOutFirebase(): Promise<void> {
 
 export async function getCurrentIdToken(forceRefresh = false): Promise<string | null> {
   const auth = getFirebaseAuth();
+  const authWithReady = auth as Auth & { authStateReady?: () => Promise<void> };
+  if (!auth.currentUser && typeof authWithReady.authStateReady === 'function') {
+    await authWithReady.authStateReady().catch(() => {});
+  }
   const user = auth.currentUser;
   if (!user) return null;
   return user.getIdToken(forceRefresh);

@@ -25,6 +25,7 @@ import {
 import {
   formatBytes,
   formatDate,
+  getEffectiveMimeType,
   getFileIconMeta,
   getSafeGoogleThumbnailUrl,
   isBrowserNativeImage,
@@ -94,16 +95,21 @@ export function PreviewModal({
   const [stage0ImgFailed, setStage0ImgFailed] = useState(false);
   const [directThumbFailed, setDirectThumbFailed] = useState(false);
 
-  const isImg = isPreviewableImage(file.mimeType, file.name);
-  const isHeic = isHeicFile(file.mimeType, file.name);
-  const isNativeImg = isBrowserNativeImage(file.mimeType, file.name);
+  const effectiveMime = getEffectiveMimeType(file.mimeType, file.shortcutDetails);
+  const isImg = isPreviewableImage(effectiveMime, file.name);
+  const isHeic = isHeicFile(effectiveMime, file.name);
+  const isNativeImg = isBrowserNativeImage(effectiveMime, file.name);
   const numericSize = Number(file.size) || 0;
   const isLargeOriginal =
     isImg && (isNativeImg || isHeic) && numericSize > AUTO_LOAD_ORIGINAL_MAX_BYTES;
   const shouldLoadOriginal =
     !isImg || (isNativeImg && (!isLargeOriginal || forceLoadOriginal || zoom > 1.1));
 
-  const { Icon: FileTypeIcon, colorClass } = getFileIconMeta(file.mimeType, file.name);
+  const { Icon: FileTypeIcon, colorClass } = getFileIconMeta(
+    file.mimeType,
+    file.name,
+    file.shortcutDetails
+  );
   const encodedId = encodeURIComponent(file.id);
   const browserOnly = isBrowserOnlyDriveMode();
   const directGoogleThumbUrl =
@@ -122,7 +128,7 @@ export function PreviewModal({
 
   const fastMedia = useAuthorizedMediaUrl(fastThumbUrl, {
     fileName: file.name,
-    mimeType: file.mimeType,
+    mimeType: effectiveMime,
     heicQuality: 0.9,
     maxDimension: 2200,
   });
@@ -150,7 +156,7 @@ export function PreviewModal({
   const fullMedia = useAuthorizedMediaUrl(fullPreviewUrl, {
     delayMs: isImg && !forceLoadOriginal && !fastThumbUnavailable && zoom <= 1 ? 180 : 0,
     fileName: file.name,
-    mimeType: file.mimeType,
+    mimeType: effectiveMime,
     heicQuality: 0.9,
     maxDimension: forceLoadOriginal ? undefined : 2200,
   });
@@ -180,9 +186,10 @@ export function PreviewModal({
       if (!target.id) continue;
       const targetEnc = encodeURIComponent(target.id);
       const targetItem = target.item;
-      const targetHeic = targetItem
-        ? isHeicFile(targetItem.mimeType, targetItem.name)
-        : false;
+      const targetEffMime = targetItem
+        ? getEffectiveMimeType(targetItem.mimeType, targetItem.shortcutDetails)
+        : undefined;
+      const targetHeic = targetItem ? isHeicFile(targetEffMime, targetItem.name) : false;
       const directAdjUrl =
         browserOnly && targetItem
           ? getSafeGoogleThumbnailUrl(targetItem.thumbnailLink, 2048)
@@ -198,14 +205,14 @@ export function PreviewModal({
       if (targetHeic && (hasThumbnailFailed(target.id) || (targetItem && !targetItem.thumbnailLink))) {
         preloadAuthorizedMediaUrl(`/api/drive/preview/${targetEnc}`, {
           fileName: targetItem?.name,
-          mimeType: targetItem?.mimeType,
+          mimeType: targetEffMime,
           heicQuality: 0.9,
           maxDimension: 2200,
         });
       } else {
         preloadAuthorizedMediaUrl(`/api/drive/thumbnail/${targetEnc}?size=2048`, {
           fileName: targetItem?.name,
-          mimeType: targetItem?.mimeType,
+          mimeType: targetEffMime,
         });
       }
     }

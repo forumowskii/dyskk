@@ -7,7 +7,7 @@ import {
   prewarmHeicDecoder,
 } from './heicDecoder';
 
-const MAX_MEDIA_CACHE = 400;
+const MAX_MEDIA_CACHE = 2500;
 const MAX_CONCURRENT_THUMB_FETCHES = 6;
 const FAILED_THUMB_TTL_MS = 3 * 60 * 1000;
 

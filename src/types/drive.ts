@@ -92,6 +92,10 @@ export interface DriveFile {
   capabilities?: DriveCapabilities;
   driveId?: string;
   isSharedDrive?: boolean;
+  shortcutDetails?: {
+    targetId?: string;
+    targetMimeType?: string;
+  };
   sourceAccountId?: string;
   sourceAccountName?: string;
   sourceAccountEmail?: string;

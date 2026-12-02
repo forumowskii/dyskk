@@ -13,6 +13,33 @@ import {
 import type { LucideIcon } from 'lucide-react';
 
 export const FOLDER_MIME = 'application/vnd.google-apps.folder';
+export const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
+
+export interface ShortcutDetailsLike {
+  targetId?: string;
+  targetMimeType?: string;
+}
+
+export function getEffectiveMimeType(
+  mimeType?: string,
+  shortcutDetails?: ShortcutDetailsLike | null
+): string {
+  if (mimeType === SHORTCUT_MIME && shortcutDetails?.targetMimeType) {
+    return shortcutDetails.targetMimeType;
+  }
+  return mimeType || '';
+}
+
+export function getEffectiveDriveId(file: {
+  id: string;
+  mimeType?: string;
+  shortcutDetails?: ShortcutDetailsLike | null;
+}): string {
+  if (file.mimeType === SHORTCUT_MIME && file.shortcutDetails?.targetId) {
+    return file.shortcutDetails.targetId;
+  }
+  return file.id;
+}
 
 export function formatBytes(bytes?: string | number | null): string {
   if (bytes === undefined || bytes === null || bytes === '') return '--';
@@ -38,8 +65,11 @@ export function formatDate(iso?: string | null): string {
   return `${y}-${m}-${d} ${hh}:${mm}`;
 }
 
-export function isFolder(mimeType: string): boolean {
-  return mimeType === FOLDER_MIME;
+export function isFolder(
+  mimeType?: string,
+  shortcutDetails?: ShortcutDetailsLike | null
+): boolean {
+  return getEffectiveMimeType(mimeType, shortcutDetails) === FOLDER_MIME;
 }
 
 const HEIC_MIME_SET = new Set([
@@ -145,8 +175,13 @@ export function isPreviewablePdf(mimeType: string): boolean {
   );
 }
 
-export function isPreviewable(mimeType: string, fileName?: string): boolean {
-  return isPreviewableImage(mimeType, fileName) || isPreviewablePdf(mimeType);
+export function isPreviewable(
+  mimeType: string,
+  fileName?: string,
+  shortcutDetails?: ShortcutDetailsLike | null
+): boolean {
+  const eff = getEffectiveMimeType(mimeType, shortcutDetails);
+  return isPreviewableImage(eff, fileName) || isPreviewablePdf(eff);
 }
 
 export function extractFolderIdFromInput(raw: string): string {
@@ -165,63 +200,65 @@ export function extractFolderIdFromInput(raw: string): string {
 
 export function getFileIconMeta(
   mimeType: string,
-  fileName?: string
+  fileName?: string,
+  shortcutDetails?: ShortcutDetailsLike | null
 ): {
   Icon: LucideIcon;
   colorClass: string;
   label: string;
 } {
-  if (mimeType === FOLDER_MIME) {
+  const effMime = getEffectiveMimeType(mimeType, shortcutDetails);
+  if (effMime === FOLDER_MIME) {
     return { Icon: Folder, colorClass: 'text-[#444746]', label: 'Folder' };
   }
-  if (mimeType.startsWith('image/') || isHeicFile(mimeType, fileName)) {
+  if (effMime.startsWith('image/') || isHeicFile(effMime, fileName)) {
     return { Icon: Image, colorClass: 'text-[#D93025]', label: 'Obraz' };
   }
-  if (mimeType === 'application/pdf') {
+  if (effMime === 'application/pdf') {
     return { Icon: FileText, colorClass: 'text-[#D93025]', label: 'PDF' };
   }
   if (
-    mimeType === 'application/vnd.google-apps.spreadsheet' ||
-    mimeType.includes('spreadsheet') ||
-    mimeType.includes('excel') ||
-    mimeType === 'text/csv'
+    effMime === 'application/vnd.google-apps.spreadsheet' ||
+    effMime.includes('spreadsheet') ||
+    effMime.includes('excel') ||
+    effMime === 'text/csv'
   ) {
     return { Icon: FileSpreadsheet, colorClass: 'text-[#188038]', label: 'Arkusz' };
   }
   if (
-    mimeType === 'application/vnd.google-apps.presentation' ||
-    mimeType.includes('presentation') ||
-    mimeType.includes('powerpoint')
+    effMime === 'application/vnd.google-apps.presentation' ||
+    effMime.includes('presentation') ||
+    effMime.includes('powerpoint')
   ) {
     return { Icon: Presentation, colorClass: 'text-[#F29900]', label: 'Prezentacja' };
   }
   if (
-    mimeType === 'application/vnd.google-apps.document' ||
-    mimeType.includes('wordprocessing') ||
-    mimeType.startsWith('text/')
+    effMime === 'application/vnd.google-apps.document' ||
+    effMime.includes('wordprocessing') ||
+    effMime.startsWith('text/')
   ) {
     return { Icon: FileText, colorClass: 'text-[#1A73E8]', label: 'Dokument' };
   }
-  if (mimeType.startsWith('video/')) {
+  if (effMime.startsWith('video/')) {
     return { Icon: FileVideo, colorClass: 'text-[#D93025]', label: 'Wideo' };
   }
-  if (mimeType.startsWith('audio/')) {
+  if (effMime.startsWith('audio/')) {
     return { Icon: FileAudio, colorClass: 'text-[#00897B]', label: 'Audio' };
   }
   if (
-    mimeType.includes('zip') ||
-    mimeType.includes('tar') ||
-    mimeType.includes('gzip') ||
-    mimeType.includes('compressed')
+    effMime.includes('zip') ||
+    effMime.includes('tar') ||
+    effMime.includes('gzip') ||
+    effMime.includes('compressed')
   ) {
     return { Icon: FileArchive, colorClass: 'text-[#E37400]', label: 'Archiwum' };
   }
   if (
-    mimeType.includes('json') ||
-    mimeType.includes('javascript') ||
-    mimeType.includes('typescript') ||
-    mimeType.includes('xml') ||
-    mimeType.includes('html')
+    effMime.includes('json') ||
+    effMime.includes('javascript') ||
+    effMime.includes('typescript') ||
+    effMime.includes('xml') ||
+    effMime.includes('html')
   ) {
     return { Icon: FileCode2, colorClass: 'text-[#1A73E8]', label: 'Kod' };
   }
