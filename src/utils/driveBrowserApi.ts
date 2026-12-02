@@ -739,31 +739,34 @@ export async function handleBrowserDriveApi(
       }
 
       let meta = getCachedMeta(fileId);
-      if (!meta || !meta.mimeType) {
+      let fetchedFresh = false;
+      const refreshMeta = async () => {
+        if (fetchedFresh) return;
+        fetchedFresh = true;
+        const fetched = await driveFetchJson<{
+          id: string;
+          name?: string;
+          mimeType?: string;
+          thumbnailLink?: string;
+        }>(
+          `/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,thumbnailLink&supportsAllDrives=true`,
+          token
+        );
+        cacheFilesMeta([fetched as DriveFile], token);
+        meta = getCachedMeta(fileId);
+      };
+
+      if (!meta || !meta.mimeType || !meta.thumbnailLink) {
         try {
-          const fetched = await driveFetchJson<{
-            id: string;
-            name?: string;
-            mimeType?: string;
-            thumbnailLink?: string;
-          }>(
-            `/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,thumbnailLink&supportsAllDrives=true`,
-            token
-          );
-          cacheFilesMeta([fetched as DriveFile], token);
-          meta = getCachedMeta(fileId);
+          await refreshMeta();
         } catch {
-          return new Response(null, { status: 404 });
+          if (!meta) return new Response(null, { status: 404 });
         }
       }
 
-      const mimeType = meta?.mimeType || '';
-      const isRawUnrenderable =
-        mimeType.toLowerCase().includes('heic') || mimeType.toLowerCase().includes('heif');
-
-      if (meta?.thumbnailLink) {
+      const tryBrowserThumbFetch = async (thumbLink: string): Promise<Response | null> => {
         try {
-          const sized = resizeGoogleThumbnailUrl(meta.thumbnailLink, sizeParam);
+          const sized = resizeGoogleThumbnailUrl(thumbLink, sizeParam);
           const thumbResp = await fetch(sized);
           if (thumbResp.ok) {
             const cType = thumbResp.headers.get('content-type') || 'image/jpeg';
@@ -776,9 +779,38 @@ export async function handleBrowserDriveApi(
             }
           }
         } catch {
-          // Fall back to direct Drive media for native images if lh3 blocks CORS
+          // Fall back if lh3/drive blocks CORS
+        }
+        return null;
+      };
+
+      if (meta?.thumbnailLink) {
+        const firstTry = await tryBrowserThumbFetch(meta.thumbnailLink);
+        if (firstTry) return firstTry;
+
+        if (!fetchedFresh) {
+          const prevLink = meta.thumbnailLink;
+          try {
+            await refreshMeta();
+            if (meta?.thumbnailLink && meta.thumbnailLink !== prevLink) {
+              const retryResp = await tryBrowserThumbFetch(meta.thumbnailLink);
+              if (retryResp) return retryResp;
+            }
+          } catch {
+            // Ignore metadata refresh error
+          }
         }
       }
+
+      const mimeType = meta?.mimeType || '';
+      const lowerMime = mimeType.toLowerCase();
+      const lowerName = (meta?.name || '').toLowerCase();
+      const isRawUnrenderable =
+        lowerMime.includes('heic') ||
+        lowerMime.includes('heif') ||
+        lowerName.endsWith('.heic') ||
+        lowerName.endsWith('.heif') ||
+        lowerName.endsWith('.hif');
 
       if (mimeType.startsWith('image/') && mimeType !== 'image/svg+xml' && !isRawUnrenderable) {
         const mediaResp = await fetch(
@@ -820,7 +852,16 @@ export async function handleBrowserDriveApi(
         meta = getCachedMeta(fileId);
       }
 
-      const mimeType = meta?.mimeType || 'application/octet-stream';
+      let mimeType = meta?.mimeType || 'application/octet-stream';
+      const lowerMetaName = (meta?.name || '').toLowerCase();
+      if (
+        (!mimeType || mimeType === 'application/octet-stream') &&
+        (lowerMetaName.endsWith('.heic') ||
+          lowerMetaName.endsWith('.heif') ||
+          lowerMetaName.endsWith('.hif'))
+      ) {
+        mimeType = lowerMetaName.endsWith('.heif') ? 'image/heif' : 'image/heic';
+      }
       const exportInfo = GOOGLE_EXPORT_MAP[mimeType];
 
       if (exportInfo) {
@@ -856,7 +897,10 @@ export async function handleBrowserDriveApi(
         );
       }
       const outHeaders = new Headers();
-      outHeaders.set('Content-Type', mediaResp.headers.get('content-type') || mimeType);
+      const upstreamType = mediaResp.headers.get('content-type');
+      const resolvedType =
+        upstreamType && upstreamType !== 'application/octet-stream' ? upstreamType : mimeType;
+      outHeaders.set('Content-Type', resolvedType);
       const contentLen = mediaResp.headers.get('content-length');
       if (contentLen) outHeaders.set('Content-Length', contentLen);
       return new Response(mediaResp.body, { status: 200, headers: outHeaders });

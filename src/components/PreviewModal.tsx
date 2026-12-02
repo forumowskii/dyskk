@@ -25,6 +25,7 @@ import {
   formatDate,
   getFileIconMeta,
   isBrowserNativeImage,
+  isHeicFile,
   isPreviewableImage,
 } from '../utils/formatters';
 
@@ -81,40 +82,62 @@ export function PreviewModal({
   } | null>(null);
 
   const [fullImgFailed, setFullImgFailed] = useState(false);
+  const [fastImgFailed, setFastImgFailed] = useState(false);
+  const [stage0ImgFailed, setStage0ImgFailed] = useState(false);
 
-  const isImg = isPreviewableImage(file.mimeType);
+  const isImg = isPreviewableImage(file.mimeType, file.name);
+  const isHeic = isHeicFile(file.mimeType, file.name);
   const isNativeImg = isBrowserNativeImage(file.mimeType, file.name);
   const numericSize = Number(file.size) || 0;
   const isLargeOriginal =
-    isImg && isNativeImg && numericSize > AUTO_LOAD_ORIGINAL_MAX_BYTES;
+    isImg && (isNativeImg || isHeic) && numericSize > AUTO_LOAD_ORIGINAL_MAX_BYTES;
   const shouldLoadOriginal =
     !isImg || (isNativeImg && (!isLargeOriginal || forceLoadOriginal || zoom > 1.1));
 
-  const { Icon: FileTypeIcon, colorClass } = getFileIconMeta(file.mimeType);
-  const fastThumbUrl = isImg
-    ? `/api/drive/thumbnail/${encodeURIComponent(file.id)}?size=2048`
-    : null;
-  // Raw HEIC/HEIF/RAW bytes cannot be decoded by desktop <img>; keep Google's s2048 preview
-  const fullPreviewUrl =
-    isImg && (!isNativeImg || !shouldLoadOriginal)
-      ? null
-      : `/api/drive/preview/${encodeURIComponent(file.id)}`;
-  const downloadUrl = `/api/drive/preview/${encodeURIComponent(file.id)}?download=1`;
+  const { Icon: FileTypeIcon, colorClass } = getFileIconMeta(file.mimeType, file.name);
+  const encodedId = encodeURIComponent(file.id);
+  const fastThumbUrl = isImg ? `/api/drive/thumbnail/${encodedId}?size=2048` : null;
 
   const cachedStage0 = isImg ? getCachedThumbnailUrlForFile(file.id) : null;
-  const fastMedia = useAuthorizedMediaUrl(fastThumbUrl);
-  const fullMedia = useAuthorizedMediaUrl(fullPreviewUrl, {
-    delayMs: isImg && !forceLoadOriginal && zoom <= 1 ? 180 : 0,
+  const fastMedia = useAuthorizedMediaUrl(fastThumbUrl, {
+    fileName: file.name,
+    mimeType: file.mimeType,
+    heicQuality: 0.9,
   });
 
-  const fastLoaded = Boolean(fastMedia.objectUrl) || Boolean(cachedStage0);
-  const fastError = fastMedia.error;
-  const fullLoaded = Boolean(fullMedia.objectUrl);
-  const fullError = fullMedia.error;
+  const fastThumbUnavailable = fastMedia.error || fastImgFailed;
+  const shouldLoadHeicOriginal =
+    isHeic && (fastThumbUnavailable || forceLoadOriginal || (zoom > 1.1 && !isLargeOriginal));
+
+  const fullPreviewUrl = !isImg
+    ? `/api/drive/preview/${encodedId}`
+    : isHeic
+      ? shouldLoadHeicOriginal
+        ? `/api/drive/preview/${encodedId}`
+        : null
+      : isNativeImg && shouldLoadOriginal
+        ? `/api/drive/preview/${encodedId}`
+        : null;
+
+  const downloadUrl = `/api/drive/preview/${encodedId}?download=1`;
+
+  const fullMedia = useAuthorizedMediaUrl(fullPreviewUrl, {
+    delayMs: isImg && !forceLoadOriginal && !fastThumbUnavailable && zoom <= 1 ? 180 : 0,
+    fileName: file.name,
+    mimeType: file.mimeType,
+    heicQuality: 0.92,
+  });
+
+  const fastLoaded =
+    Boolean(fastMedia.objectUrl && !fastImgFailed) ||
+    Boolean(cachedStage0 && !stage0ImgFailed);
+  const fastError = fastThumbUnavailable;
+  const fullLoaded = Boolean(fullMedia.objectUrl && !fullImgFailed);
+  const fullError = fullMedia.error || fullImgFailed;
 
   // Prefetch adjacent photo high-res thumbnails once current fast preview is ready
   useEffect(() => {
-    if (!isImg || !fastLoaded) return;
+    if (!isImg || (!fastLoaded && !fullLoaded)) return;
     if (nextFileId) {
       preloadAuthorizedMediaUrl(
         `/api/drive/thumbnail/${encodeURIComponent(nextFileId)}?size=2048`
@@ -125,7 +148,7 @@ export function PreviewModal({
         `/api/drive/thumbnail/${encodeURIComponent(prevFileId)}?size=2048`
       );
     }
-  }, [isImg, fastLoaded, nextFileId, prevFileId]);
+  }, [isImg, fastLoaded, fullLoaded, nextFileId, prevFileId]);
 
   // Lock background page scroll while lightbox is open
   useEffect(() => {
@@ -144,6 +167,8 @@ export function PreviewModal({
     setPan({ x: 0, y: 0 });
     setIsDragging(false);
     setFullImgFailed(false);
+    setFastImgFailed(false);
+    setStage0ImgFailed(false);
     setForceLoadOriginal(false);
     setOpenMenu(null);
   }, [file.id]);
@@ -216,8 +241,13 @@ export function PreviewModal({
 
   const handlePrint = useCallback(() => {
     setOpenMenu(null);
-    const printableSrc = fullMedia.objectUrl || fastMedia.objectUrl;
-    if (!printableSrc) return;
+    const srcToPrint = isImg
+      ? (!fullImgFailed && fullMedia.objectUrl) ||
+        (!fastImgFailed && fastMedia.objectUrl) ||
+        (!stage0ImgFailed && cachedStage0) ||
+        null
+      : fullMedia.objectUrl;
+    if (!srcToPrint) return;
 
     const iframe = document.createElement('iframe');
     iframe.style.position = 'fixed';
@@ -228,13 +258,13 @@ export function PreviewModal({
     iframe.style.border = '0';
 
     if (isImg) {
-      iframe.srcdoc = `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;"><img src="${printableSrc}" style="max-width:100%;max-height:100vh;object-fit:contain;" onload="window.focus();window.print();" /></body></html>`;
+      iframe.srcdoc = `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;"><img src="${srcToPrint}" style="max-width:100%;max-height:100vh;object-fit:contain;" onload="window.focus();window.print();" /></body></html>`;
       document.body.appendChild(iframe);
       setTimeout(() => {
         if (document.body.contains(iframe)) document.body.removeChild(iframe);
       }, 60000);
     } else {
-      iframe.src = printableSrc;
+      iframe.src = srcToPrint;
       iframe.onload = () => {
         try {
           iframe.contentWindow?.focus();
@@ -248,20 +278,31 @@ export function PreviewModal({
         if (document.body.contains(iframe)) document.body.removeChild(iframe);
       }, 60000);
     }
-  }, [isImg, fullMedia.objectUrl, fastMedia.objectUrl]);
+  }, [
+    isImg,
+    fullImgFailed,
+    fastImgFailed,
+    stage0ImgFailed,
+    fullMedia.objectUrl,
+    fastMedia.objectUrl,
+    cachedStage0,
+  ]);
+
+  const activeImageSrc =
+    (!fullImgFailed && fullMedia.objectUrl) ||
+    (!fastImgFailed && fastMedia.objectUrl) ||
+    (!stage0ImgFailed && cachedStage0) ||
+    null;
 
   const hasPreviewError = isImg
     ? !fullPreviewUrl
-      ? fastError && !cachedStage0
-      : fastError && fullError && !cachedStage0
+      ? fastError && (!cachedStage0 || stage0ImgFailed)
+      : fastError && fullError && (!cachedStage0 || stage0ImgFailed)
     : fullError;
 
   const showInitialSpinner = isImg
     ? !fastLoaded && !fullLoaded && !hasPreviewError
     : !fullLoaded && !fullError;
-
-  const activeImageSrc =
-    (!fullImgFailed && fullMedia.objectUrl) || fastMedia.objectUrl || cachedStage0;
 
   return (
     <div
@@ -291,13 +332,15 @@ export function PreviewModal({
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h3 className="truncate text-sm font-medium text-slate-100">{file.name}</h3>
-                {isImg && isNativeImg && fastLoaded && !fullLoaded && !fullError && (
-                  shouldLoadOriginal ? (
+                {isImg && (isNativeImg || isHeic) && fastLoaded && !fullLoaded && !fullError && (
+                  (isNativeImg ? shouldLoadOriginal : shouldLoadHeicOriginal) ? (
                     <span className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-300 whitespace-nowrap shrink-0">
                       <Loader2 className="h-3 w-3 animate-spin" />
-                      {fullMedia.progress !== null
-                        ? `Oryginał ${fullMedia.progress}%`
-                        : 'Oryginał...'}
+                      {fullMedia.decodingHeic
+                        ? 'Dekodowanie HEIC...'
+                        : fullMedia.progress !== null
+                          ? `Oryginał ${fullMedia.progress}%`
+                          : 'Oryginał...'}
                     </span>
                   ) : (
                     <button
@@ -571,7 +614,11 @@ export function PreviewModal({
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
             <div className="flex items-center gap-2 rounded-md border border-slate-700 bg-[#1E1F22] px-4 py-2 text-xs text-slate-300">
               <Loader2 className="h-4 w-4 animate-spin text-blue-400" />
-              Ładowanie podglądu...
+              {fullMedia.decodingHeic || fastMedia.decodingHeic
+                ? 'Dekodowanie zdjęcia HEIC...'
+                : isHeic && fastThumbUnavailable && fullMedia.progress !== null
+                  ? `Pobieranie HEIC (${fullMedia.progress}%)...`
+                  : 'Ładowanie podglądu...'}
             </div>
           </div>
         )}
@@ -682,6 +729,14 @@ export function PreviewModal({
               onError={() => {
                 if (fullMedia.objectUrl && activeImageSrc === fullMedia.objectUrl && !fullImgFailed) {
                   setFullImgFailed(true);
+                } else if (
+                  fastMedia.objectUrl &&
+                  activeImageSrc === fastMedia.objectUrl &&
+                  !fastImgFailed
+                ) {
+                  setFastImgFailed(true);
+                } else if (cachedStage0 && activeImageSrc === cachedStage0 && !stage0ImgFailed) {
+                  setStage0ImgFailed(true);
                 }
               }}
               className="max-h-[76dvh] max-w-[95vw] sm:max-h-[80dvh] sm:max-w-[84vw] select-none rounded object-contain shadow-2xl"

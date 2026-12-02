@@ -42,8 +42,61 @@ export function isFolder(mimeType: string): boolean {
   return mimeType === FOLDER_MIME;
 }
 
-export function isPreviewableImage(mimeType: string): boolean {
-  return mimeType.startsWith('image/') && mimeType !== 'image/svg+xml';
+const HEIC_MIME_SET = new Set([
+  'image/heic',
+  'image/heif',
+  'image/heic-sequence',
+  'image/heif-sequence',
+  'image/x-heic',
+  'image/x-heif',
+  'application/heic',
+  'application/heif',
+]);
+
+export function isHeicFile(mimeType?: string, fileName?: string): boolean {
+  const lowerMime = (mimeType || '').toLowerCase().split(';')[0].trim();
+  if (HEIC_MIME_SET.has(lowerMime) || lowerMime.includes('heic') || lowerMime.includes('heif')) {
+    return true;
+  }
+  if (fileName) {
+    const lowerName = fileName.toLowerCase().trim();
+    if (
+      lowerName.endsWith('.heic') ||
+      lowerName.endsWith('.heif') ||
+      lowerName.endsWith('.hif')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasNativeImageExtension(fileName?: string): boolean {
+  if (!fileName) return false;
+  const lower = fileName.toLowerCase().trim();
+  return (
+    lower.endsWith('.jpg') ||
+    lower.endsWith('.jpeg') ||
+    lower.endsWith('.png') ||
+    lower.endsWith('.webp') ||
+    lower.endsWith('.gif') ||
+    lower.endsWith('.bmp') ||
+    lower.endsWith('.avif')
+  );
+}
+
+export function isPreviewableImage(mimeType: string, fileName?: string): boolean {
+  const lowerMime = (mimeType || '').toLowerCase().split(';')[0].trim();
+  if (isHeicFile(lowerMime, fileName)) {
+    return true;
+  }
+  if (lowerMime.startsWith('image/') && lowerMime !== 'image/svg+xml') {
+    return true;
+  }
+  if ((!lowerMime || lowerMime === 'application/octet-stream') && hasNativeImageExtension(fileName)) {
+    return true;
+  }
+  return false;
 }
 
 const NON_BROWSER_IMAGE_MIMES = new Set([
@@ -51,6 +104,10 @@ const NON_BROWSER_IMAGE_MIMES = new Set([
   'image/heif',
   'image/heic-sequence',
   'image/heif-sequence',
+  'image/x-heic',
+  'image/x-heif',
+  'application/heic',
+  'application/heif',
   'image/tiff',
   'image/x-adobe-dng',
   'image/x-canon-cr2',
@@ -60,12 +117,12 @@ const NON_BROWSER_IMAGE_MIMES = new Set([
 
 export function isBrowserNativeImage(mimeType: string, fileName?: string): boolean {
   const lowerMime = (mimeType || '').toLowerCase().split(';')[0].trim();
-  if (NON_BROWSER_IMAGE_MIMES.has(lowerMime)) return false;
+  if (isHeicFile(lowerMime, fileName) || NON_BROWSER_IMAGE_MIMES.has(lowerMime)) {
+    return false;
+  }
   if (fileName) {
     const lowerName = fileName.toLowerCase();
     if (
-      lowerName.endsWith('.heic') ||
-      lowerName.endsWith('.heif') ||
       lowerName.endsWith('.dng') ||
       lowerName.endsWith('.cr2') ||
       lowerName.endsWith('.nef') ||
@@ -76,7 +133,7 @@ export function isBrowserNativeImage(mimeType: string, fileName?: string): boole
       return false;
     }
   }
-  return isPreviewableImage(lowerMime);
+  return isPreviewableImage(lowerMime, fileName);
 }
 
 export function isPreviewablePdf(mimeType: string): boolean {
@@ -88,8 +145,8 @@ export function isPreviewablePdf(mimeType: string): boolean {
   );
 }
 
-export function isPreviewable(mimeType: string): boolean {
-  return isPreviewableImage(mimeType) || isPreviewablePdf(mimeType);
+export function isPreviewable(mimeType: string, fileName?: string): boolean {
+  return isPreviewableImage(mimeType, fileName) || isPreviewablePdf(mimeType);
 }
 
 export function extractFolderIdFromInput(raw: string): string {
@@ -106,7 +163,10 @@ export function extractFolderIdFromInput(raw: string): string {
   return trimmed;
 }
 
-export function getFileIconMeta(mimeType: string): {
+export function getFileIconMeta(
+  mimeType: string,
+  fileName?: string
+): {
   Icon: LucideIcon;
   colorClass: string;
   label: string;
@@ -114,7 +174,7 @@ export function getFileIconMeta(mimeType: string): {
   if (mimeType === FOLDER_MIME) {
     return { Icon: Folder, colorClass: 'text-[#444746]', label: 'Folder' };
   }
-  if (mimeType.startsWith('image/')) {
+  if (mimeType.startsWith('image/') || isHeicFile(mimeType, fileName)) {
     return { Icon: Image, colorClass: 'text-[#D93025]', label: 'Obraz' };
   }
   if (mimeType === 'application/pdf') {

@@ -1020,23 +1020,33 @@ async function startServer() {
     const auth = getAuthFromReq(req);
 
     try {
-      let cached = getCachedFileMeta(fileId);
+      const cached = getCachedFileMeta(fileId);
       let thumbUrl = cached?.thumbnailLink;
       let mimeType = cached?.mimeType || '';
+      let fileName = cached?.name || '';
+      let fetchedFresh = false;
 
-      if (!cached) {
+      const refreshMeta = async () => {
+        if (fetchedFresh) return;
+        fetchedFresh = true;
         const metaRes = await drive.files.get({
           fileId,
           fields: 'id, name, mimeType, thumbnailLink',
           supportsAllDrives: true,
         });
         thumbUrl = metaRes.data.thumbnailLink || undefined;
-        mimeType = metaRes.data.mimeType || '';
+        mimeType = metaRes.data.mimeType || mimeType;
+        fileName = metaRes.data.name || fileName;
         cacheFileMetaList([metaRes.data]);
+      };
+
+      if (!cached || !thumbUrl) {
+        await refreshMeta();
       }
 
-      if (thumbUrl && isTrustedGoogleThumbnailUrl(thumbUrl)) {
-        const sizedUrl = resizeGoogleThumbnailUrl(thumbUrl, requestedSize);
+      const tryFetchThumbnail = async (candidateUrl: string): Promise<boolean> => {
+        if (!isTrustedGoogleThumbnailUrl(candidateUrl)) return false;
+        const sizedUrl = resizeGoogleThumbnailUrl(candidateUrl, requestedSize);
         const token = oauthToken || (auth ? await getCachedGoogleAccessToken(auth) : null);
         const headers: Record<string, string> = {};
         if (token) {
@@ -1044,24 +1054,44 @@ async function startServer() {
         }
 
         const thumbResp = await fetch(sizedUrl, { headers });
-        if (thumbResp.ok) {
-          const contentType = thumbResp.headers.get('content-type') || 'image/jpeg';
-          if (contentType.startsWith('image/') && contentType !== 'image/svg+xml') {
-            const arrBuf = await thumbResp.arrayBuffer();
-            const buf = Buffer.from(arrBuf);
-            setCachedThumbBuffer(cacheKey, buf, contentType);
-            res.setHeader('Content-Type', contentType);
-            res.setHeader('X-Content-Type-Options', 'nosniff');
-            res.setHeader('Cache-Control', 'private, max-age=3600');
-            res.send(buf);
+        if (!thumbResp.ok) return false;
+        const contentType = thumbResp.headers.get('content-type') || 'image/jpeg';
+        if (!contentType.startsWith('image/') || contentType === 'image/svg+xml') {
+          return false;
+        }
+        const arrBuf = await thumbResp.arrayBuffer();
+        const buf = Buffer.from(arrBuf);
+        setCachedThumbBuffer(cacheKey, buf, contentType);
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        res.send(buf);
+        return true;
+      };
+
+      if (thumbUrl) {
+        if (await tryFetchThumbnail(thumbUrl)) {
+          return;
+        }
+        // Cached thumbnailLink may have expired; refresh metadata once and retry
+        if (!fetchedFresh) {
+          const prevThumb = thumbUrl;
+          await refreshMeta();
+          if (thumbUrl && thumbUrl !== prevThumb && (await tryFetchThumbnail(thumbUrl))) {
             return;
           }
         }
       }
 
       // Fallback for raw native image files when Google hasn't generated a thumbnailLink yet
+      const lowerMime = mimeType.toLowerCase();
+      const lowerName = fileName.toLowerCase();
       const isRawUnrenderable =
-        mimeType.toLowerCase().includes('heic') || mimeType.toLowerCase().includes('heif');
+        lowerMime.includes('heic') ||
+        lowerMime.includes('heif') ||
+        lowerName.endsWith('.heic') ||
+        lowerName.endsWith('.heif') ||
+        lowerName.endsWith('.hif');
       if (mimeType.startsWith('image/') && mimeType !== 'image/svg+xml' && !isRawUnrenderable) {
         const mediaRes = await drive.files.get(
           { fileId, alt: 'media', supportsAllDrives: true },
@@ -2146,6 +2176,15 @@ async function startServer() {
 
       const token = oauthToken || (auth ? await getCachedGoogleAccessToken(auth) : null);
       let targetMime = rawMime;
+      const lowerFileName = fileName.toLowerCase();
+      if (
+        (!targetMime || targetMime === 'application/octet-stream') &&
+        (lowerFileName.endsWith('.heic') ||
+          lowerFileName.endsWith('.heif') ||
+          lowerFileName.endsWith('.hif'))
+      ) {
+        targetMime = lowerFileName.endsWith('.heif') ? 'image/heif' : 'image/heic';
+      }
       let stream: Readable;
       let contentLengthHeader: string | null =
         Number.isFinite(knownSize) && knownSize > 0 ? String(knownSize) : null;

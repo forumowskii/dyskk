@@ -160,3 +160,14 @@ export interface ToastMessage {
   title: string;
   description?: string;
 }
+
+export interface FirebaseAccessRequest {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL: string;
+  status: 'pending' | 'approved' | 'rejected';
+  requestedAt: number;
+  updatedAt?: number;
+  note?: string;
+}

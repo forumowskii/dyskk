@@ -18,14 +18,20 @@ import type { Database } from 'firebase/database';
 import type {
   DriveAccountConfig,
   DriveFile,
+  FirebaseAccessRequest,
   SavedFolderRecord,
   SharedItemRecord,
   WorkspaceSettings,
 } from './types/drive';
 import { handleBrowserDriveApi } from './utils/driveBrowserApi';
 
+export const ADMIN_EMAIL = 'forumowskyyy@gmail.com';
 export const DRIVE_OAUTH_SCOPES = ['https://www.googleapis.com/auth/drive'] as const;
 export const API_BASE_URL_STORAGE_KEY = 'dualdrive_api_base_url';
+
+export function isAdminEmail(email?: string | null): boolean {
+  return (email || '').trim().toLowerCase() === ADMIN_EMAIL;
+}
 
 export const DEFAULT_RTDB_URL_US = 'https://dysk-googl-default-rtdb.firebaseio.com';
 export const DEFAULT_RTDB_URL_EU =
@@ -1148,3 +1154,289 @@ export async function removeStarredFromRtdb(
   const { db } = getRealtimeDb(databaseUrl);
   await remove(ref(db, `dualdrive/users/${uid}/starred/${fileId}`));
 }
+
+export interface UserAccessEvaluation {
+  status: 'checking' | 'approved' | 'denied';
+  reason?: 'permission_denied' | 'pending_approval' | 'rejected';
+  request: FirebaseAccessRequest | null;
+}
+
+function normalizeAccessRequest(val: unknown, fallbackUid = ''): FirebaseAccessRequest | null {
+  if (!val || typeof val !== 'object') return null;
+  const raw = val as Record<string, unknown>;
+  const uid = typeof raw.uid === 'string' && raw.uid ? raw.uid : fallbackUid;
+  const email = typeof raw.email === 'string' ? raw.email : '';
+  if (!uid || !email) return null;
+  const rawStatus = raw.status;
+  const status: FirebaseAccessRequest['status'] =
+    rawStatus === 'approved' || rawStatus === 'rejected' ? rawStatus : 'pending';
+  return {
+    uid,
+    email,
+    displayName: typeof raw.displayName === 'string' ? raw.displayName : '',
+    photoURL: typeof raw.photoURL === 'string' ? raw.photoURL : '',
+    status,
+    requestedAt:
+      typeof raw.requestedAt === 'number' && Number.isFinite(raw.requestedAt)
+        ? raw.requestedAt
+        : Date.now(),
+    ...(typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)
+      ? { updatedAt: raw.updatedAt }
+      : {}),
+    ...(typeof raw.note === 'string' && raw.note ? { note: raw.note } : {}),
+  };
+}
+
+export function subscribeUserAccessStatus(
+  databaseUrl: string,
+  uid: string,
+  email: string,
+  onStatus: (evalResult: UserAccessEvaluation) => void
+): () => void {
+  if (isAdminEmail(email)) {
+    onStatus({ status: 'approved', request: null });
+    return () => {};
+  }
+
+  let usersState: 'loading' | 'allowed' | 'denied' = 'loading';
+  let approvedState: 'loading' | 'true' | 'false' | 'unknown' = 'loading';
+  let currentRequest: FirebaseAccessRequest | null = null;
+  let active = true;
+
+  const emit = () => {
+    if (!active) return;
+    if (usersState === 'loading' || approvedState === 'loading') {
+      onStatus({ status: 'checking', request: currentRequest });
+      return;
+    }
+
+    if (usersState === 'denied') {
+      onStatus({
+        status: 'denied',
+        reason: currentRequest?.status === 'rejected' ? 'rejected' : 'permission_denied',
+        request: currentRequest,
+      });
+      return;
+    }
+
+    if (approvedState === 'true') {
+      onStatus({ status: 'approved', request: currentRequest });
+      return;
+    }
+
+    if (approvedState === 'false') {
+      onStatus({
+        status: 'denied',
+        reason: currentRequest?.status === 'rejected' ? 'rejected' : 'pending_approval',
+        request: currentRequest,
+      });
+      return;
+    }
+
+    // approvedState === 'unknown' (legacy/custom email rules) AND usersState === 'allowed'
+    onStatus({ status: 'approved', request: currentRequest });
+  };
+
+  try {
+    const { db } = getRealtimeDb(databaseUrl);
+
+    const unsubUsers = onValue(
+      ref(db, `dualdrive/users/${uid}/accounts`),
+      () => {
+        usersState = 'allowed';
+        emit();
+      },
+      () => {
+        usersState = 'denied';
+        emit();
+      }
+    );
+
+    const unsubApproved = onValue(
+      ref(db, `dualdrive/approvedUsers/${uid}`),
+      (snap) => {
+        approvedState = snap.val() === true ? 'true' : 'false';
+        emit();
+      },
+      () => {
+        approvedState = 'unknown';
+        emit();
+      }
+    );
+
+    const unsubReq = onValue(
+      ref(db, `dualdrive/accessRequests/${uid}`),
+      (snap) => {
+        currentRequest = normalizeAccessRequest(snap.val(), uid);
+        emit();
+      },
+      () => {
+        // Ignore if accessRequests read is denied
+      }
+    );
+
+    return () => {
+      active = false;
+      unsubUsers();
+      unsubApproved();
+      unsubReq();
+    };
+  } catch {
+    onStatus({ status: 'denied', reason: 'permission_denied', request: null });
+    return () => {};
+  }
+}
+
+export async function submitAccessRequestToRtdb(
+  databaseUrl: string,
+  user: AuthUserSummary,
+  note?: string
+): Promise<{ savedToFirebase: boolean; permissionDenied: boolean; error?: string }> {
+  try {
+    const { db } = getRealtimeDb(databaseUrl);
+    const payload: FirebaseAccessRequest = {
+      uid: user.uid,
+      email: user.email || '',
+      displayName: user.displayName || '',
+      photoURL: user.photoURL || '',
+      status: 'pending',
+      requestedAt: Date.now(),
+      ...(note?.trim() ? { note: note.trim() } : {}),
+    };
+    await set(ref(db, `dualdrive/accessRequests/${user.uid}`), payload);
+    return { savedToFirebase: true, permissionDenied: false };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const lower = msg.toLowerCase();
+    const isPermDenied = lower.includes('permission_denied') || lower.includes('permission denied');
+    return {
+      savedToFirebase: false,
+      permissionDenied: isPermDenied,
+      error: translateRtdbError(err),
+    };
+  }
+}
+
+export function subscribeAccessRequestsFromRtdb(
+  databaseUrl: string,
+  onData: (requests: FirebaseAccessRequest[], approvedUids: Set<string>) => void,
+  onError?: (message: string) => void
+): () => void {
+  let latestRequests: FirebaseAccessRequest[] = [];
+  let latestApproved = new Set<string>();
+
+  const emit = () => {
+    onData(latestRequests, latestApproved);
+  };
+
+  try {
+    const { db } = getRealtimeDb(databaseUrl);
+
+    const unsubRequests = onValue(
+      ref(db, 'dualdrive/accessRequests'),
+      (snap) => {
+        const val = snap.val();
+        if (!val || typeof val !== 'object') {
+          latestRequests = [];
+        } else {
+          latestRequests = Object.entries(val as Record<string, unknown>)
+            .map(([key, item]) => normalizeAccessRequest(item, key))
+            .filter((r): r is FirebaseAccessRequest => Boolean(r))
+            .sort((a, b) => {
+              if (a.status === 'pending' && b.status !== 'pending') return -1;
+              if (a.status !== 'pending' && b.status === 'pending') return 1;
+              return b.requestedAt - a.requestedAt;
+            });
+        }
+        emit();
+      },
+      (err) => {
+        if (onError) onError(translateRtdbError(err));
+      }
+    );
+
+    const unsubApproved = onValue(
+      ref(db, 'dualdrive/approvedUsers'),
+      (snap) => {
+        const val = snap.val();
+        const nextSet = new Set<string>();
+        if (val && typeof val === 'object') {
+          for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+            if (v === true) nextSet.add(k);
+          }
+        }
+        latestApproved = nextSet;
+        emit();
+      },
+      () => {
+        // Handled by main listener
+      }
+    );
+
+    return () => {
+      unsubRequests();
+      unsubApproved();
+    };
+  } catch (err) {
+    if (onError) onError(translateRtdbError(err));
+    return () => {};
+  }
+}
+
+export async function approveAccessRequestInRtdb(
+  databaseUrl: string,
+  request: FirebaseAccessRequest
+): Promise<void> {
+  const { db } = getRealtimeDb(databaseUrl);
+  await set(ref(db, `dualdrive/approvedUsers/${request.uid}`), true);
+  await set(ref(db, `dualdrive/accessRequests/${request.uid}`), {
+    ...request,
+    status: 'approved',
+    updatedAt: Date.now(),
+  });
+}
+
+export async function approveUidManuallyInRtdb(
+  databaseUrl: string,
+  uid: string,
+  email: string,
+  displayName?: string
+): Promise<void> {
+  const cleanUid = uid.trim();
+  const cleanEmail = email.trim();
+  if (!cleanUid) {
+    throw new Error('Podaj UID użytkownika z Firebase Authentication.');
+  }
+  const { db } = getRealtimeDb(databaseUrl);
+  await set(ref(db, `dualdrive/approvedUsers/${cleanUid}`), true);
+  if (cleanEmail) {
+    await set(ref(db, `dualdrive/accessRequests/${cleanUid}`), {
+      uid: cleanUid,
+      email: cleanEmail,
+      displayName: displayName?.trim() || '',
+      photoURL: '',
+      status: 'approved',
+      requestedAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+  }
+}
+
+export async function rejectOrRevokeAccessInRtdb(
+  databaseUrl: string,
+  request: FirebaseAccessRequest,
+  removeEntry = false
+): Promise<void> {
+  const { db } = getRealtimeDb(databaseUrl);
+  await remove(ref(db, `dualdrive/approvedUsers/${request.uid}`));
+  if (removeEntry) {
+    await remove(ref(db, `dualdrive/accessRequests/${request.uid}`));
+  } else {
+    await set(ref(db, `dualdrive/accessRequests/${request.uid}`), {
+      ...request,
+      status: 'rejected',
+      updatedAt: Date.now(),
+    });
+  }
+}
+

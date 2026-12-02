@@ -7,20 +7,14 @@ import {VitePWA} from 'vite-plugin-pwa';
 
 function resolveBasePath(): string {
   const explicit = process.env.VITE_BASE_PATH?.trim();
+  if (explicit === './' || explicit === '.') {
+    return './';
+  }
   if (explicit) {
     const withLeading = explicit.startsWith('/') ? explicit : `/${explicit}`;
     return withLeading.endsWith('/') ? withLeading : `${withLeading}/`;
   }
-  if (process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_REPOSITORY) {
-    const [owner, repo] = process.env.GITHUB_REPOSITORY.split('/');
-    if (repo && owner && repo.toLowerCase() === `${owner.toLowerCase()}.github.io`) {
-      return '/';
-    }
-    if (repo) {
-      return `/${repo}/`;
-    }
-  }
-  return '/';
+  return './';
 }
 
 export default defineConfig(() => {
@@ -75,7 +69,12 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globPatterns: ['**/*.{js,css,ico,png,svg,woff,woff2}'],
+          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
+          cleanupOutdatedCaches: true,
+          skipWaiting: true,
+          clientsClaim: true,
+          navigateFallback: null,
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {

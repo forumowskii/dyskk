@@ -55,6 +55,7 @@ import {
   getFileIconMeta,
   getSafeDriveExternalUrl,
   isFolder,
+  isHeicFile,
   isPreviewable,
 } from '../utils/formatters';
 import { DriveApiHelpBanner, isDriveApiDisabledError } from './DriveApiHelpBanner';
@@ -182,7 +183,7 @@ function ItemContextMenu({
 }) {
   const [submenu, setSubmenu] = useState<'open' | 'share' | 'organize' | null>(null);
   const folder = isFolder(item.mimeType);
-  const previewOk = !folder && isPreviewable(item.mimeType);
+  const previewOk = !folder && isPreviewable(item.mimeType, item.name);
   const driveLink = getSafeDriveExternalUrl(item.webViewLink, item.id, folder);
 
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
@@ -577,25 +578,46 @@ function UnifiedThumbnail({
     return () => observer.disconnect();
   }, [inView, file.id]);
 
+  const [thumbImgFailed, setThumbImgFailed] = useState(false);
+
   const { objectUrl, loading, error } = useAuthorizedMediaUrl(
-    inView ? `/api/drive/thumbnail/${encodeURIComponent(file.id)}?size=480` : null
+    inView ? `/api/drive/thumbnail/${encodeURIComponent(file.id)}?size=480` : null,
+    { fileName: file.name, mimeType: file.mimeType, heicQuality: 0.78 }
   );
-  const { Icon, colorClass, label } = getFileIconMeta(file.mimeType);
+
+  const heic = isHeicFile(file.mimeType, file.name);
+  const numericSize = Number(file.size) || 0;
+  const shouldDecodeHeicFallback =
+    inView && heic && (error || thumbImgFailed) && numericSize <= 25 * 1024 * 1024;
+  const heicFallback = useAuthorizedMediaUrl(
+    shouldDecodeHeicFallback ? `/api/drive/preview/${encodeURIComponent(file.id)}` : null,
+    { fileName: file.name, mimeType: file.mimeType, heicQuality: 0.78 }
+  );
+
+  const activeThumbUrl = (!thumbImgFailed && objectUrl) || heicFallback.objectUrl;
+  const isWaiting = !inView || loading || (shouldDecodeHeicFallback && heicFallback.loading);
+
+  const { Icon, colorClass, label } = getFileIconMeta(file.mimeType, file.name);
 
   return (
     <div
       ref={containerRef}
       className="group/thumb relative flex h-32 sm:h-40 w-full items-center justify-center overflow-hidden rounded-lg border border-[#E1E3E1]/60 bg-white"
     >
-      {objectUrl && !error ? (
+      {activeThumbUrl ? (
         <img
-          src={objectUrl}
+          src={activeThumbUrl}
           alt={file.name}
           loading="lazy"
           draggable={false}
+          onError={() => {
+            if (objectUrl && activeThumbUrl === objectUrl && !thumbImgFailed) {
+              setThumbImgFailed(true);
+            }
+          }}
           className="h-full w-full object-cover transition-transform duration-200 group-hover/thumb:scale-[1.02]"
         />
-      ) : !inView || loading ? (
+      ) : isWaiting ? (
         <div className="h-full w-full animate-pulse bg-[#E9EEF6]" />
       ) : (
         <div className="flex flex-col items-center justify-center gap-2 p-3 text-center">
@@ -1086,7 +1108,7 @@ export function UnifiedDriveView({
     setOpenCardMenu(null);
     if (isFolder(item.mimeType)) {
       onNavigateFolder(item);
-    } else if (isPreviewable(item.mimeType)) {
+    } else if (isPreviewable(item.mimeType, item.name)) {
       onPreviewItem(item);
     } else {
       void downloadAuthorizedFile(
@@ -1603,7 +1625,11 @@ export function UnifiedDriveView({
             selectedItems.length > 0 ? (
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="relative mt-3 flex min-h-10 w-full flex-wrap items-center gap-1 rounded-2xl sm:rounded-full bg-[#F0F4F9] px-2 py-1"
+                className={`relative mt-3 flex h-10 w-full items-center gap-1 rounded-full bg-[#F0F4F9] px-2 no-scrollbar ${
+                  selectionMenuOpen || selectionTransferMenu
+                    ? 'overflow-visible'
+                    : 'overflow-x-auto sm:overflow-visible'
+                }`}
               >
                 <button
                   type="button"
@@ -1614,12 +1640,12 @@ export function UnifiedDriveView({
                   }}
                   title="Odznacz wszystko (Esc)"
                   aria-label="Odznacz wszystko"
-                  className="flex h-8 w-8 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10"
                 >
                   <X className="h-4 w-4" />
                 </button>
 
-                <span className="mr-2 sm:mr-3 text-[13px] font-medium text-[#1F1F1F]">
+                <span className="mr-1.5 sm:mr-3 shrink-0 whitespace-nowrap text-[13px] font-medium text-[#1F1F1F]">
                   wybrano {selectedItems.length}
                 </span>
 
@@ -1627,7 +1653,7 @@ export function UnifiedDriveView({
                   <button
                     type="button"
                     onClick={(e) => handleOpenItem(e, selectedItems[0])}
-                    className="mr-1 inline-flex h-7 items-center gap-1 rounded-full bg-[#C2E7FF] px-2.5 text-xs font-medium text-[#001D35] sm:hidden"
+                    className="mr-1 inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-[#C2E7FF] px-2.5 text-xs font-medium text-[#001D35] sm:hidden"
                   >
                     <Eye className="h-3.5 w-3.5" />
                     {isFolder(selectedItems[0].mimeType) ? 'Otwórz' : 'Podgląd'}
@@ -1635,7 +1661,7 @@ export function UnifiedDriveView({
                 )}
 
                 {/* Skopiuj / Oddeleguj na inne konto */}
-                <div className="relative">
+                <div className="relative shrink-0">
                   <button
                     type="button"
                     onClick={() => {
@@ -1687,13 +1713,13 @@ export function UnifiedDriveView({
                   onClick={handleDownloadSelected}
                   title="Pobierz"
                   aria-label="Pobierz"
-                  className="flex h-8 w-8 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10 disabled:opacity-40"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10 disabled:opacity-40"
                 >
                   <Download className="h-[17px] w-[17px]" />
                 </button>
 
                 {/* Przenieś na inne konto */}
-                <div className="relative">
+                <div className="relative shrink-0">
                   <button
                     type="button"
                     onClick={() => {
@@ -1758,7 +1784,7 @@ export function UnifiedDriveView({
                         : 'Dodaj gwiazdkę'
                     }
                     aria-label="Gwiazdka"
-                    className="flex h-8 w-8 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10"
                   >
                     <Star
                       className={`h-[17px] w-[17px] ${
@@ -1776,7 +1802,7 @@ export function UnifiedDriveView({
                   onClick={handleDeleteSelected}
                   title="Przenieś do kosza"
                   aria-label="Przenieś do kosza"
-                  className="flex h-8 w-8 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-[#FCE8E6] hover:text-[#D93025]"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-[#FCE8E6] hover:text-[#D93025]"
                 >
                   <Trash2 className="h-[17px] w-[17px]" />
                 </button>
@@ -1787,13 +1813,13 @@ export function UnifiedDriveView({
                   onClick={handleCopySelectedLink}
                   title="Kopiuj link"
                   aria-label="Kopiuj link"
-                  className="flex h-8 w-8 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10"
                 >
                   <Link2 className="h-[17px] w-[17px]" />
                 </button>
 
                 {/* Więcej działań (⋮) */}
-                <div className="relative">
+                <div className="relative shrink-0">
                   <button
                     type="button"
                     onClick={() => {
@@ -1802,12 +1828,12 @@ export function UnifiedDriveView({
                     }}
                     title="Więcej działań"
                     aria-label="Więcej działań"
-                    className="flex h-8 w-8 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10"
                   >
                     <MoreVertical className="h-[17px] w-[17px]" />
                   </button>
                   {selectionMenuOpen && (
-                    <div className="absolute left-0 top-full z-40 mt-1.5 w-60 rounded-xl border border-[#E1E3E1] bg-white py-1.5 text-[13px] text-[#1F1F1F] shadow-xl">
+                    <div className="absolute right-0 sm:left-0 sm:right-auto top-full z-40 mt-1.5 w-60 rounded-xl border border-[#E1E3E1] bg-white py-1.5 text-[13px] text-[#1F1F1F] shadow-xl">
                       {selectedItems.length === 1 && (
                         <>
                           <button
@@ -1909,7 +1935,7 @@ export function UnifiedDriveView({
                 </div>
               </div>
             ) : (
-              <div className="mt-3 flex items-center gap-2 overflow-x-auto no-scrollbar sm:flex-wrap">
+              <div className="mt-3 flex h-10 w-full items-center gap-2 overflow-x-auto no-scrollbar">
                 <div className="relative shrink-0">
                   <select
                     value={typeFilter}
@@ -2356,7 +2382,7 @@ export function UnifiedDriveView({
               {fileItems.length > 0 && (
                 <div className="grid grid-cols-2 gap-2.5 sm:gap-3.5 md:grid-cols-3 lg:grid-cols-4">
                   {fileItems.map((item) => {
-                    const { Icon, colorClass } = getFileIconMeta(item.mimeType);
+                    const { Icon, colorClass } = getFileIconMeta(item.mimeType, item.name);
                     const accId = item.sourceAccountId || currentCrumb?.accountId || '';
                     const isSelected = selectedIds.has(item.id);
                     const isStarred = starredIds.has(item.id);
@@ -2491,7 +2517,7 @@ export function UnifiedDriveView({
               <tbody className="divide-y divide-[#E1E3E1]">
                 {filteredFiles.map((item) => {
                   const folder = isFolder(item.mimeType);
-                  const { Icon, colorClass } = getFileIconMeta(item.mimeType);
+                  const { Icon, colorClass } = getFileIconMeta(item.mimeType, item.name);
                   const accId = item.sourceAccountId || currentCrumb?.accountId || '';
                   const isSelected = selectedIds.has(item.id);
                   const isStarred = starredIds.has(item.id);
@@ -2753,7 +2779,7 @@ export function UnifiedDriveView({
           onOpenItem={() => {
             const target = openCardMenu.item;
             if (isFolder(target.mimeType)) onNavigateFolder(target);
-            else if (isPreviewable(target.mimeType)) onPreviewItem(target);
+            else if (isPreviewable(target.mimeType, target.name)) onPreviewItem(target);
             else {
               void downloadAuthorizedFile(
                 `/api/drive/preview/${encodeURIComponent(target.id)}?download=1`,

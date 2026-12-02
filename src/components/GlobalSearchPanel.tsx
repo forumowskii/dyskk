@@ -193,11 +193,11 @@ export function GlobalSearchPanel({
       ) : (
         <div className="max-h-64 divide-y divide-[#E1E3E1] overflow-y-auto">
           {results.map((file) => {
-            const { Icon, colorClass } = getFileIconMeta(file.mimeType);
+            const { Icon, colorClass } = getFileIconMeta(file.mimeType, file.name);
             const ownerEmail =
               file.owners?.[0]?.emailAddress || file.owners?.[0]?.displayName || 'Udostępniony';
             const folder = isFolder(file.mimeType);
-            const previewOk = !folder && isPreviewable(file.mimeType);
+            const previewOk = !folder && isPreviewable(file.mimeType, file.name);
 
             return (
               <div

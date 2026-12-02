@@ -38,6 +38,7 @@ import {
   formatDate,
   getFileIconMeta,
   isFolder,
+  isHeicFile,
   isPreviewable,
 } from '../utils/formatters';
 
@@ -95,10 +96,22 @@ function GridThumbnail({
   previewOk: boolean;
   onClick: () => void;
 }) {
+  const [thumbImgFailed, setThumbImgFailed] = useState(false);
   const { objectUrl, loading, error } = useAuthorizedMediaUrl(
-    `/api/drive/thumbnail/${encodeURIComponent(file.id)}?size=480`
+    `/api/drive/thumbnail/${encodeURIComponent(file.id)}?size=480`,
+    { fileName: file.name, mimeType: file.mimeType, heicQuality: 0.78 }
   );
-  const { Icon, colorClass, label } = getFileIconMeta(file.mimeType);
+  const heic = isHeicFile(file.mimeType, file.name);
+  const numericSize = Number(file.size) || 0;
+  const shouldDecodeHeicFallback =
+    heic && (error || thumbImgFailed) && numericSize <= 25 * 1024 * 1024;
+  const heicFallback = useAuthorizedMediaUrl(
+    shouldDecodeHeicFallback ? `/api/drive/preview/${encodeURIComponent(file.id)}` : null,
+    { fileName: file.name, mimeType: file.mimeType, heicQuality: 0.78 }
+  );
+  const activeThumbUrl = (!thumbImgFailed && objectUrl) || heicFallback.objectUrl;
+  const isWaiting = loading || (shouldDecodeHeicFallback && heicFallback.loading);
+  const { Icon, colorClass, label } = getFileIconMeta(file.mimeType, file.name);
 
   return (
     <button
@@ -107,13 +120,18 @@ function GridThumbnail({
       className="group/thumb relative flex h-36 w-full items-center justify-center overflow-hidden rounded border border-slate-800/80 bg-[#0B0F17] focus:outline-none focus-visible:ring-1 focus-visible:ring-blue-500"
       title={previewOk ? `Kliknij, aby otworzyć podgląd: ${file.name}` : file.name}
     >
-      {objectUrl && !error ? (
+      {activeThumbUrl ? (
         <img
-          src={objectUrl}
+          src={activeThumbUrl}
           alt={file.name}
+          onError={() => {
+            if (objectUrl && activeThumbUrl === objectUrl && !thumbImgFailed) {
+              setThumbImgFailed(true);
+            }
+          }}
           className="h-full w-full object-cover transition-transform duration-200 group-hover/thumb:scale-[1.03]"
         />
-      ) : loading ? (
+      ) : isWaiting ? (
         <div className="h-full w-full animate-pulse bg-slate-800/40" />
       ) : (
         <div className="flex flex-col items-center justify-center gap-2 p-3 text-center">
@@ -985,8 +1003,8 @@ export function DrivePane({
                 <h3 className="mb-2 text-xs font-medium text-slate-400">Pliki</h3>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
                   {fileItems.map((item) => {
-                    const previewOk = isPreviewable(item.mimeType);
-                    const { Icon, colorClass } = getFileIconMeta(item.mimeType);
+                    const previewOk = isPreviewable(item.mimeType, item.name);
+                    const { Icon, colorClass } = getFileIconMeta(item.mimeType, item.name);
 
                     return (
                       <div
@@ -1152,8 +1170,8 @@ export function DrivePane({
             <tbody className="divide-y divide-slate-800/60">
               {files.map((item) => {
                 const folder = isFolder(item.mimeType);
-                const previewOk = !folder && isPreviewable(item.mimeType);
-                const { Icon, colorClass, label } = getFileIconMeta(item.mimeType);
+                const previewOk = !folder && isPreviewable(item.mimeType, item.name);
+                const { Icon, colorClass, label } = getFileIconMeta(item.mimeType, item.name);
                 const savedInfo = folder ? savedFolderMap.get(item.id) : undefined;
                 const isCalculating = folder && calculatingFolderId === item.id;
                 const isDragTarget = folder && dragTargetFolder?.id === item.id;

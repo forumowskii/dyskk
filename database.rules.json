@@ -1,10 +1,25 @@
 {
   "rules": {
     "dualdrive": {
-      "users": {
+      "approvedUsers": {
+        ".read": "auth != null && auth.token.email === 'forumowskyyy@gmail.com'",
+        ".write": "auth != null && auth.token.email === 'forumowskyyy@gmail.com'",
+        "$uid": {
+          ".read": "auth != null && auth.uid === $uid"
+        }
+      },
+      "accessRequests": {
+        ".read": "auth != null && auth.token.email === 'forumowskyyy@gmail.com'",
+        ".write": "auth != null && auth.token.email === 'forumowskyyy@gmail.com'",
         "$uid": {
           ".read": "auth != null && auth.uid === $uid",
-          ".write": "auth != null && auth.uid === $uid",
+          ".write": "auth != null && auth.uid === $uid && (!newData.exists() || (newData.hasChildren(['uid', 'email', 'status', 'requestedAt']) && newData.child('uid').val() === $uid && newData.child('status').val() === 'pending'))"
+        }
+      },
+      "users": {
+        "$uid": {
+          ".read": "auth != null && auth.uid === $uid && (auth.token.email === 'forumowskyyy@gmail.com' || root.child('dualdrive/approvedUsers/' + auth.uid).val() === true)",
+          ".write": "auth != null && auth.uid === $uid && (auth.token.email === 'forumowskyyy@gmail.com' || root.child('dualdrive/approvedUsers/' + auth.uid).val() === true)",
           "accounts": {
             "$index": {
               ".validate": "newData.hasChildren(['id', 'name', 'folderId']) && newData.child('id').isString() && newData.child('name').isString() && newData.child('folderId').isString()"
@@ -24,6 +39,18 @@
             "leftAccountId": { ".validate": "newData.isString()" },
             "rightAccountId": { ".validate": "newData.isString()" }
           }
+        }
+      },
+      "sharesByRecipient": {
+        "$recipientKey": {
+          ".read": "auth != null && (auth.token.email === 'forumowskyyy@gmail.com' || root.child('dualdrive/approvedUsers/' + auth.uid).val() === true)",
+          ".write": "auth != null && (auth.token.email === 'forumowskyyy@gmail.com' || root.child('dualdrive/approvedUsers/' + auth.uid).val() === true)"
+        }
+      },
+      "sharesByOwner": {
+        "$ownerUid": {
+          ".read": "auth != null && auth.uid === $ownerUid && (auth.token.email === 'forumowskyyy@gmail.com' || root.child('dualdrive/approvedUsers/' + auth.uid).val() === true)",
+          ".write": "auth != null && auth.uid === $ownerUid && (auth.token.email === 'forumowskyyy@gmail.com' || root.child('dualdrive/approvedUsers/' + auth.uid).val() === true)"
         }
       }
     }

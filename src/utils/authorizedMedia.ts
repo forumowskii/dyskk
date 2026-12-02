@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import { authorizedFetch } from '../firebase';
+import { convertHeicBlobToJpeg, isRawHeicBlob } from './heicDecoder';
 
 const MAX_MEDIA_CACHE = 400;
 const MAX_CONCURRENT_THUMB_FETCHES = 6;
 
 const mediaBlobCache = new Map<string, string>();
+const decodedImageUrls = new Set<string>();
 const inflightRequests = new Map<string, Promise<string>>();
 
 let activeThumbFetches = 0;
@@ -31,18 +33,22 @@ function releaseThumbSlot() {
   }
 }
 
-function rememberBlobUrl(url: string, blobUrl: string) {
+function rememberBlobUrl(url: string, blobUrl: string, isImageBlob: boolean) {
   if (mediaBlobCache.size >= MAX_MEDIA_CACHE) {
     const oldestKey = mediaBlobCache.keys().next().value;
     if (oldestKey) {
       const oldUrl = mediaBlobCache.get(oldestKey);
       mediaBlobCache.delete(oldestKey);
+      decodedImageUrls.delete(oldestKey);
       if (oldUrl) {
         URL.revokeObjectURL(oldUrl);
       }
     }
   }
   mediaBlobCache.set(url, blobUrl);
+  if (isImageBlob) {
+    decodedImageUrls.add(url);
+  }
 }
 
 export function getCachedThumbnailUrlForFile(fileId: string): string | null {
@@ -56,6 +62,10 @@ export function getCachedThumbnailUrlForFile(fileId: string): string | null {
   for (const url of candidates) {
     const hit = mediaBlobCache.get(url);
     if (hit) return hit;
+  }
+  const previewUrl = `/api/drive/preview/${encoded}`;
+  if (decodedImageUrls.has(previewUrl)) {
+    return mediaBlobCache.get(previewUrl) || null;
   }
   return null;
 }
@@ -89,13 +99,16 @@ async function readResponseBlobWithProgress(
   return new Blob(chunks, { type: contentType });
 }
 
-function fetchAuthorizedBlobUrl(
-  url: string,
-  options?: {
-    signal?: AbortSignal;
-    onProgress?: (pct: number) => void;
-  }
-): Promise<string> {
+interface FetchBlobOptions {
+  signal?: AbortSignal;
+  onProgress?: (pct: number) => void;
+  onDecodingHeic?: () => void;
+  fileName?: string;
+  mimeType?: string;
+  heicQuality?: number;
+}
+
+function fetchAuthorizedBlobUrl(url: string, options?: FetchBlobOptions): Promise<string> {
   const existing = mediaBlobCache.get(url);
   if (existing) {
     mediaBlobCache.delete(url);
@@ -124,9 +137,20 @@ function fetchAuthorizedBlobUrl(
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
-      const blob = await readResponseBlobWithProgress(res, options?.onProgress);
+      let blob = await readResponseBlobWithProgress(res, options?.onProgress);
+      let isImageBlob = blob.type.startsWith('image/') && blob.type !== 'image/svg+xml';
+
+      if (await isRawHeicBlob(blob, options?.fileName, options?.mimeType)) {
+        options?.onDecodingHeic?.();
+        blob = await convertHeicBlobToJpeg(blob, {
+          quality: options?.heicQuality ?? 0.9,
+          signal: isThumbnail ? undefined : options?.signal,
+        });
+        isImageBlob = true;
+      }
+
       const blobUrl = URL.createObjectURL(blob);
-      rememberBlobUrl(url, blobUrl);
+      rememberBlobUrl(url, blobUrl, isImageBlob);
       return blobUrl;
     } finally {
       if (isThumbnail) {
@@ -142,34 +166,51 @@ function fetchAuthorizedBlobUrl(
   return promise;
 }
 
-export function preloadAuthorizedMediaUrl(url: string | null | undefined) {
+export function preloadAuthorizedMediaUrl(
+  url: string | null | undefined,
+  options?: { fileName?: string; mimeType?: string }
+) {
   if (!url) return;
   if (mediaBlobCache.has(url) || inflightRequests.has(url)) return;
-  void fetchAuthorizedBlobUrl(url).catch(() => {
+  void fetchAuthorizedBlobUrl(url, {
+    fileName: options?.fileName,
+    mimeType: options?.mimeType,
+  }).catch(() => {
     // Ignore background prefetch errors
   });
 }
 
 export function useAuthorizedMediaUrl(
   url: string | null,
-  options?: { delayMs?: number }
+  options?: {
+    delayMs?: number;
+    fileName?: string;
+    mimeType?: string;
+    heicQuality?: number;
+  }
 ): {
   objectUrl: string | null;
   loading: boolean;
+  decodingHeic: boolean;
   error: boolean;
   progress: number | null;
 } {
   const cachedImmediate = url ? mediaBlobCache.get(url) || null : null;
   const [objectUrl, setObjectUrl] = useState<string | null>(cachedImmediate);
   const [loading, setLoading] = useState<boolean>(Boolean(url && !cachedImmediate));
+  const [decodingHeic, setDecodingHeic] = useState<boolean>(false);
   const [error, setError] = useState<boolean>(false);
   const [progress, setProgress] = useState<number | null>(null);
   const delayMs = options?.delayMs ?? 0;
+  const fileName = options?.fileName;
+  const mimeType = options?.mimeType;
+  const heicQuality = options?.heicQuality;
 
   useEffect(() => {
     if (!url) {
       setObjectUrl(null);
       setLoading(false);
+      setDecodingHeic(false);
       setError(false);
       setProgress(null);
       return;
@@ -179,6 +220,7 @@ export function useAuthorizedMediaUrl(
     if (cached) {
       setObjectUrl(cached);
       setLoading(false);
+      setDecodingHeic(false);
       setError(false);
       setProgress(100);
       return;
@@ -187,6 +229,7 @@ export function useAuthorizedMediaUrl(
     let cancelled = false;
     const abortController = new AbortController();
     setLoading(true);
+    setDecodingHeic(false);
     setError(false);
     setObjectUrl(null);
     setProgress(null);
@@ -195,14 +238,21 @@ export function useAuthorizedMediaUrl(
       if (cancelled) return;
       void fetchAuthorizedBlobUrl(url, {
         signal: abortController.signal,
+        fileName,
+        mimeType,
+        heicQuality,
         onProgress: (pct) => {
           if (!cancelled) setProgress(pct);
+        },
+        onDecodingHeic: () => {
+          if (!cancelled) setDecodingHeic(true);
         },
       })
         .then((blobUrl) => {
           if (cancelled) return;
           setObjectUrl(blobUrl);
           setLoading(false);
+          setDecodingHeic(false);
           setError(false);
           setProgress(100);
         })
@@ -210,6 +260,7 @@ export function useAuthorizedMediaUrl(
           if (cancelled || abortController.signal.aborted) return;
           setObjectUrl(null);
           setLoading(false);
+          setDecodingHeic(false);
           setError(true);
         });
     };
@@ -224,9 +275,9 @@ export function useAuthorizedMediaUrl(
       }
       abortController.abort();
     };
-  }, [url, delayMs]);
+  }, [url, delayMs, fileName, mimeType, heicQuality]);
 
-  return { objectUrl, loading, error, progress };
+  return { objectUrl, loading, decodingHeic, error, progress };
 }
 
 export async function downloadAuthorizedFile(url: string, filename: string): Promise<void> {

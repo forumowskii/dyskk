@@ -7,6 +7,7 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
+import { AccessPendingScreen } from './components/AccessPendingScreen';
 import { AccountMenuPopover } from './components/AccountMenuPopover';
 import {
   ConfirmTrashModal,
@@ -35,6 +36,7 @@ import {
   getDriveOAuthTokenForAccount,
   getExplicitDriveOAuthForAccount,
   getSavedRtdbUrl,
+  isAdminEmail,
   isBrowserOnlyDriveMode,
   readJsonSafe,
   removeFolderFromRtdb,
@@ -45,22 +47,25 @@ import {
   saveShareToRtdb,
   saveStarredToRtdb,
   signOutFirebase,
+  subscribeAccessRequestsFromRtdb,
   subscribeAccountsFromRtdb,
   subscribeAuthState,
   subscribeDriveOAuthTokens,
   subscribeFoldersFromRtdb,
   subscribeSharedWithMeFromRtdb,
   subscribeStarredFromRtdb,
+  subscribeUserAccessStatus,
   translateAuthError,
   upsertFolderInRtdb,
 } from './firebase';
 import { uploadFileDirectlyToGoogleDrive } from './utils/driveBrowserApi';
-import type { AuthUserSummary } from './firebase';
+import type { AuthUserSummary, UserAccessEvaluation } from './firebase';
 import type {
   AccountStorageInfo,
   BreadcrumbItem,
   DriveAccountConfig,
   DriveFile,
+  FirebaseAccessRequest,
   FolderStatsResponse,
   SavedFolderRecord,
   ServiceStatus,
@@ -68,7 +73,7 @@ import type {
   TransferProgressItem,
   ViewMode,
 } from './types/drive';
-import { extractFolderIdFromInput, formatBytes } from './utils/formatters';
+import { extractFolderIdFromInput, formatBytes, isFolder, isPreviewable } from './utils/formatters';
 
 interface UnifiedBreadcrumb extends BreadcrumbItem {
   accountId: string;
@@ -158,6 +163,15 @@ export default function App() {
 
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
+  const [setupInitialTab, setSetupInitialTab] = useState<'accounts' | 'add-account'>('accounts');
+  const [accessCheckNonce, setAccessCheckNonce] = useState(0);
+  const [accessEvaluation, setAccessEvaluation] = useState<UserAccessEvaluation>({
+    status: 'checking',
+    request: null,
+  });
+  const [accessRequests, setAccessRequests] = useState<FirebaseAccessRequest[]>([]);
+  const [approvedUids, setApprovedUids] = useState<Set<string>>(() => new Set());
+  const [requestsError, setRequestsError] = useState<string | null>(null);
   const [previewTarget, setPreviewTarget] = useState<DriveFile | null>(null);
   const [shareTarget, setShareTarget] = useState<DriveFile | null>(null);
   const [infoTarget, setInfoTarget] = useState<DriveFile | null>(null);
@@ -208,6 +222,8 @@ export default function App() {
 
   const authUserUid = authUser?.uid || '';
   const authUserEmail = authUser?.email || '';
+  const isAdmin = isAdminEmail(authUserEmail);
+  const isAccessApproved = isAdmin || accessEvaluation.status === 'approved';
 
   const persistAccounts = useCallback(
     async (nextAccounts: DriveAccountConfig[]) => {
@@ -259,6 +275,9 @@ export default function App() {
         setSavedFolders([]);
         setSharedFiles([]);
         setStarredFiles([]);
+        setAccessRequests([]);
+        setApprovedUids(new Set());
+        setAccessEvaluation({ status: 'checking', request: null });
         setSetupOpen(false);
         return;
       }
@@ -319,9 +338,49 @@ export default function App() {
     }
   }, []);
 
-  // Subscribe in real time to Firebase Realtime Database when authenticated
+  // Enforce Firebase approval check before unlocking the main app
   useEffect(() => {
     if (!authUserUid || !sessionReady) return;
+    if (isAdmin) {
+      setAccessEvaluation({ status: 'approved', request: null });
+      return;
+    }
+    setAccessEvaluation({ status: 'checking', request: null });
+    return subscribeUserAccessStatus(
+      rtdbUrl,
+      authUserUid,
+      authUserEmail,
+      (nextEval) => {
+        setAccessEvaluation(nextEval);
+      }
+    );
+  }, [authUserUid, authUserEmail, sessionReady, isAdmin, rtdbUrl, accessCheckNonce]);
+
+  // Admin: subscribe to pending Firebase access requests
+  useEffect(() => {
+    if (!authUserUid || !sessionReady || !isAdmin) {
+      setAccessRequests([]);
+      setApprovedUids(new Set());
+      setRequestsError(null);
+      return;
+    }
+    setRequestsError(null);
+    return subscribeAccessRequestsFromRtdb(
+      rtdbUrl,
+      (reqs, approved) => {
+        setAccessRequests(reqs);
+        setApprovedUids(approved);
+        setRequestsError(null);
+      },
+      (errMessage) => {
+        setRequestsError(errMessage);
+      }
+    );
+  }, [authUserUid, sessionReady, isAdmin, rtdbUrl]);
+
+  // Subscribe in real time to Firebase Realtime Database when authenticated and approved
+  useEffect(() => {
+    if (!authUserUid || !sessionReady || !isAccessApproved) return;
     setRtdbError(null);
     const migrationKey = `${authUserUid}:${rtdbUrl}`;
 
@@ -371,7 +430,7 @@ export default function App() {
       unsubShared();
       unsubStarred();
     };
-  }, [authUserUid, authUserEmail, sessionReady, rtdbUrl]);
+  }, [authUserUid, authUserEmail, sessionReady, isAccessApproved, rtdbUrl]);
 
   const fetchStatus = useCallback(async () => {
     try {
@@ -394,10 +453,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (authUserUid && sessionReady) {
+    if (authUserUid && sessionReady && isAccessApproved) {
       void fetchStatus();
     }
-  }, [authUserUid, sessionReady, fetchStatus]);
+  }, [authUserUid, sessionReady, isAccessApproved, fetchStatus]);
 
   const accountsStorageKey = accounts
     .map(
@@ -585,13 +644,13 @@ export default function App() {
 
   // Refresh file list, status & storage whenever a Drive OAuth token is connected/changed
   useEffect(() => {
-    if (!authUserUid || !sessionReady) return;
+    if (!authUserUid || !sessionReady || !isAccessApproved) return;
     return subscribeDriveOAuthTokens(() => {
       void fetchStatus();
       void fetchUnifiedFiles();
       void refreshAccountsStorage();
     });
-  }, [authUserUid, sessionReady, fetchStatus, fetchUnifiedFiles, refreshAccountsStorage]);
+  }, [authUserUid, sessionReady, isAccessApproved, fetchStatus, fetchUnifiedFiles, refreshAccountsStorage]);
 
   const calculateAndSaveFolderToRtdb = useCallback(
     async (
@@ -1746,6 +1805,24 @@ export default function App() {
     );
   }
 
+  if (!isAccessApproved) {
+    return (
+      <AccessPendingScreen
+        authUser={authUser}
+        rtdbUrl={rtdbUrl}
+        checking={accessEvaluation.status === 'checking'}
+        reason={accessEvaluation.reason}
+        existingRequest={accessEvaluation.request}
+        onRecheck={() => setAccessCheckNonce((n) => n + 1)}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
+  const pendingRequestsCount = isAdmin
+    ? accessRequests.filter((r) => r.status === 'pending' && !approvedUids.has(r.uid)).length
+    : 0;
+
   const copyItemsLinks = (itemsToCopy: DriveFile[]) => {
     const links = itemsToCopy
       .map((f) => f.webViewLink || `https://drive.google.com/file/d/${f.id}/view`)
@@ -1861,7 +1938,10 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setSetupOpen(true)}
+            onClick={() => {
+              setSetupInitialTab('accounts');
+              setSetupOpen(true);
+            }}
             title="Ustawienia"
             aria-label="Ustawienia"
             className="flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-full text-[#444746] hover:bg-[#E9EEF6]"
@@ -1873,7 +1953,15 @@ export default function App() {
             authUser={authUser}
             accounts={accounts}
             storageMap={accountStorageMap}
-            onOpenSetup={() => setSetupOpen(true)}
+            pendingRequestsCount={pendingRequestsCount}
+            onOpenSetup={() => {
+              setSetupInitialTab('accounts');
+              setSetupOpen(true);
+            }}
+            onOpenAddAccount={() => {
+              setSetupInitialTab(isAdmin ? 'add-account' : 'accounts');
+              setSetupOpen(true);
+            }}
             onOpenStorage={() => {
               setUnifiedNav('storage');
               setUnifiedAccountFilter('all');
@@ -2126,6 +2214,12 @@ export default function App() {
           storageMap={accountStorageMap}
           userEmail={authUser.email}
           rtdbError={rtdbError}
+          rtdbUrl={rtdbUrl}
+          isAdmin={isAdmin}
+          initialTab={setupInitialTab}
+          accessRequests={accessRequests}
+          approvedUids={approvedUids}
+          requestsError={requestsError}
           onSaveAccounts={handleSaveAccountsFromModal}
           onRefreshStatus={fetchStatus}
           onRefreshStorage={() => void refreshAccountsStorage()}
@@ -2199,13 +2293,7 @@ export default function App() {
       {previewTarget &&
         (() => {
           const previewableFiles = activePreviewPool.filter(
-            (f) =>
-              f.mimeType !== 'application/vnd.google-apps.folder' &&
-              ((f.mimeType.startsWith('image/') && f.mimeType !== 'image/svg+xml') ||
-                f.mimeType === 'application/pdf' ||
-                f.mimeType === 'application/vnd.google-apps.document' ||
-                f.mimeType === 'application/vnd.google-apps.spreadsheet' ||
-                f.mimeType === 'application/vnd.google-apps.presentation')
+            (f) => !isFolder(f.mimeType) && isPreviewable(f.mimeType, f.name)
           );
           const currentIdx = previewableFiles.findIndex((f) => f.id === previewTarget.id);
           const hasPrev = currentIdx > 0;

@@ -28,10 +28,12 @@ import type {
   AccountStorageInfo,
   DriveAccountConfig,
   DriveFile,
+  FirebaseAccessRequest,
   ServiceStatus,
 } from '../types/drive';
 import { extractFolderIdFromInput, formatBytes } from '../utils/formatters';
 import { DriveApiHelpBanner, isDriveApiDisabledError } from './DriveApiHelpBanner';
+import { FirebaseAccessRequestsPanel } from './FirebaseAccessRequestsPanel';
 import { PWAInstallButton } from './PWAInstallButton';
 
 const GIB = 1024 * 1024 * 1024;
@@ -42,6 +44,12 @@ interface SetupModalProps {
   storageMap: Record<string, AccountStorageInfo>;
   userEmail: string;
   rtdbError: string | null;
+  rtdbUrl: string;
+  isAdmin?: boolean;
+  initialTab?: 'accounts' | 'add-account';
+  accessRequests?: FirebaseAccessRequest[];
+  approvedUids?: Set<string>;
+  requestsError?: string | null;
   onSaveAccounts: (accounts: DriveAccountConfig[]) => void;
   onRefreshStatus: () => Promise<void>;
   onRefreshStorage: () => void;
@@ -67,12 +75,21 @@ export function SetupModal({
   storageMap,
   userEmail,
   rtdbError,
+  rtdbUrl,
+  isAdmin = false,
+  initialTab = 'accounts',
+  accessRequests = [],
+  approvedUids = new Set<string>(),
+  requestsError = null,
   onSaveAccounts,
   onRefreshStatus,
   onRefreshStorage,
   onLogout,
   onClose,
 }: SetupModalProps) {
+  const [activeTab, setActiveTab] = useState<'accounts' | 'add-account'>(() =>
+    isAdmin ? initialTab : 'accounts'
+  );
   const [draftAccounts, setDraftAccounts] = useState<DriveAccountConfig[]>(() =>
     accounts.map((a) => ({ ...a }))
   );
@@ -83,6 +100,10 @@ export function SetupModal({
   const [detectError, setDetectError] = useState<string | null>(null);
   const [oauthVersion, setOAuthVersion] = useState(0);
   const [refreshingSessionOAuth, setRefreshingSessionOAuth] = useState(false);
+
+  const pendingRequestsCount = accessRequests.filter(
+    (r) => r.status === 'pending' && !approvedUids.has(r.uid)
+  ).length;
 
   const defaultDriveOAuth = getDefaultDriveOAuthToken();
 
@@ -391,7 +412,73 @@ export function SetupModal({
           </div>
         </div>
 
+        {isAdmin && (
+          <div className="flex items-center gap-1 border-b border-[#E1E3E1] bg-[#F8FAFD] px-4 py-2 sm:px-5">
+            <button
+              type="button"
+              onClick={() => setActiveTab('accounts')}
+              className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                activeTab === 'accounts'
+                  ? 'bg-[#C2E7FF] text-[#001D35]'
+                  : 'text-[#444746] hover:bg-[#E9EEF6]'
+              }`}
+            >
+              Konta i foldery
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('add-account')}
+              className={`inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                activeTab === 'add-account'
+                  ? 'bg-[#C2E7FF] text-[#001D35]'
+                  : 'text-[#444746] hover:bg-[#E9EEF6]'
+              }`}
+            >
+              <span>Dodaj kolejne konto</span>
+              {pendingRequestsCount > 0 && (
+                <span className="rounded-full bg-[#D93025] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white">
+                  {pendingRequestsCount}
+                </span>
+              )}
+            </button>
+          </div>
+        )}
+
         <div className="flex-1 space-y-4 overflow-y-auto p-4 sm:p-5">
+          {isAdmin && activeTab === 'add-account' ? (
+            <div className="space-y-4">
+              <FirebaseAccessRequestsPanel
+                rtdbUrl={rtdbUrl}
+                requests={accessRequests}
+                approvedUids={approvedUids}
+                error={requestsError}
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#E1E3E1] bg-white p-4">
+                <div>
+                  <p className="text-xs font-semibold text-[#1F1F1F]">
+                    Dodaj kolejny folder lub konto Google Drive
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-[#5F6368]">
+                    Możesz też podpiąć nowy folder Google Drive bezpośrednio do swojego obszaru
+                    roboczego.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    addAccountRow();
+                    setActiveTab('accounts');
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[#C2E7FF] px-3.5 py-1.5 text-xs font-medium text-[#001D35] hover:bg-[#B3DFFC]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Dodaj folder Drive
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
           {/* Compact Service Account & Session Bar */}
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <div className="flex items-center justify-between gap-2 rounded-xl border border-[#E1E3E1] bg-[#F8FAFD] px-3.5 py-2.5">
@@ -842,6 +929,8 @@ export function SetupModal({
               </button>
             </div>
           </form>
+            </>
+          )}
         </div>
       </div>
     </div>
