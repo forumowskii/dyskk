@@ -44,6 +44,17 @@
             sessionStorage.setItem(RELOAD_KEY, String(Date.now()));
           } catch (e) {}
 
+          try {
+            var rawCookies = document.cookie ? document.cookie.split(';') : [];
+            for (var i = 0; i < rawCookies.length; i++) {
+              var eqIdx = rawCookies[i].indexOf('=');
+              var cName = (eqIdx >= 0 ? rawCookies[i].slice(0, eqIdx) : rawCookies[i]).trim();
+              if (cName) {
+                document.cookie = cName + '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; path=/';
+              }
+            }
+          } catch (e) {}
+
           var tasks = [];
           if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
             tasks.push(

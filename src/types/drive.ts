@@ -20,6 +20,7 @@ export interface DriveAccountConfig {
   pathLabel: string;
   quotaLimitGb?: number;
   extraUsedGb?: number;
+  bufferGb?: number;
   additionalFolders?: LinkedDriveFolder[];
 }
 
@@ -28,6 +29,7 @@ export interface AccountStorageInfo {
   folderId: string;
   folderBytes?: number;
   usedBytes: number;
+  bufferBytes?: number;
   limitBytes: number;
   freeBytes: number;
   fileCount: number;
@@ -150,7 +152,7 @@ export interface ServiceStatus {
 export interface TransferProgressItem {
   id: string;
   fileName: string;
-  mode: 'upload' | 'copy' | 'move';
+  mode: 'upload' | 'copy' | 'move' | 'download';
   sourceLabel?: string;
   targetLabel: string;
   progress: number; // 0-100, or -1 for indeterminate streaming
@@ -175,3 +177,44 @@ export interface FirebaseAccessRequest {
   updatedAt?: number;
   note?: string;
 }
+
+export interface SharedCollectionItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  size?: string;
+  modifiedTime?: string;
+  thumbnailLink?: string;
+  webViewLink?: string;
+  sourceAccountId?: string;
+  sourceAccountName?: string;
+  sourceAccountEmail?: string;
+  shortcutDetails?: {
+    targetId?: string;
+    targetMimeType?: string;
+  };
+  addedAt: number;
+  children?: SharedCollectionItem[];
+}
+
+export interface SharedCollection {
+  id: string;
+  code: string;
+  name: string;
+  description?: string;
+  ownerUid: string;
+  createdAt: number;
+  updatedAt: number;
+  items: SharedCollectionItem[];
+}
+
+export interface PublicSharedCollection {
+  id: string;
+  code: string;
+  name: string;
+  description?: string;
+  createdAt: number;
+  updatedAt: number;
+  items: SharedCollectionItem[];
+}
+

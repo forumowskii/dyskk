@@ -66,6 +66,7 @@ function createEmptyAccount(index: number): DriveAccountConfig {
     pathLabel: '',
     quotaLimitGb: 15,
     extraUsedGb: 0,
+    bufferGb: 0,
   };
 }
 
@@ -94,6 +95,8 @@ export function SetupModal({
     accounts.map((a) => ({ ...a }))
   );
   const [usedDraftText, setUsedDraftText] = useState<Record<string, string>>({});
+  const [limitDraftText, setLimitDraftText] = useState<Record<string, string>>({});
+  const [bufferDraftText, setBufferDraftText] = useState<Record<string, string>>({});
   const [copiedEmail, setCopiedEmail] = useState(false);
   const [detecting, setDetecting] = useState(false);
   const [detectedFolders, setDetectedFolders] = useState<DriveFile[]>([]);
@@ -281,6 +284,7 @@ export function SetupModal({
           pathLabel: cleanPath,
           quotaLimitGb: 15,
           extraUsedGb: 0,
+          bufferGb: 0,
         },
       ];
     });
@@ -337,6 +341,12 @@ export function SetupModal({
             Number.isFinite(acc.extraUsedGb) &&
             acc.extraUsedGb > 0
               ? acc.extraUsedGb
+              : 0,
+          bufferGb:
+            typeof acc.bufferGb === 'number' &&
+            Number.isFinite(acc.bufferGb) &&
+            acc.bufferGb > 0
+              ? acc.bufferGb
               : 0,
           ...(cleanLinked.length > 0 ? { additionalFolders: cleanLinked } : { additionalFolders: undefined }),
         };
@@ -602,14 +612,20 @@ export function SetupModal({
                   const folderBytes = info?.folderBytes ?? 0;
                   const extraBytes = Math.round((acc.extraUsedGb ?? 0) * GIB);
                   const usedBytes = folderBytes + extraBytes;
+                  const bufferGb =
+                    typeof acc.bufferGb === 'number' && acc.bufferGb > 0 ? acc.bufferGb : 0;
+                  const bufferBytes = Math.round(bufferGb * GIB);
                   const limitGb =
                     typeof acc.quotaLimitGb === 'number' && acc.quotaLimitGb > 0
                       ? acc.quotaLimitGb
                       : 15;
                   const limitBytes = Math.round(limitGb * GIB);
-                  const freeBytes = Math.max(0, limitBytes - usedBytes);
+                  const freeBytes = Math.max(0, limitBytes - usedBytes - bufferBytes);
+                  const usedAndBufferBytes = usedBytes + bufferBytes;
                   const pct =
-                    limitBytes > 0 ? Math.min(100, Math.round((usedBytes / limitBytes) * 100)) : 0;
+                    limitBytes > 0
+                      ? Math.min(100, Math.round((usedAndBufferBytes / limitBytes) * 100))
+                      : 0;
                   const computedUsedGbStr = Number((usedBytes / GIB).toFixed(2)).toString();
                   const usedFieldValue =
                     usedDraftText[acc.id] !== undefined ? usedDraftText[acc.id] : computedUsedGbStr;
@@ -685,8 +701,8 @@ export function SetupModal({
                         />
                       </div>
 
-                      {/* Storage usage bar + editable Zajęte obecnie & Limit miejsca */}
-                      <div className="flex flex-col gap-2 rounded-xl border border-[#E1E3E1] bg-white px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+                      {/* Storage usage bar + editable Zajęte obecnie, Limit i Bufor */}
+                      <div className="flex flex-col gap-2.5 rounded-xl border border-[#E1E3E1] bg-white px-3 py-2.5">
                         <div className="min-w-0 flex-1 space-y-1">
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] tabular-nums">
                             {info?.loading ? (
@@ -699,6 +715,11 @@ export function SetupModal({
                                 <span className="text-[#1F1F1F]">
                                   Zajęte: {formatBytes(usedBytes)}
                                 </span>
+                                {bufferBytes > 0 && (
+                                  <span className="text-[#5F6368]">
+                                    Bufor: {formatBytes(bufferBytes)}
+                                  </span>
+                                )}
                                 <span className="font-semibold text-[#188038]">
                                   Wolne: {formatBytes(freeBytes)}
                                 </span>
@@ -724,7 +745,7 @@ export function SetupModal({
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2 shrink-0">
+                        <div className="flex flex-wrap items-center gap-2.5">
                           <label className="flex items-center gap-1.5 text-[11px] text-[#444746]">
                             <span>Zajęte (GB)</span>
                             <input
@@ -762,14 +783,59 @@ export function SetupModal({
                               type="number"
                               min={0.1}
                               step="0.5"
-                              value={acc.quotaLimitGb ?? 15}
+                              value={
+                                limitDraftText[acc.id] !== undefined
+                                  ? limitDraftText[acc.id]
+                                  : String(limitGb)
+                              }
                               onChange={(e) => {
-                                const n = Number(e.target.value.replace(',', '.'));
-                                updateAccountField(
-                                  acc.id,
-                                  'quotaLimitGb',
-                                  Number.isFinite(n) && n > 0 ? n : 15
-                                );
+                                const raw = e.target.value;
+                                setLimitDraftText((prev) => ({ ...prev, [acc.id]: raw }));
+                                const n = Number(raw.replace(',', '.'));
+                                if (Number.isFinite(n) && n > 0) {
+                                  updateAccountField(acc.id, 'quotaLimitGb', n);
+                                }
+                              }}
+                              onBlur={() => {
+                                setLimitDraftText((prev) => {
+                                  const copy = { ...prev };
+                                  delete copy[acc.id];
+                                  return copy;
+                                });
+                              }}
+                              className="w-20 rounded-lg border border-[#C4C7C5] bg-[#F8FAFD] px-2 py-1 text-right font-mono text-[16px] sm:text-xs text-[#1F1F1F] tabular-nums focus:border-[#0B57D0] focus:outline-none"
+                            />
+                          </label>
+
+                          <label className="flex items-center gap-1.5 text-[11px] text-[#444746]">
+                            <span>Bufor (GB)</span>
+                            <input
+                              type="number"
+                              min={0}
+                              step="0.1"
+                              value={
+                                bufferDraftText[acc.id] !== undefined
+                                  ? bufferDraftText[acc.id]
+                                  : String(bufferGb)
+                              }
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setBufferDraftText((prev) => ({ ...prev, [acc.id]: raw }));
+                                if (raw.trim() === '') {
+                                  updateAccountField(acc.id, 'bufferGb', 0);
+                                  return;
+                                }
+                                const n = Number(raw.replace(',', '.'));
+                                if (Number.isFinite(n) && n >= 0) {
+                                  updateAccountField(acc.id, 'bufferGb', n);
+                                }
+                              }}
+                              onBlur={() => {
+                                setBufferDraftText((prev) => {
+                                  const copy = { ...prev };
+                                  delete copy[acc.id];
+                                  return copy;
+                                });
                               }}
                               className="w-20 rounded-lg border border-[#C4C7C5] bg-[#F8FAFD] px-2 py-1 text-right font-mono text-[16px] sm:text-xs text-[#1F1F1F] tabular-nums focus:border-[#0B57D0] focus:outline-none"
                             />

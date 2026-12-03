@@ -43,6 +43,18 @@ const RECOMMENDED_RTDB_RULES = `{
           ".read": "auth != null && auth.uid === $uid && (auth.token.email === '${ADMIN_EMAIL}' || root.child('dualdrive/approvedUsers/' + auth.uid).val() === true)",
           ".write": "auth != null && auth.uid === $uid && (auth.token.email === '${ADMIN_EMAIL}' || root.child('dualdrive/approvedUsers/' + auth.uid).val() === true)"
         }
+      },
+      "sharesByRecipient": {
+        "$recipientKey": {
+          ".read": "auth != null && (auth.token.email === '${ADMIN_EMAIL}' || root.child('dualdrive/approvedUsers/' + auth.uid).val() === true)",
+          ".write": "auth != null && (auth.token.email === '${ADMIN_EMAIL}' || root.child('dualdrive/approvedUsers/' + auth.uid).val() === true)"
+        }
+      },
+      "sharesByOwner": {
+        "$uid": {
+          ".read": "auth != null && auth.uid === $uid",
+          ".write": "auth != null && auth.uid === $uid && (auth.token.email === '${ADMIN_EMAIL}' || root.child('dualdrive/approvedUsers/' + auth.uid).val() === true)"
+        }
       }
     }
   }

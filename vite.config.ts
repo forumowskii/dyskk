@@ -14,7 +14,7 @@ function resolveBasePath(): string {
     const withLeading = explicit.startsWith('/') ? explicit : `/${explicit}`;
     return withLeading.endsWith('/') ? withLeading : `${withLeading}/`;
   }
-  return './';
+  return '/';
 }
 
 export default defineConfig(() => {

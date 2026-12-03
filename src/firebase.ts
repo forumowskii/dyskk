@@ -23,7 +23,10 @@ import type {
   DriveAccountConfig,
   DriveFile,
   FirebaseAccessRequest,
+  PublicSharedCollection,
   SavedFolderRecord,
+  SharedCollection,
+  SharedCollectionItem,
   SharedItemRecord,
   WorkspaceSettings,
 } from './types/drive';
@@ -840,6 +843,12 @@ function normalizeAccountsSnapshot(val: unknown): DriveAccountConfig[] {
           item.extraUsedGb > 0
             ? item.extraUsedGb
             : 0,
+        bufferGb:
+          typeof item.bufferGb === 'number' &&
+          Number.isFinite(item.bufferGb) &&
+          item.bufferGb > 0
+            ? item.bufferGb
+            : 0,
         ...(additionalFolders ? { additionalFolders } : {}),
       };
     })
@@ -906,6 +915,12 @@ export async function saveAccountsToRtdb(
         Number.isFinite(acc.extraUsedGb) &&
         acc.extraUsedGb > 0
           ? acc.extraUsedGb
+          : 0,
+      bufferGb:
+        typeof acc.bufferGb === 'number' &&
+        Number.isFinite(acc.bufferGb) &&
+        acc.bufferGb > 0
+          ? acc.bufferGb
           : 0,
       ...(additionalFolders.length > 0 ? { additionalFolders } : {}),
     };
@@ -1612,4 +1627,317 @@ export async function rejectOrRevokeAccessInRtdb(
     });
   }
 }
+
+const SHARE_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export function normalizeShareCode(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+export function formatShareCode(raw: string): string {
+  const clean = normalizeShareCode(raw);
+  if (clean.length === 8) {
+    return `${clean.slice(0, 4)}-${clean.slice(4)}`;
+  }
+  return clean;
+}
+
+export function generateShareCode(): string {
+  const chars: string[] = [];
+  const bytes = new Uint8Array(8);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 8; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  for (let i = 0; i < 8; i += 1) {
+    chars.push(SHARE_CODE_ALPHABET[bytes[i] % SHARE_CODE_ALPHABET.length]);
+  }
+  return `${chars.slice(0, 4).join('')}-${chars.slice(4).join('')}`;
+}
+
+function normalizeSharedCollectionItems(raw: unknown, depth = 0): SharedCollectionItem[] {
+  if (!raw || depth > 10) return [];
+  const rawList = Array.isArray(raw) ? raw : Object.values(raw as Record<string, unknown>);
+  const out: SharedCollectionItem[] = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+    if (!id) continue;
+    const shortcutRaw =
+      obj.shortcutDetails && typeof obj.shortcutDetails === 'object'
+        ? (obj.shortcutDetails as Record<string, unknown>)
+        : null;
+    const children = obj.children
+      ? normalizeSharedCollectionItems(obj.children, depth + 1)
+      : undefined;
+    out.push({
+      id,
+      name: typeof obj.name === 'string' && obj.name ? obj.name : 'Plik',
+      mimeType:
+        typeof obj.mimeType === 'string' && obj.mimeType
+          ? obj.mimeType
+          : 'application/octet-stream',
+      ...(typeof obj.size === 'string' && obj.size ? { size: obj.size } : {}),
+      ...(typeof obj.modifiedTime === 'string' && obj.modifiedTime
+        ? { modifiedTime: obj.modifiedTime }
+        : {}),
+      ...(typeof obj.thumbnailLink === 'string' && obj.thumbnailLink
+        ? { thumbnailLink: obj.thumbnailLink }
+        : {}),
+      ...(typeof obj.webViewLink === 'string' && obj.webViewLink
+        ? { webViewLink: obj.webViewLink }
+        : {}),
+      ...(typeof obj.sourceAccountId === 'string' && obj.sourceAccountId
+        ? { sourceAccountId: obj.sourceAccountId }
+        : {}),
+      ...(typeof obj.sourceAccountName === 'string' && obj.sourceAccountName
+        ? { sourceAccountName: obj.sourceAccountName }
+        : {}),
+      ...(typeof obj.sourceAccountEmail === 'string' && obj.sourceAccountEmail
+        ? { sourceAccountEmail: obj.sourceAccountEmail }
+        : {}),
+      ...(shortcutRaw
+        ? {
+            shortcutDetails: {
+              ...(typeof shortcutRaw.targetId === 'string'
+                ? { targetId: shortcutRaw.targetId }
+                : {}),
+              ...(typeof shortcutRaw.targetMimeType === 'string'
+                ? { targetMimeType: shortcutRaw.targetMimeType }
+                : {}),
+            },
+          }
+        : {}),
+      addedAt:
+        typeof obj.addedAt === 'number' && Number.isFinite(obj.addedAt)
+          ? obj.addedAt
+          : Date.now(),
+      ...(children && children.length > 0 ? { children } : {}),
+    });
+  }
+  return out;
+}
+
+function sanitizeItemsForRtdb(items: SharedCollectionItem[]): Record<string, unknown>[] {
+  return items.map((item) => {
+    const clean: Record<string, unknown> = {
+      id: item.id,
+      name: item.name || 'Plik',
+      mimeType: item.mimeType || 'application/octet-stream',
+      addedAt: item.addedAt || Date.now(),
+    };
+    if (item.size) clean.size = item.size;
+    if (item.modifiedTime) clean.modifiedTime = item.modifiedTime;
+    if (item.thumbnailLink) clean.thumbnailLink = item.thumbnailLink;
+    if (item.webViewLink) clean.webViewLink = item.webViewLink;
+    if (item.sourceAccountId) clean.sourceAccountId = item.sourceAccountId;
+    if (item.sourceAccountName) clean.sourceAccountName = item.sourceAccountName;
+    if (item.sourceAccountEmail) clean.sourceAccountEmail = item.sourceAccountEmail;
+    if (item.shortcutDetails?.targetId || item.shortcutDetails?.targetMimeType) {
+      clean.shortcutDetails = {
+        ...(item.shortcutDetails.targetId ? { targetId: item.shortcutDetails.targetId } : {}),
+        ...(item.shortcutDetails.targetMimeType
+          ? { targetMimeType: item.shortcutDetails.targetMimeType }
+          : {}),
+      };
+    }
+    if (Array.isArray(item.children) && item.children.length > 0) {
+      clean.children = sanitizeItemsForRtdb(item.children);
+    }
+    return clean;
+  });
+}
+
+function sanitizePublicItemsForRtdb(items: SharedCollectionItem[]): Record<string, unknown>[] {
+  return items.map((item) => {
+    const clean: Record<string, unknown> = {
+      id: item.id,
+      name: item.name || 'Plik',
+      mimeType: item.mimeType || 'application/octet-stream',
+      addedAt: item.addedAt || Date.now(),
+    };
+    if (item.size) clean.size = item.size;
+    if (item.modifiedTime) clean.modifiedTime = item.modifiedTime;
+    if (item.thumbnailLink) clean.thumbnailLink = item.thumbnailLink;
+    if (item.shortcutDetails?.targetId || item.shortcutDetails?.targetMimeType) {
+      clean.shortcutDetails = {
+        ...(item.shortcutDetails.targetId ? { targetId: item.shortcutDetails.targetId } : {}),
+        ...(item.shortcutDetails.targetMimeType
+          ? { targetMimeType: item.shortcutDetails.targetMimeType }
+          : {}),
+      };
+    }
+    if (Array.isArray(item.children) && item.children.length > 0) {
+      clean.children = sanitizePublicItemsForRtdb(item.children);
+    }
+    return clean;
+  });
+}
+
+export function subscribeSharedCollectionsFromRtdb(
+  databaseUrl: string,
+  uid: string,
+  onData: (collections: SharedCollection[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  try {
+    const { db } = getRealtimeDb(databaseUrl);
+    const colRef = ref(db, `dualdrive/users/${uid}/sharedCollections`);
+    return onValue(
+      colRef,
+      (snapshot) => {
+        const val = snapshot.val();
+        if (!val || typeof val !== 'object') {
+          onData([]);
+          return;
+        }
+        const list = Object.values(val as Record<string, unknown>)
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item): SharedCollection => ({
+            id: typeof item.id === 'string' ? item.id : '',
+            code: typeof item.code === 'string' ? formatShareCode(item.code) : '',
+            name: typeof item.name === 'string' ? item.name : 'Folder udostępniony',
+            ...(typeof item.description === 'string' && item.description
+              ? { description: item.description }
+              : {}),
+            ownerUid: typeof item.ownerUid === 'string' && item.ownerUid ? item.ownerUid : uid,
+            createdAt:
+              typeof item.createdAt === 'number' && Number.isFinite(item.createdAt)
+                ? item.createdAt
+                : Date.now(),
+            updatedAt:
+              typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt)
+                ? item.updatedAt
+                : Date.now(),
+            items: normalizeSharedCollectionItems(item.items),
+          }))
+          .filter((c) => Boolean(c.id && c.code))
+          .sort((a, b) => b.updatedAt - a.updatedAt);
+        onData(list);
+      },
+      (err) => {
+        if (onError) onError(translateRtdbError(err));
+      }
+    );
+  } catch (err) {
+    if (onError) onError(translateRtdbError(err));
+    return () => {};
+  }
+}
+
+export async function saveSharedCollectionToRtdb(
+  uid: string,
+  collection: SharedCollection,
+  databaseUrl?: string,
+  previousCode?: string
+): Promise<void> {
+  const { db } = getRealtimeDb(databaseUrl);
+  const formattedCode = formatShareCode(collection.code);
+  const normalizedCode = normalizeShareCode(formattedCode);
+  const payload = {
+    id: collection.id,
+    code: formattedCode,
+    name: collection.name.trim() || 'Folder udostępniony',
+    ...(collection.description?.trim() ? { description: collection.description.trim() } : {}),
+    ownerUid: uid,
+    createdAt: collection.createdAt || Date.now(),
+    updatedAt: collection.updatedAt || Date.now(),
+    items: sanitizeItemsForRtdb(collection.items || []),
+  };
+
+  await set(ref(db, `dualdrive/users/${uid}/sharedCollections/${collection.id}`), payload);
+
+  // Best-effort public share index in RTDB for browser-only static deployments
+  if (normalizedCode) {
+    await set(ref(db, `dualdrive/publicShares/${normalizedCode}`), {
+      id: payload.id,
+      code: payload.code,
+      name: payload.name,
+      ...(payload.description ? { description: payload.description } : {}),
+      ownerUid: uid,
+      createdAt: payload.createdAt,
+      updatedAt: payload.updatedAt,
+      items: sanitizePublicItemsForRtdb(collection.items || []),
+    }).catch(() => {});
+  }
+  const prevNorm = previousCode ? normalizeShareCode(previousCode) : '';
+  if (prevNorm && prevNorm !== normalizedCode) {
+    await remove(ref(db, `dualdrive/publicShares/${prevNorm}`)).catch(() => {});
+  }
+}
+
+export async function removeSharedCollectionFromRtdb(
+  uid: string,
+  collectionId: string,
+  code?: string,
+  databaseUrl?: string
+): Promise<void> {
+  const { db } = getRealtimeDb(databaseUrl);
+  await remove(ref(db, `dualdrive/users/${uid}/sharedCollections/${collectionId}`));
+  const norm = code ? normalizeShareCode(code) : '';
+  if (norm) {
+    await remove(ref(db, `dualdrive/publicShares/${norm}`)).catch(() => {});
+  }
+}
+
+export async function fetchPublicSharedCollectionFromRtdb(
+  rawCode: string,
+  databaseUrl?: string
+): Promise<PublicSharedCollection | null> {
+  const norm = normalizeShareCode(rawCode);
+  if (!norm) return null;
+  try {
+    const { db } = getRealtimeDb(databaseUrl);
+    const snap = await get(ref(db, `dualdrive/publicShares/${norm}`));
+    if (!snap.exists() || typeof snap.val() !== 'object' || !snap.val()) {
+      return null;
+    }
+    const raw = snap.val() as Record<string, unknown>;
+    return {
+      id: typeof raw.id === 'string' ? raw.id : norm,
+      code: typeof raw.code === 'string' ? formatShareCode(raw.code) : formatShareCode(norm),
+      name: typeof raw.name === 'string' ? raw.name : 'Udostępniony folder',
+      ...(typeof raw.description === 'string' && raw.description
+        ? { description: raw.description }
+        : {}),
+      createdAt:
+        typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt)
+          ? raw.createdAt
+          : Date.now(),
+      updatedAt:
+        typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)
+          ? raw.updatedAt
+          : Date.now(),
+      items: normalizeSharedCollectionItems(raw.items),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function syncSharedCollectionsToServer(
+  collections: SharedCollection[],
+  accountTokens: Record<string, string>
+): Promise<void> {
+  if (isBrowserOnlyDriveMode()) return;
+  try {
+    const defaultToken = getDefaultDriveOAuthToken()?.accessToken || '';
+    await authorizedFetch('/api/shared-collections/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        collections,
+        accountTokens,
+        defaultDriveToken: defaultToken || undefined,
+      }),
+    });
+  } catch {
+    // Non-fatal in browser-only fallback
+  }
+}
+
 

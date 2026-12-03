@@ -2,9 +2,15 @@ import { useEffect, useMemo, useState } from 'react';
 import { FolderOpen, HardDrive, Loader2, Upload, X } from 'lucide-react';
 import type { AccountStorageInfo, DriveAccountConfig } from '../types/drive';
 import { formatBytes } from '../utils/formatters';
+import {
+  extractUploadBatchFromFiles,
+  getUploadBatchSummaryLabel,
+  type ExtractedUploadBatch,
+} from '../utils/folderUpload';
 
 interface UploadTargetModalProps {
   files: File[];
+  uploadBatch?: ExtractedUploadBatch;
   accounts: DriveAccountConfig[];
   storageMap: Record<string, AccountStorageInfo>;
   currentFolderTarget?: {
@@ -20,6 +26,7 @@ interface UploadTargetModalProps {
 
 export function UploadTargetModal({
   files,
+  uploadBatch,
   accounts,
   storageMap,
   currentFolderTarget,
@@ -32,10 +39,12 @@ export function UploadTargetModal({
     [accounts]
   );
 
-  const totalUploadBytes = useMemo(
-    () => files.reduce((sum, f) => sum + (f.size || 0), 0),
-    [files]
+  const effectiveBatch = useMemo(
+    () => uploadBatch || extractUploadBatchFromFiles(files),
+    [uploadBatch, files]
   );
+
+  const totalUploadBytes = effectiveBatch.totalBytes;
 
   const [selectedChoice, setSelectedChoice] = useState<string>(() => {
     if (currentFolderTarget?.folderId) {
@@ -83,7 +92,7 @@ export function UploadTargetModal({
       const accId = selectedChoice.slice('acc:'.length);
       const acc = validAccounts.find((a) => a.id === accId);
       if (acc) {
-        onConfirm(acc.folderId, acc.name, acc.id);
+        onConfirm(acc.folderId, acc.email || acc.name, acc.id);
       }
     }
   };
@@ -111,10 +120,10 @@ export function UploadTargetModal({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4 p-5">
-          {/* Files summary */}
+          {/* Files / folder summary */}
           <div className="flex items-center justify-between rounded-xl border border-[#E1E3E1] bg-[#F8FAFD] px-3.5 py-2.5 text-xs">
             <span className="truncate font-medium text-[#1F1F1F]">
-              {files.length === 1 ? files[0].name : `${files.length} plików do wysłania`}
+              {getUploadBatchSummaryLabel(effectiveBatch)}
             </span>
             <span className="ml-3 font-mono tabular-nums text-[#444746] shrink-0">
               {formatBytes(totalUploadBytes)}
@@ -164,9 +173,14 @@ export function UploadTargetModal({
                   info?.limitBytes ?? Math.round((acc.quotaLimitGb || 15) * 1024 * 1024 * 1024);
                 const usedBytes =
                   info?.usedBytes ?? Math.round((acc.extraUsedGb || 0) * 1024 * 1024 * 1024);
-                const freeBytes = info?.freeBytes ?? Math.max(0, limitBytes - usedBytes);
+                const bufferBytes =
+                  info?.bufferBytes ?? Math.round((acc.bufferGb || 0) * 1024 * 1024 * 1024);
+                const freeBytes =
+                  info?.freeBytes ?? Math.max(0, limitBytes - usedBytes - bufferBytes);
                 const pct =
-                  limitBytes > 0 ? Math.min(100, Math.round((usedBytes / limitBytes) * 100)) : 0;
+                  limitBytes > 0
+                    ? Math.min(100, Math.round(((usedBytes + bufferBytes) / limitBytes) * 100))
+                    : 0;
                 const notEnoughSpace = info && !info.loading && totalUploadBytes > freeBytes;
                 const readOnlyHint = info && !info.loading && info.canUpload === false && !info.error;
                 const isSelected = selectedChoice === `acc:${acc.id}`;
@@ -245,6 +259,7 @@ export function UploadTargetModal({
                     <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#444746]">
                       <span className="font-mono tabular-nums">
                         Wykorzystano {formatBytes(usedBytes)} z {formatBytes(limitBytes)}
+                        {bufferBytes > 0 ? ` · Bufor: ${formatBytes(bufferBytes)}` : ''}
                       </span>
                       <div className="flex items-center gap-2">
                         {notEnoughSpace ? (

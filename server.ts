@@ -11,6 +11,7 @@ import os from 'os';
 import path from 'path';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
+import { Zip, ZipPassThrough } from 'fflate';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -865,6 +866,16 @@ async function startServer() {
     res.json({ success: true });
   });
 
+  // Clear HttpOnly session cookie during error / white-screen recovery
+  app.post('/api/auth/reset-cookies', (req: Request, res: Response) => {
+    const expiredParts = [
+      `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax`,
+      `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None; Partitioned`,
+    ];
+    res.setHeader('Set-Cookie', expiredParts);
+    res.json({ reset: true });
+  });
+
   app.get('/api/auth/me', requireAuth, (req: Request, res: Response) => {
     const user = (req as Request & { authUser?: AuthenticatedUser }).authUser;
     res.json({ authenticated: true, user });
@@ -1612,6 +1623,7 @@ async function startServer() {
       additionalFolderIds?: string[];
       quotaLimitGb?: number;
       extraUsedGb?: number;
+      bufferGb?: number;
       oauthToken?: string;
     }
 
@@ -1638,6 +1650,11 @@ async function startServer() {
             ? acc.extraUsedGb
             : 0;
         const extraBytes = Math.round(extraGb * 1024 * 1024 * 1024);
+        const bufferGb =
+          typeof acc.bufferGb === 'number' && Number.isFinite(acc.bufferGb) && acc.bufferGb > 0
+            ? acc.bufferGb
+            : 0;
+        const bufferBytes = Math.round(bufferGb * 1024 * 1024 * 1024);
         const extraFolderIds = Array.isArray(acc.additionalFolderIds)
           ? acc.additionalFolderIds.filter(isValidDriveId)
           : [];
@@ -1654,8 +1671,9 @@ async function startServer() {
             folderId: acc.folderId,
             folderBytes: stats.totalBytes,
             usedBytes: totalUsed,
+            bufferBytes,
             limitBytes,
-            freeBytes: Math.max(0, limitBytes - totalUsed),
+            freeBytes: Math.max(0, limitBytes - totalUsed - bufferBytes),
             fileCount: stats.fileCount,
             folderCount: stats.folderCount,
             canUpload: stats.canUpload,
@@ -1667,8 +1685,9 @@ async function startServer() {
             folderId: acc.folderId,
             folderBytes: 0,
             usedBytes: extraBytes,
+            bufferBytes,
             limitBytes,
-            freeBytes: Math.max(0, limitBytes - extraBytes),
+            freeBytes: Math.max(0, limitBytes - extraBytes - bufferBytes),
             fileCount: 0,
             folderCount: 0,
             canUpload: true,
@@ -1744,7 +1763,12 @@ async function startServer() {
       res.status(201).json({ file: createRes.data });
     } catch (err) {
       const parsed = extractDriveErrorMessage(err);
-      res.status(parsed.status).json({ error: parsed.message });
+      const isAuthOrQuotaErr =
+        parsed.status === 401 || isQuotaErrorMessage(parsed.message);
+      res.status(parsed.status).json({
+        error: parsed.message,
+        ...(isAuthOrQuotaErr ? { code: 'DRIVE_OAUTH_REQUIRED' } : {}),
+      });
     }
   });
 
@@ -1921,45 +1945,60 @@ async function startServer() {
     const fileId = typeof req.body?.fileId === 'string' ? req.body.fileId.trim() : '';
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const role = req.body?.role === 'writer' ? 'writer' : 'reader';
+    const shareType = req.body?.shareType === 'anyone' ? 'anyone' : 'user';
+    const sourceOAuthToken = sanitizeOAuthToken(req.body?.sourceOAuthToken);
 
     if (!isValidDriveId(fileId) || fileId === 'root') {
       res.status(400).json({ error: 'Nieprawidłowe ID elementu.' });
       return;
     }
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    if (shareType === 'user' && (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
       res.status(400).json({ error: 'Podaj prawidłowy adres e-mail odbiorcy.' });
       return;
     }
 
-    const serviceDrive = getDriveFromReq(req);
-    const { drive: writeDrive, oauthToken } = getWriteDriveForReq(req);
-    const grantPerm = (d: drive_v3.Drive) =>
-      d.permissions.create({
-        fileId,
-        sendNotificationEmail: false,
-        supportsAllDrives: true,
-        requestBody: {
-          type: 'user',
-          role,
-          emailAddress: email,
-        },
+    const candidates = getDriveCandidatesForReq(req, sourceOAuthToken);
+    try {
+      const { result } = await runDriveReadWithFallback(candidates, async ({ drive }) => {
+        const permBody: drive_v3.Schema$Permission =
+          shareType === 'anyone'
+            ? { type: 'anyone', role }
+            : { type: 'user', role, emailAddress: email };
+
+        await drive.permissions.create({
+          fileId,
+          ...(shareType === 'user' ? { sendNotificationEmail: false } : {}),
+          supportsAllDrives: true,
+          requestBody: permBody,
+        });
+
+        const metaRes = await drive.files
+          .get({
+            fileId,
+            fields: 'id, webViewLink',
+            supportsAllDrives: true,
+          })
+          .catch(() => null);
+        return { webViewLink: metaRes?.data?.webViewLink || null };
       });
 
-    try {
-      try {
-        await grantPerm(writeDrive);
-      } catch (err) {
-        if (oauthToken && serviceDrive) {
-          await grantPerm(serviceDrive);
-        } else {
-          throw err;
-        }
-      }
-      res.json({ driveShared: true });
+      res.json({ driveShared: true, webViewLink: result.webViewLink });
     } catch (err) {
       const parsed = extractDriveErrorMessage(err);
-      // Still return 200 so Firebase RTDB app-level sharing completes cleanly
-      res.json({ driveShared: false, reason: parsed.message });
+      if (shareType === 'anyone') {
+        res.status(parsed.status).json({
+          error: parsed.message,
+          driveShared: false,
+          ...(parsed.status === 401 ? { code: 'DRIVE_OAUTH_REQUIRED' } : {}),
+        });
+        return;
+      }
+      // Still return 200 with clear reason so Firebase RTDB app-level sharing can report exact status
+      res.json({
+        driveShared: false,
+        reason: parsed.message,
+        ...(parsed.status === 401 ? { code: 'DRIVE_OAUTH_REQUIRED' } : {}),
+      });
     }
   });
 
@@ -1989,6 +2028,8 @@ async function startServer() {
   app.post('/api/drive/upload/init', requireDrive, async (req: Request, res: Response) => {
     const parentId = typeof req.body?.parentId === 'string' ? req.body.parentId.trim() : '';
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const overwriteFileId =
+      typeof req.body?.overwriteFileId === 'string' ? req.body.overwriteFileId.trim() : '';
     const mimeType =
       typeof req.body?.mimeType === 'string' && req.body.mimeType.trim()
         ? req.body.mimeType.trim()
@@ -2000,6 +2041,10 @@ async function startServer() {
 
     if (!isValidDriveId(parentId)) {
       res.status(400).json({ error: 'Wymagane jest prawidłowe ID folderu docelowego.' });
+      return;
+    }
+    if (overwriteFileId && (!isValidDriveId(overwriteFileId) || overwriteFileId === 'root')) {
+      res.status(400).json({ error: 'Nieprawidłowe ID nadpisywanego pliku.' });
       return;
     }
     if (!name || name.length > 255) {
@@ -2028,22 +2073,29 @@ async function startServer() {
           'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), thumbnailLink, capabilities(canEdit, canRename, canTrash, canDelete)',
       });
 
-      const initResp = await fetch(
-        `https://www.googleapis.com/upload/drive/v3/files?${initParams.toString()}`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json; charset=UTF-8',
-            'X-Upload-Content-Type': mimeType,
-            ...(totalSize > 0 ? { 'X-Upload-Content-Length': String(totalSize) } : {}),
-          },
-          body: JSON.stringify({
-            name,
-            parents: [parentId],
-          }),
-        }
-      );
+      const targetInitUrl = overwriteFileId
+        ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(
+            overwriteFileId
+          )}?${initParams.toString()}`
+        : `https://www.googleapis.com/upload/drive/v3/files?${initParams.toString()}`;
+
+      const initResp = await fetch(targetInitUrl, {
+        method: overwriteFileId ? 'PATCH' : 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Type': mimeType,
+          ...(totalSize > 0 ? { 'X-Upload-Content-Length': String(totalSize) } : {}),
+        },
+        body: JSON.stringify(
+          overwriteFileId
+            ? { name, mimeType }
+            : {
+                name,
+                parents: [parentId],
+              }
+        ),
+      });
 
       if (!initResp.ok) {
         const errText = await initResp.text();
@@ -2219,9 +2271,21 @@ async function startServer() {
       const parentId =
         (typeof req.query.parentId === 'string' ? req.query.parentId.trim() : '') ||
         (typeof req.body?.parentId === 'string' ? req.body.parentId.trim() : '');
+      const overwriteFileId =
+        (typeof req.query.overwriteFileId === 'string'
+          ? req.query.overwriteFileId.trim()
+          : '') ||
+        (typeof req.body?.overwriteFileId === 'string' ? req.body.overwriteFileId.trim() : '');
+      const customName =
+        (typeof req.query.name === 'string' ? req.query.name.trim() : '') ||
+        (typeof req.body?.name === 'string' ? req.body.name.trim() : '');
 
       if (!isValidDriveId(parentId)) {
         res.status(400).json({ error: 'Wymagane jest prawidłowe ID folderu docelowego.' });
+        return;
+      }
+      if (overwriteFileId && (!isValidDriveId(overwriteFileId) || overwriteFileId === 'root')) {
+        res.status(400).json({ error: 'Nieprawidłowe ID nadpisywanego pliku.' });
         return;
       }
 
@@ -2230,22 +2294,37 @@ async function startServer() {
         return;
       }
 
+      const targetName = customName || req.file.originalname;
       const { drive: writeDrive } = getWriteDriveForReq(req);
       try {
         const stream = Readable.from([req.file.buffer]);
-        const createRes = await writeDrive.files.create({
-          requestBody: {
-            name: req.file.originalname,
-            parents: [parentId],
-          },
-          media: {
-            mimeType: req.file.mimetype || 'application/octet-stream',
-            body: stream,
-          },
-          fields:
-            'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), thumbnailLink, capabilities(canEdit, canRename, canTrash, canDelete)',
-          supportsAllDrives: true,
-        });
+        const createRes = overwriteFileId
+          ? await writeDrive.files.update({
+              fileId: overwriteFileId,
+              requestBody: {
+                name: targetName,
+              },
+              media: {
+                mimeType: req.file.mimetype || 'application/octet-stream',
+                body: stream,
+              },
+              fields:
+                'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), thumbnailLink, capabilities(canEdit, canRename, canTrash, canDelete)',
+              supportsAllDrives: true,
+            })
+          : await writeDrive.files.create({
+              requestBody: {
+                name: targetName,
+                parents: [parentId],
+              },
+              media: {
+                mimeType: req.file.mimetype || 'application/octet-stream',
+                body: stream,
+              },
+              fields:
+                'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), thumbnailLink, capabilities(canEdit, canRename, canTrash, canDelete)',
+              supportsAllDrives: true,
+            });
 
         cacheFileMetaList([createRes.data]);
         res.status(201).json({ file: createRes.data });
@@ -2260,7 +2339,7 @@ async function startServer() {
     });
   });
 
-  // Cross-Account Streaming Transfer (Copy or Move) without saving temp files to disk
+  // Transfer (Copy or Move) — supports same-account fast move (files & folders) and cross-account streaming + source cleanup
   app.post('/api/drive/transfer', requireDrive, async (req: Request, res: Response) => {
     const fileId = typeof req.body?.fileId === 'string' ? req.body.fileId.trim() : '';
     const targetParentId =
@@ -2268,6 +2347,8 @@ async function startServer() {
     const sourceParentId =
       typeof req.body?.sourceParentId === 'string' ? req.body.sourceParentId.trim() : '';
     const mode = req.body?.mode === 'move' ? 'move' : 'copy';
+    const sameAccountHint = Boolean(req.body?.sameAccount);
+    const sourceOAuthToken = sanitizeOAuthToken(req.body?.sourceOAuthToken);
 
     if (!isValidDriveId(fileId) || fileId === 'root') {
       res.status(400).json({ error: 'Nieprawidłowe ID pliku źródłowego.' });
@@ -2277,54 +2358,69 @@ async function startServer() {
       res.status(400).json({ error: 'Nieprawidłowe ID folderu docelowego.' });
       return;
     }
+    if (fileId === targetParentId) {
+      res.status(400).json({ error: 'Nie można przenieść folderu do samego siebie.' });
+      return;
+    }
 
     const serviceDrive = getDriveFromReq(req);
-    const { drive: targetDrive, oauthToken } = getWriteDriveForReq(req);
-    try {
-      let meta;
-      let readDrive = targetDrive;
-      try {
-        const metaRes = await targetDrive.files.get({
-          fileId,
-          fields: 'id, name, mimeType, size, parents',
-          supportsAllDrives: true,
-        });
-        meta = metaRes.data;
-      } catch (primaryReadErr) {
-        if (oauthToken && serviceDrive) {
-          const metaRes = await serviceDrive.files.get({
-            fileId,
-            fields: 'id, name, mimeType, size, parents',
+    const { drive: targetDrive, oauthToken: targetOAuthToken } = getWriteDriveForReq(req);
+    const sourceCandidates = getDriveCandidatesForReq(req, sourceOAuthToken);
+    const targetCandidates = getDriveCandidatesForReq(req);
+
+    const trashOrUnlinkSource = async (
+      itemId: string,
+      preferredParentId: string | undefined,
+      primaryDrive: drive_v3.Drive
+    ): Promise<'trashed' | 'unlinked' | 'copy_only_permission_denied'> => {
+      const candidateDrives: drive_v3.Drive[] = [primaryDrive];
+      if (targetDrive && !candidateDrives.includes(targetDrive)) candidateDrives.push(targetDrive);
+      if (serviceDrive && !candidateDrives.includes(serviceDrive)) candidateDrives.push(serviceDrive);
+
+      for (const d of candidateDrives) {
+        try {
+          await d.files.update({
+            fileId: itemId,
+            requestBody: { trashed: true },
             supportsAllDrives: true,
           });
-          meta = metaRes.data;
-          readDrive = serviceDrive;
-        } else {
-          throw primaryReadErr;
+          return 'trashed';
+        } catch {
+          // Try removeParents or next drive
         }
       }
 
-      if (!meta.name || !meta.mimeType) {
-        res.status(404).json({ error: 'Nie udało się odczytać metadanych pliku źródłowego.' });
-        return;
+      if (preferredParentId && isValidDriveId(preferredParentId) && preferredParentId !== 'root') {
+        for (const d of candidateDrives) {
+          try {
+            await d.files.update({
+              fileId: itemId,
+              removeParents: preferredParentId,
+              supportsAllDrives: true,
+            });
+            return 'unlinked';
+          } catch {
+            // Try next drive
+          }
+        }
       }
 
-      if (meta.mimeType === FOLDER_MIME) {
-        res.status(400).json({
-          error:
-            'Bezpośredni transfer całych folderów nie jest obsługiwany. Otwórz folder i prześlij pliki.',
-        });
-        return;
-      }
+      return 'copy_only_permission_denied';
+    };
 
-      let uploadName = meta.name;
-      let uploadMimeType = meta.mimeType;
+    const transferSingleFileStream = async (
+      srcMeta: { id: string; name: string; mimeType: string; parents?: string[] | null },
+      destParentId: string,
+      readDrive: drive_v3.Drive
+    ) => {
+      let uploadName = srcMeta.name;
+      let uploadMimeType = srcMeta.mimeType;
       let sourceStream: Readable;
 
-      const exportSpec = GOOGLE_EXPORT_MAP[meta.mimeType];
+      const exportSpec = GOOGLE_EXPORT_MAP[srcMeta.mimeType];
       if (exportSpec) {
         const exportRes = await readDrive.files.export(
-          { fileId, mimeType: exportSpec.mimeType },
+          { fileId: srcMeta.id, mimeType: exportSpec.mimeType },
           { responseType: 'stream' }
         );
         sourceStream = exportRes.data as unknown as Readable;
@@ -2332,14 +2428,13 @@ async function startServer() {
         if (!uploadName.toLowerCase().endsWith(exportSpec.extension)) {
           uploadName = `${uploadName}${exportSpec.extension}`;
         }
-      } else if (meta.mimeType.startsWith('application/vnd.google-apps.')) {
-        res.status(400).json({
-          error: `Typ Google Workspace (${meta.mimeType}) nie może być przesłany bezpośrednio między kontami.`,
-        });
-        return;
+      } else if (srcMeta.mimeType.startsWith('application/vnd.google-apps.')) {
+        throw new Error(
+          `Typ Google Workspace (${srcMeta.mimeType}) nie może być przesłany bezpośrednio między kontami.`
+        );
       } else {
         const downloadRes = await readDrive.files.get(
-          { fileId, alt: 'media', supportsAllDrives: true },
+          { fileId: srcMeta.id, alt: 'media', supportsAllDrives: true },
           { responseType: 'stream' }
         );
         sourceStream = downloadRes.data as unknown as Readable;
@@ -2348,7 +2443,7 @@ async function startServer() {
       const createdRes = await targetDrive.files.create({
         requestBody: {
           name: uploadName,
-          parents: [targetParentId],
+          parents: [destParentId],
         },
         media: {
           mimeType: uploadMimeType,
@@ -2359,40 +2454,178 @@ async function startServer() {
         supportsAllDrives: true,
       });
 
-      let moveStatus: 'copied' | 'trashed' | 'unlinked' | 'copy_only_permission_denied' = 'copied';
+      cacheFileMetaList([createdRes.data]);
+      return createdRes.data;
+    };
 
-      if (mode === 'move') {
-        try {
-          await readDrive.files.update({
-            fileId,
-            requestBody: { trashed: true },
-            supportsAllDrives: true,
-          });
-          moveStatus = 'trashed';
-        } catch (trashErr) {
-          const parsedTrash = extractDriveErrorMessage(trashErr);
-          const parentToRemove = isValidDriveId(sourceParentId)
-            ? sourceParentId
-            : meta.parents?.[0];
-          if (parsedTrash.status === 403 && parentToRemove && isValidDriveId(parentToRemove)) {
-            try {
-              await readDrive.files.update({
-                fileId,
-                removeParents: parentToRemove,
-                supportsAllDrives: true,
-              });
-              moveStatus = 'unlinked';
-            } catch {
-              moveStatus = 'copy_only_permission_denied';
-            }
+    const transferFolderRecursive = async (
+      srcFolderId: string,
+      srcFolderName: string,
+      destParentId: string,
+      readDrive: drive_v3.Drive,
+      depth = 0
+    ): Promise<{ createdFolder: drive_v3.Schema$File; hadPartialError: boolean }> => {
+      if (depth > 12) {
+        throw new Error('Przekroczono maksymalną głębokość zagnieżdżenia folderów (12).');
+      }
+
+      const newFolderRes = await targetDrive.files.create({
+        requestBody: {
+          name: srcFolderName,
+          mimeType: FOLDER_MIME,
+          parents: [destParentId],
+        },
+        fields:
+          'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren)',
+        supportsAllDrives: true,
+      });
+      const createdFolder = newFolderRes.data;
+      const newFolderId = createdFolder.id;
+      if (!newFolderId) {
+        throw new Error('Nie udało się utworzyć folderu docelowego.');
+      }
+
+      let pageToken: string | undefined;
+      let hadPartialError = false;
+      do {
+        const listRes = await listDriveFilesPage(
+          readDrive,
+          `'${srcFolderId}' in parents and trashed = false`,
+          'nextPageToken, files(id, name, mimeType, size, parents)',
+          pageToken,
+          1000
+        );
+        for (const child of listRes.data.files || []) {
+          if (!child.id || !child.name || !child.mimeType) continue;
+          if (child.mimeType === FOLDER_MIME) {
+            const sub = await transferFolderRecursive(
+              child.id,
+              child.name,
+              newFolderId,
+              readDrive,
+              depth + 1
+            );
+            if (sub.hadPartialError) hadPartialError = true;
           } else {
-            moveStatus = 'copy_only_permission_denied';
+            try {
+              await transferSingleFileStream(
+                { id: child.id, name: child.name, mimeType: child.mimeType, parents: child.parents },
+                newFolderId,
+                readDrive
+              );
+            } catch {
+              hadPartialError = true;
+            }
           }
+        }
+        pageToken = listRes.data.nextPageToken || undefined;
+      } while (pageToken);
+
+      return { createdFolder, hadPartialError };
+    };
+
+    try {
+      const mergedCandidates: DriveCandidate[] = [...sourceCandidates];
+      for (const tc of targetCandidates) {
+        if (!mergedCandidates.some((c) => c.oauthToken === tc.oauthToken)) {
+          mergedCandidates.push(tc);
         }
       }
 
+      const { result: metaRes, candidate: readCandidate } = await runDriveReadWithFallback(
+        mergedCandidates,
+        ({ drive }) =>
+          drive.files.get({
+            fileId,
+            fields: 'id, name, mimeType, size, parents, driveId',
+            supportsAllDrives: true,
+          })
+      );
+
+      const meta = metaRes.data;
+      const readDrive = readCandidate.drive;
+
+      if (!meta.name || !meta.mimeType) {
+        res.status(404).json({ error: 'Nie udało się odczytać metadanych elementu źródłowego.' });
+        return;
+      }
+
+      const effectiveSourceParent =
+        (isValidDriveId(sourceParentId) && sourceParentId !== 'root' ? sourceParentId : '') ||
+        meta.parents?.[0] ||
+        '';
+
+      // Same-account / fast in-place Move (works for BOTH files AND folders)
+      const tokensMatch =
+        sameAccountHint ||
+        (Boolean(sourceOAuthToken) && Boolean(targetOAuthToken) && sourceOAuthToken === targetOAuthToken) ||
+        (!sourceOAuthToken && !targetOAuthToken);
+
+      if (mode === 'move' && tokensMatch) {
+        if (meta.parents?.includes(targetParentId)) {
+          res.status(200).json({
+            file: meta,
+            mode,
+            moveStatus: 'unlinked',
+          });
+          return;
+        }
+        try {
+          const movedRes = await targetDrive.files.update({
+            fileId,
+            addParents: targetParentId,
+            ...(effectiveSourceParent ? { removeParents: effectiveSourceParent } : {}),
+            fields:
+              'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), thumbnailLink, capabilities(canEdit, canRename, canTrash, canDelete)',
+            supportsAllDrives: true,
+          });
+          cacheFileMetaList([movedRes.data]);
+          res.status(200).json({
+            file: movedRes.data,
+            mode,
+            moveStatus: 'unlinked',
+          });
+          return;
+        } catch {
+          // Cross-drive or permission mismatch: fall back to streaming copy + delete/unlink source
+        }
+      }
+
+      if (meta.mimeType === FOLDER_MIME) {
+        const { createdFolder, hadPartialError } = await transferFolderRecursive(
+          fileId,
+          meta.name,
+          targetParentId,
+          readDrive
+        );
+        let moveStatus: 'copied' | 'trashed' | 'unlinked' | 'copy_only_permission_denied' =
+          'copied';
+        if (mode === 'move') {
+          moveStatus = hadPartialError
+            ? 'copy_only_permission_denied'
+            : await trashOrUnlinkSource(fileId, effectiveSourceParent, readDrive);
+        }
+        res.status(201).json({
+          file: createdFolder,
+          mode,
+          moveStatus,
+        });
+        return;
+      }
+
+      const createdFile = await transferSingleFileStream(
+        { id: fileId, name: meta.name, mimeType: meta.mimeType, parents: meta.parents },
+        targetParentId,
+        readDrive
+      );
+
+      let moveStatus: 'copied' | 'trashed' | 'unlinked' | 'copy_only_permission_denied' = 'copied';
+      if (mode === 'move') {
+        moveStatus = await trashOrUnlinkSource(fileId, effectiveSourceParent, readDrive);
+      }
+
       res.status(201).json({
-        file: createdRes.data,
+        file: createdFile,
         mode,
         moveStatus,
       });
@@ -2494,13 +2727,32 @@ async function startServer() {
           const token = oauthToken || (saAuth ? await getCachedGoogleAccessToken(saAuth) : null);
           let targetMime = rawMime;
           const lowerFileName = fileName.toLowerCase();
-          if (
-            (!targetMime || targetMime === 'application/octet-stream') &&
-            (lowerFileName.endsWith('.heic') ||
+          if (!targetMime || targetMime === 'application/octet-stream') {
+            if (
+              lowerFileName.endsWith('.heic') ||
               lowerFileName.endsWith('.heif') ||
-              lowerFileName.endsWith('.hif'))
-          ) {
-            targetMime = lowerFileName.endsWith('.heif') ? 'image/heif' : 'image/heic';
+              lowerFileName.endsWith('.hif')
+            ) {
+              targetMime = lowerFileName.endsWith('.heif') ? 'image/heif' : 'image/heic';
+            } else if (lowerFileName.endsWith('.mp3')) {
+              targetMime = 'audio/mpeg';
+            } else if (lowerFileName.endsWith('.wav')) {
+              targetMime = 'audio/wav';
+            } else if (lowerFileName.endsWith('.m4a') || lowerFileName.endsWith('.alac')) {
+              targetMime = 'audio/mp4';
+            } else if (lowerFileName.endsWith('.aac')) {
+              targetMime = 'audio/aac';
+            } else if (lowerFileName.endsWith('.ogg') || lowerFileName.endsWith('.oga')) {
+              targetMime = 'audio/ogg';
+            } else if (lowerFileName.endsWith('.opus')) {
+              targetMime = 'audio/opus';
+            } else if (lowerFileName.endsWith('.flac')) {
+              targetMime = 'audio/flac';
+            } else if (lowerFileName.endsWith('.weba')) {
+              targetMime = 'audio/webm';
+            } else if (lowerFileName.endsWith('.aiff') || lowerFileName.endsWith('.aif')) {
+              targetMime = 'audio/aiff';
+            }
           }
           let stream: Readable;
           let contentLengthHeader: string | null =
@@ -2642,6 +2894,1219 @@ async function startServer() {
     }
   });
 
+  // Compute recursive folder tree snapshot for Shared Collections & ZIP export
+  interface ServerSharedItem {
+    id: string;
+    name: string;
+    mimeType: string;
+    size?: string;
+    modifiedTime?: string;
+    thumbnailLink?: string;
+    webViewLink?: string;
+    sourceAccountId?: string;
+    shortcutDetails?: {
+      targetId?: string;
+      targetMimeType?: string;
+    };
+    addedAt: number;
+    children?: ServerSharedItem[];
+  }
+
+  interface ServerSharedCollection {
+    id: string;
+    code: string;
+    name: string;
+    description?: string;
+    ownerUid: string;
+    createdAt: number;
+    updatedAt: number;
+    items: ServerSharedItem[];
+  }
+
+  const SHARE_DATA_DIR = path.resolve(__dirname, '.dualdrive-data');
+  const SHARE_DATA_FILE = path.join(SHARE_DATA_DIR, 'shared-collections.json');
+  const sharedCollectionsById = new Map<string, ServerSharedCollection>();
+  const sharedCodeToId = new Map<string, string>();
+  const ownerOAuthTokenMemory = new Map<
+    string,
+    { defaultToken: string | null; byAccountId: Record<string, string>; updatedAt: number }
+  >();
+
+  function normalizeShareCodeServer(raw: string): string {
+    return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  }
+
+  function isValidShareCodeServer(normalized: string): boolean {
+    return /^[A-Z0-9]{4,24}$/.test(normalized);
+  }
+
+  function sanitizeServerSharedItems(raw: unknown, depth = 0): ServerSharedItem[] {
+    if (!Array.isArray(raw) || depth > 10) return [];
+    const result: ServerSharedItem[] = [];
+    for (const entry of raw) {
+      if (!entry || typeof entry !== 'object') continue;
+      const obj = entry as Record<string, unknown>;
+      const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+      if (!isValidDriveId(id) || id === 'root') continue;
+      const name =
+        typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 255) : 'Plik';
+      const mimeType =
+        typeof obj.mimeType === 'string' && obj.mimeType.trim()
+          ? obj.mimeType.trim().slice(0, 200)
+          : 'application/octet-stream';
+      const shortcutRaw =
+        obj.shortcutDetails && typeof obj.shortcutDetails === 'object'
+          ? (obj.shortcutDetails as Record<string, unknown>)
+          : null;
+      const shortcutTargetId =
+        shortcutRaw && typeof shortcutRaw.targetId === 'string' && isValidDriveId(shortcutRaw.targetId)
+          ? shortcutRaw.targetId
+          : undefined;
+      const shortcutTargetMimeType =
+        shortcutRaw && typeof shortcutRaw.targetMimeType === 'string'
+          ? shortcutRaw.targetMimeType
+          : undefined;
+
+      const children = Array.isArray(obj.children)
+        ? sanitizeServerSharedItems(obj.children, depth + 1)
+        : undefined;
+
+      result.push({
+        id,
+        name,
+        mimeType,
+        ...(typeof obj.size === 'string' && obj.size ? { size: obj.size } : {}),
+        ...(typeof obj.modifiedTime === 'string' && obj.modifiedTime
+          ? { modifiedTime: obj.modifiedTime }
+          : {}),
+        ...(typeof obj.thumbnailLink === 'string' && isTrustedGoogleThumbnailUrl(obj.thumbnailLink)
+          ? { thumbnailLink: obj.thumbnailLink }
+          : {}),
+        ...(typeof obj.webViewLink === 'string' && obj.webViewLink.startsWith('https://')
+          ? { webViewLink: obj.webViewLink }
+          : {}),
+        ...(typeof obj.sourceAccountId === 'string' && obj.sourceAccountId
+          ? { sourceAccountId: obj.sourceAccountId.slice(0, 128) }
+          : {}),
+        ...(shortcutTargetId || shortcutTargetMimeType
+          ? {
+              shortcutDetails: {
+                ...(shortcutTargetId ? { targetId: shortcutTargetId } : {}),
+                ...(shortcutTargetMimeType ? { targetMimeType: shortcutTargetMimeType } : {}),
+              },
+            }
+          : {}),
+        addedAt:
+          typeof obj.addedAt === 'number' && Number.isFinite(obj.addedAt) ? obj.addedAt : Date.now(),
+        ...(children && children.length > 0 ? { children } : {}),
+      });
+      if (result.length >= 2500) break;
+    }
+    return result;
+  }
+
+  function rebuildShareCodeIndex() {
+    sharedCodeToId.clear();
+    for (const [id, col] of sharedCollectionsById.entries()) {
+      const norm = normalizeShareCodeServer(col.code);
+      if (isValidShareCodeServer(norm)) {
+        sharedCodeToId.set(norm, id);
+      }
+    }
+  }
+
+  function loadSharedCollectionsFromDisk() {
+    try {
+      if (!fs.existsSync(SHARE_DATA_FILE)) return;
+      const raw = fs.readFileSync(SHARE_DATA_FILE, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return;
+      sharedCollectionsById.clear();
+      for (const row of parsed) {
+        if (!row || typeof row !== 'object') continue;
+        const obj = row as Record<string, unknown>;
+        const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+        const code = typeof obj.code === 'string' ? obj.code.trim().toUpperCase() : '';
+        const ownerUid = typeof obj.ownerUid === 'string' ? obj.ownerUid.trim() : '';
+        const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+        if (!id || !isValidShareCodeServer(normalizeShareCodeServer(code)) || !ownerUid || !name) {
+          continue;
+        }
+        sharedCollectionsById.set(id, {
+          id,
+          code,
+          name: name.slice(0, 180),
+          ...(typeof obj.description === 'string' && obj.description.trim()
+            ? { description: obj.description.trim().slice(0, 500) }
+            : {}),
+          ownerUid,
+          createdAt:
+            typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt)
+              ? obj.createdAt
+              : Date.now(),
+          updatedAt:
+            typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt)
+              ? obj.updatedAt
+              : Date.now(),
+          items: sanitizeServerSharedItems(obj.items),
+        });
+      }
+      rebuildShareCodeIndex();
+    } catch {
+      // Ignore corrupt disk store on boot
+    }
+  }
+
+  function persistSharedCollectionsToDisk() {
+    try {
+      fs.mkdirSync(SHARE_DATA_DIR, { recursive: true });
+      const tmpPath = `${SHARE_DATA_FILE}.tmp`;
+      const list = Array.from(sharedCollectionsById.values());
+      fs.writeFileSync(tmpPath, JSON.stringify(list), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmpPath, SHARE_DATA_FILE);
+    } catch {
+      // Ignore disk write failure
+    }
+  }
+
+  loadSharedCollectionsFromDisk();
+
+  function toPublicSharedItems(items: ServerSharedItem[]): Array<Record<string, unknown>> {
+    return items.map((item) => ({
+      id: item.id,
+      name: item.name,
+      mimeType: item.mimeType,
+      ...(item.size ? { size: item.size } : {}),
+      ...(item.modifiedTime ? { modifiedTime: item.modifiedTime } : {}),
+      ...(item.shortcutDetails ? { shortcutDetails: item.shortcutDetails } : {}),
+      addedAt: item.addedAt,
+      ...(Array.isArray(item.children) ? { children: toPublicSharedItems(item.children) } : {}),
+    }));
+  }
+
+  function toPublicSharedCollection(col: ServerSharedCollection) {
+    return {
+      id: col.id,
+      code: col.code,
+      name: col.name,
+      ...(col.description ? { description: col.description } : {}),
+      createdAt: col.createdAt,
+      updatedAt: col.updatedAt,
+      items: toPublicSharedItems(col.items),
+    };
+  }
+
+  async function crawlFolderTreeItems(
+    drive: drive_v3.Drive,
+    rootFolderId: string,
+    sourceAccountId?: string,
+    depth = 0,
+    budget = { remaining: 1500 },
+    visited = new Set<string>()
+  ): Promise<ServerSharedItem[]> {
+    if (depth > 10 || budget.remaining <= 0 || visited.has(rootFolderId)) {
+      return [];
+    }
+    visited.add(rootFolderId);
+    const items: ServerSharedItem[] = [];
+    let pageToken: string | undefined;
+
+    do {
+      const listRes = await listDriveFilesPage(
+        drive,
+        `'${rootFolderId}' in parents and trashed = false`,
+        'nextPageToken, files(id, name, mimeType, size, modifiedTime, thumbnailLink, webViewLink, shortcutDetails(targetId, targetMimeType))',
+        pageToken,
+        1000
+      );
+      for (const f of listRes.data.files || []) {
+        if (!f.id || !f.mimeType || budget.remaining <= 0) continue;
+        budget.remaining -= 1;
+        const effId =
+          f.mimeType === SHORTCUT_MIME &&
+          f.shortcutDetails?.targetId &&
+          isValidDriveId(f.shortcutDetails.targetId)
+            ? f.shortcutDetails.targetId
+            : f.id;
+        const effMime =
+          f.mimeType === SHORTCUT_MIME && f.shortcutDetails?.targetMimeType
+            ? f.shortcutDetails.targetMimeType
+            : f.mimeType;
+
+        let children: ServerSharedItem[] | undefined;
+        if (effMime === FOLDER_MIME && isValidDriveId(effId)) {
+          children = await crawlFolderTreeItems(
+            drive,
+            effId,
+            sourceAccountId,
+            depth + 1,
+            budget,
+            visited
+          );
+        }
+
+        items.push({
+          id: f.id,
+          name: f.name || 'Plik',
+          mimeType: f.mimeType,
+          ...(f.size ? { size: f.size } : {}),
+          ...(f.modifiedTime ? { modifiedTime: f.modifiedTime } : {}),
+          ...(f.thumbnailLink ? { thumbnailLink: f.thumbnailLink } : {}),
+          ...(f.webViewLink ? { webViewLink: f.webViewLink } : {}),
+          ...(sourceAccountId ? { sourceAccountId } : {}),
+          ...(f.shortcutDetails?.targetId || f.shortcutDetails?.targetMimeType
+            ? {
+                shortcutDetails: {
+                  ...(f.shortcutDetails.targetId ? { targetId: f.shortcutDetails.targetId } : {}),
+                  ...(f.shortcutDetails.targetMimeType
+                    ? { targetMimeType: f.shortcutDetails.targetMimeType }
+                    : {}),
+                },
+              }
+            : {}),
+          addedAt: Date.now(),
+          ...(children ? { children } : {}),
+        });
+      }
+      pageToken = listRes.data.nextPageToken || undefined;
+    } while (pageToken && budget.remaining > 0);
+
+    return items;
+  }
+
+  function sanitizeZipSegment(raw: string): string {
+    const cleaned = raw
+      .replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, '_')
+      .replace(/^\.+/, '')
+      .trim();
+    return cleaned || 'plik';
+  }
+
+  function deduplicateZipPath(rawPath: string, usedPaths: Set<string>): string {
+    const cleanSegments = rawPath
+      .split('/')
+      .filter((seg) => seg && seg !== '.' && seg !== '..')
+      .map(sanitizeZipSegment);
+    let candidate = cleanSegments.join('/') || 'plik';
+    if (!usedPaths.has(candidate.toLowerCase())) {
+      usedPaths.add(candidate.toLowerCase());
+      return candidate;
+    }
+
+    const lastSlash = candidate.lastIndexOf('/');
+    const dir = lastSlash >= 0 ? candidate.slice(0, lastSlash + 1) : '';
+    const file = lastSlash >= 0 ? candidate.slice(lastSlash + 1) : candidate;
+    const dotIdx = file.lastIndexOf('.');
+    const base = dotIdx > 0 ? file.slice(0, dotIdx) : file;
+    const ext = dotIdx > 0 ? file.slice(dotIdx) : '';
+    let counter = 2;
+    while (counter < 10000) {
+      const nextCandidate = `${dir}${base} (${counter})${ext}`;
+      if (!usedPaths.has(nextCandidate.toLowerCase())) {
+        usedPaths.add(nextCandidate.toLowerCase());
+        return nextCandidate;
+      }
+      counter += 1;
+    }
+    usedPaths.add(candidate.toLowerCase());
+    return candidate;
+  }
+
+  async function pipeZipEntriesToResponse(
+    res: Response,
+    zipFileName: string,
+    entries: Array<{ archivePath: string; openStream: () => Promise<Readable> }>,
+    req: Request
+  ) {
+    let clientClosed = false;
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+      }
+    });
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${sanitizeFilenameForHeader(zipFileName)}"`
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+
+    const zip = new Zip((err, data, final) => {
+      if (clientClosed || res.writableEnded) return;
+      if (err) {
+        res.end();
+        return;
+      }
+      if (data && data.length > 0) {
+        res.write(Buffer.from(data));
+      }
+      if (final) {
+        res.end();
+      }
+    });
+
+    const usedPaths = new Set<string>();
+    for (const entry of entries) {
+      if (clientClosed || res.writableEnded) break;
+      const finalPath = deduplicateZipPath(entry.archivePath, usedPaths);
+      let fileStream: Readable | null = null;
+      try {
+        fileStream = await entry.openStream();
+      } catch {
+        continue;
+      }
+
+      await new Promise<void>((resolve) => {
+        const zipEntry = new ZipPassThrough(finalPath);
+        zip.add(zipEntry);
+        let ended = false;
+        const finish = () => {
+          if (ended) return;
+          ended = true;
+          resolve();
+        };
+
+        fileStream!.on('data', (chunk: Buffer | Uint8Array) => {
+          if (clientClosed || res.writableEnded) {
+            fileStream?.destroy();
+            finish();
+            return;
+          }
+          const uint8 =
+            chunk instanceof Uint8Array
+              ? chunk
+              : new Uint8Array(Buffer.from(chunk));
+          zipEntry.push(uint8, false);
+        });
+
+        fileStream!.on('end', () => {
+          zipEntry.push(new Uint8Array(0), true);
+          finish();
+        });
+
+        fileStream!.on('error', () => {
+          zipEntry.push(new Uint8Array(0), true);
+          finish();
+        });
+      });
+    }
+
+    if (!clientClosed && !res.writableEnded) {
+      zip.end();
+    }
+  }
+
+  function extractConfirmParamsFromDriveHtml(html: string): Record<string, string> {
+    const params: Record<string, string> = {};
+    const hiddenRegex =
+      /<input[^>]+type=["']hidden["'][^>]*>/gi;
+    const matches = html.match(hiddenRegex) || [];
+    for (const tag of matches) {
+      const nameMatch = tag.match(/name=["']([^"']+)["']/i);
+      const valMatch = tag.match(/value=["']([^"']*)["']/i);
+      if (nameMatch?.[1] && valMatch?.[1] !== undefined) {
+        params[nameMatch[1]] = valMatch[1];
+      }
+    }
+    return params;
+  }
+
+  async function fetchPublicGoogleDriveMediaStream(
+    fileId: string,
+    mimeType: string,
+    signal?: AbortSignal
+  ): Promise<{ stream: Readable; contentType: string; contentLength: string | null }> {
+    const cleanId = encodeURIComponent(fileId);
+    let url = `https://drive.usercontent.google.com/download?id=${cleanId}&export=download&confirm=t`;
+    if (mimeType === 'application/vnd.google-apps.document') {
+      url = `https://docs.google.com/document/d/${cleanId}/export?format=pdf`;
+    } else if (mimeType === 'application/vnd.google-apps.spreadsheet') {
+      url = `https://docs.google.com/spreadsheets/d/${cleanId}/export?format=xlsx`;
+    } else if (mimeType === 'application/vnd.google-apps.presentation') {
+      url = `https://docs.google.com/presentation/d/${cleanId}/export?format=pdf`;
+    } else if (mimeType === 'application/vnd.google-apps.drawing') {
+      url = `https://docs.google.com/drawings/d/${cleanId}/export/png`;
+    }
+
+    let resp = await fetch(url, { redirect: 'follow', signal });
+    const cType = (resp.headers.get('content-type') || '').toLowerCase();
+
+    if (resp.ok && cType.includes('text/html') && !mimeType.startsWith('text/html')) {
+      const html = await resp.text();
+      const hidden = extractConfirmParamsFromDriveHtml(html);
+      const retryUrl = new URL('https://drive.usercontent.google.com/download');
+      retryUrl.searchParams.set('id', fileId);
+      retryUrl.searchParams.set('export', 'download');
+      retryUrl.searchParams.set('confirm', hidden.confirm || 't');
+      if (hidden.uuid) {
+        retryUrl.searchParams.set('uuid', hidden.uuid);
+      }
+      if (hidden.at) {
+        retryUrl.searchParams.set('at', hidden.at);
+      }
+      resp = await fetch(retryUrl.toString(), { redirect: 'follow', signal });
+      const retryType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (!resp.ok || retryType.includes('text/html') || !resp.body) {
+        throw new Error('Plik nie jest publicznie dostępny w Google Drive.');
+      }
+    } else if (!resp.ok || !resp.body) {
+      const fallbackResp = await fetch(
+        `https://drive.google.com/uc?export=download&id=${cleanId}&confirm=t`,
+        { redirect: 'follow', signal }
+      );
+      const fbType = (fallbackResp.headers.get('content-type') || '').toLowerCase();
+      if (!fallbackResp.ok || !fallbackResp.body || (fbType.includes('text/html') && !mimeType.startsWith('text/html'))) {
+        throw new Error(`Nie udało się pobrać pliku z Dysku Google (HTTP ${fallbackResp.status}).`);
+      }
+      resp = fallbackResp;
+    }
+
+    return {
+      stream: Readable.fromWeb(resp.body as unknown as import('stream/web').ReadableStream),
+      contentType: resp.headers.get('content-type') || mimeType || 'application/octet-stream',
+      contentLength: resp.headers.get('content-length'),
+    };
+  }
+
+  function getCollectionFallbackCandidates(collection: ServerSharedCollection, sourceAccountId?: string) {
+    const candidates: DriveCandidate[] = [];
+    const seen = new Set<string>();
+    const ownerTokens = ownerOAuthTokenMemory.get(collection.ownerUid);
+    if (ownerTokens) {
+      const preferred = sourceAccountId ? ownerTokens.byAccountId[sourceAccountId] : null;
+      if (preferred && !seen.has(preferred)) {
+        seen.add(preferred);
+        candidates.push({ drive: getDriveClientForToken(preferred), oauthToken: preferred });
+      }
+      if (ownerTokens.defaultToken && !seen.has(ownerTokens.defaultToken)) {
+        seen.add(ownerTokens.defaultToken);
+        candidates.push({
+          drive: getDriveClientForToken(ownerTokens.defaultToken),
+          oauthToken: ownerTokens.defaultToken,
+        });
+      }
+      for (const tok of Object.values(ownerTokens.byAccountId)) {
+        if (tok && !seen.has(tok)) {
+          seen.add(tok);
+          candidates.push({ drive: getDriveClientForToken(tok), oauthToken: tok });
+        }
+      }
+    }
+    const { drive: saDrive } = getDriveClient();
+    if (saDrive) {
+      candidates.push({ drive: saDrive, oauthToken: null });
+    }
+    return candidates;
+  }
+
+  async function openSharedItemStream(
+    item: ServerSharedItem,
+    collection: ServerSharedCollection,
+    signal?: AbortSignal
+  ): Promise<{ stream: Readable; contentType: string; contentLength: string | null; exportExt?: string }> {
+    const targetId =
+      item.mimeType === SHORTCUT_MIME &&
+      item.shortcutDetails?.targetId &&
+      isValidDriveId(item.shortcutDetails.targetId)
+        ? item.shortcutDetails.targetId
+        : item.id;
+    const effMime =
+      item.mimeType === SHORTCUT_MIME && item.shortcutDetails?.targetMimeType
+        ? item.shortcutDetails.targetMimeType
+        : item.mimeType;
+
+    // 1) Try public unauthenticated Google Drive download first if not Google Workspace native doc
+    try {
+      const pub = await fetchPublicGoogleDriveMediaStream(targetId, effMime, signal);
+      const exportExt =
+        effMime === 'application/vnd.google-apps.document' ||
+        effMime === 'application/vnd.google-apps.presentation'
+          ? '.pdf'
+          : effMime === 'application/vnd.google-apps.spreadsheet'
+          ? '.xlsx'
+          : effMime === 'application/vnd.google-apps.drawing'
+          ? '.png'
+          : undefined;
+      return { ...pub, exportExt };
+    } catch {
+      // Fall back to Service Account or owner's server-cached OAuth token
+    }
+
+    const candidates = getCollectionFallbackCandidates(collection, item.sourceAccountId);
+    const { auth: saAuth } = getDriveClient();
+    for (const candidate of candidates) {
+      try {
+        const exportSpec = GOOGLE_EXPORT_MAP[effMime];
+        if (exportSpec) {
+          const expRes = await candidate.drive.files.export(
+            { fileId: targetId, mimeType: exportSpec.mimeType },
+            { responseType: 'stream' }
+          );
+          return {
+            stream: expRes.data as unknown as Readable,
+            contentType: exportSpec.mimeType,
+            contentLength: null,
+            exportExt: exportSpec.extension,
+          };
+        }
+        const token =
+          candidate.oauthToken || (saAuth ? await getCachedGoogleAccessToken(saAuth) : null);
+        if (token) {
+          const upstream = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+              targetId
+            )}?alt=media&supportsAllDrives=true`,
+            {
+              headers: { Authorization: `Bearer ${token}` },
+              signal,
+            }
+          );
+          if (upstream.ok && upstream.body) {
+            return {
+              stream: Readable.fromWeb(
+                upstream.body as unknown as import('stream/web').ReadableStream
+              ),
+              contentType: upstream.headers.get('content-type') || effMime || 'application/octet-stream',
+              contentLength: upstream.headers.get('content-length'),
+            };
+          }
+        }
+        const mediaRes = await candidate.drive.files.get(
+          { fileId: targetId, alt: 'media', supportsAllDrives: true },
+          { responseType: 'stream' }
+        );
+        return {
+          stream: mediaRes.data as unknown as Readable,
+          contentType: effMime || 'application/octet-stream',
+          contentLength: item.size || null,
+        };
+      } catch {
+        // Try next candidate
+      }
+    }
+
+    throw new Error('Nie udało się odczytać pliku z Dysku Google.');
+  }
+
+  // Authenticated recursive folder tree crawl for Shared Collection snapshots
+  app.get('/api/drive/folder-tree/:folderId', requireDrive, async (req: Request, res: Response) => {
+    const folderId = req.params.folderId;
+    if (!isValidDriveId(folderId) || folderId === 'root') {
+      res.status(400).json({ error: 'Nieprawidłowe ID folderu.' });
+      return;
+    }
+    const sourceAccountId =
+      typeof req.query.accountId === 'string' ? req.query.accountId.trim() : undefined;
+    const candidates = getDriveCandidatesForReq(req);
+    try {
+      const { result: items } = await runDriveReadWithFallback(candidates, ({ drive }) =>
+        crawlFolderTreeItems(drive, folderId, sourceAccountId)
+      );
+      res.json({ items });
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      res.status(parsed.status).json({ error: parsed.message });
+    }
+  });
+
+  // Authenticated ZIP download for whole folders or multi-file selections
+  app.post('/api/drive/download-zip', requireDrive, async (req: Request, res: Response) => {
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    const tokensByAccountId =
+      req.body?.tokensByAccountId && typeof req.body.tokensByAccountId === 'object'
+        ? (req.body.tokensByAccountId as Record<string, unknown>)
+        : {};
+    const requestedZipName =
+      typeof req.body?.zipName === 'string' && req.body.zipName.trim()
+        ? req.body.zipName.trim().slice(0, 120)
+        : 'paczka-plikow.zip';
+    const zipFileName = requestedZipName.toLowerCase().endsWith('.zip')
+      ? requestedZipName
+      : `${requestedZipName}.zip`;
+
+    interface ZipRequestItem {
+      id: string;
+      name: string;
+      mimeType: string;
+      sourceAccountId?: string;
+      oauthToken?: string;
+      shortcutDetails?: { targetId?: string; targetMimeType?: string };
+    }
+
+    const items: ZipRequestItem[] = rawItems
+      .filter((x: unknown): x is ZipRequestItem =>
+        Boolean(x && typeof x === 'object' && isValidDriveId((x as { id?: unknown }).id))
+      )
+      .slice(0, 200);
+
+    if (items.length === 0) {
+      res.status(400).json({ error: 'Brak elementów do spakowania w ZIP.' });
+      return;
+    }
+
+    const saAuth = getAuthFromReq(req);
+    const entries: Array<{ archivePath: string; openStream: () => Promise<Readable> }> = [];
+    const MAX_ZIP_FILES = 1500;
+
+    const resolveCandidatesForSource = (accountId?: string, explicitTok?: string) => {
+      const tokFromMap =
+        accountId && typeof tokensByAccountId[accountId] === 'string'
+          ? (tokensByAccountId[accountId] as string)
+          : null;
+      return getDriveCandidatesForReq(req, sanitizeOAuthToken(explicitTok) || tokFromMap);
+    };
+
+    const pushFileEntry = (
+      fileId: string,
+      archivePath: string,
+      mimeType: string,
+      candidates: DriveCandidate[]
+    ) => {
+      if (entries.length >= MAX_ZIP_FILES) return;
+      const exportSpec = GOOGLE_EXPORT_MAP[mimeType];
+      const finalArchivePath =
+        exportSpec && !archivePath.toLowerCase().endsWith(exportSpec.extension)
+          ? `${archivePath}${exportSpec.extension}`
+          : archivePath;
+
+      entries.push({
+        archivePath: finalArchivePath,
+        openStream: async () => {
+          const { result } = await runDriveReadWithFallback(
+            candidates,
+            async ({ drive, oauthToken }) => {
+              if (exportSpec) {
+                const expRes = await drive.files.export(
+                  { fileId, mimeType: exportSpec.mimeType },
+                  { responseType: 'stream' }
+                );
+                return expRes.data as unknown as Readable;
+              }
+              const token =
+                oauthToken || (saAuth ? await getCachedGoogleAccessToken(saAuth) : null);
+              if (token) {
+                const upstream = await fetch(
+                  `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+                    fileId
+                  )}?alt=media&supportsAllDrives=true`,
+                  { headers: { Authorization: `Bearer ${token}` } }
+                );
+                if (!upstream.ok || !upstream.body) {
+                  const err = new Error(`HTTP ${upstream.status}`) as Error & { status?: number };
+                  err.status = upstream.status;
+                  throw err;
+                }
+                return Readable.fromWeb(
+                  upstream.body as unknown as import('stream/web').ReadableStream
+                );
+              }
+              const mediaRes = await drive.files.get(
+                { fileId, alt: 'media', supportsAllDrives: true },
+                { responseType: 'stream' }
+              );
+              return mediaRes.data as unknown as Readable;
+            }
+          );
+          return result;
+        },
+      });
+    };
+
+    const expandFolderForZip = async (
+      folderId: string,
+      prefixPath: string,
+      candidates: DriveCandidate[],
+      visited = new Set<string>()
+    ) => {
+      if (visited.has(folderId) || entries.length >= MAX_ZIP_FILES) return;
+      visited.add(folderId);
+
+      const { result: children } = await runDriveReadWithFallback(candidates, async ({ drive }) => {
+        const list: drive_v3.Schema$File[] = [];
+        let pageToken: string | undefined;
+        do {
+          const listRes = await listDriveFilesPage(
+            drive,
+            `'${folderId}' in parents and trashed = false`,
+            'nextPageToken, files(id, name, mimeType, shortcutDetails(targetId, targetMimeType))',
+            pageToken,
+            1000
+          );
+          list.push(...(listRes.data.files || []));
+          pageToken = listRes.data.nextPageToken || undefined;
+        } while (pageToken && list.length < MAX_ZIP_FILES);
+        return list;
+      });
+
+      for (const child of children) {
+        if (!child.id || entries.length >= MAX_ZIP_FILES) break;
+        const childMime =
+          child.mimeType === SHORTCUT_MIME && child.shortcutDetails?.targetMimeType
+            ? child.shortcutDetails.targetMimeType
+            : child.mimeType || 'application/octet-stream';
+        const childTargetId =
+          child.mimeType === SHORTCUT_MIME &&
+          child.shortcutDetails?.targetId &&
+          isValidDriveId(child.shortcutDetails.targetId)
+            ? child.shortcutDetails.targetId
+            : child.id;
+        const childName = sanitizeZipSegment(child.name || 'plik');
+        const childPath = prefixPath ? `${prefixPath}/${childName}` : childName;
+
+        if (childMime === FOLDER_MIME) {
+          await expandFolderForZip(childTargetId, childPath, candidates, visited);
+        } else {
+          pushFileEntry(childTargetId, childPath, childMime, candidates);
+        }
+      }
+    };
+
+    try {
+      for (const item of items) {
+        if (entries.length >= MAX_ZIP_FILES) break;
+        const candidates = resolveCandidatesForSource(item.sourceAccountId, item.oauthToken);
+        const effMime =
+          item.mimeType === SHORTCUT_MIME && item.shortcutDetails?.targetMimeType
+            ? item.shortcutDetails.targetMimeType
+            : item.mimeType || 'application/octet-stream';
+        const effId =
+          item.mimeType === SHORTCUT_MIME &&
+          item.shortcutDetails?.targetId &&
+          isValidDriveId(item.shortcutDetails.targetId)
+            ? item.shortcutDetails.targetId
+            : item.id;
+        const safeName = sanitizeZipSegment(item.name || 'plik');
+
+        if (effMime === FOLDER_MIME) {
+          await expandFolderForZip(effId, safeName, candidates);
+        } else {
+          pushFileEntry(effId, safeName, effMime, candidates);
+        }
+      }
+
+      if (entries.length === 0) {
+        res.status(404).json({ error: 'Wybrane foldery są puste — brak plików do pobrania.' });
+        return;
+      }
+
+      await pipeZipEntriesToResponse(res, zipFileName, entries, req);
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      if (!res.headersSent) {
+        res.status(parsed.status).json({ error: parsed.message });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
+  // Sync owner's Shared Collections to server store (authenticated)
+  app.post('/api/shared-collections/sync', requireAuth, (req: Request, res: Response) => {
+    const authUser = (req as Request & { authUser?: AuthenticatedUser }).authUser;
+    if (!authUser?.uid) {
+      res.status(401).json({ error: 'Wymagane zalogowanie.' });
+      return;
+    }
+
+    const rawCollections = Array.isArray(req.body?.collections) ? req.body.collections : [];
+    const accountTokensRaw =
+      req.body?.accountTokens && typeof req.body.accountTokens === 'object'
+        ? (req.body.accountTokens as Record<string, unknown>)
+        : {};
+    const defaultDriveToken = sanitizeOAuthToken(req.body?.defaultDriveToken);
+
+    const sanitizedAccountTokens: Record<string, string> = {};
+    for (const [accId, rawTok] of Object.entries(accountTokensRaw)) {
+      const cleanTok = sanitizeOAuthToken(rawTok);
+      if (accId && cleanTok) {
+        sanitizedAccountTokens[accId] = cleanTok;
+      }
+    }
+    if (defaultDriveToken || Object.keys(sanitizedAccountTokens).length > 0) {
+      ownerOAuthTokenMemory.set(authUser.uid, {
+        defaultToken: defaultDriveToken,
+        byAccountId: sanitizedAccountTokens,
+        updatedAt: Date.now(),
+      });
+    }
+
+    // Remove previous collections owned by this user, replace with current snapshot
+    for (const [id, existing] of sharedCollectionsById.entries()) {
+      if (existing.ownerUid === authUser.uid) {
+        sharedCollectionsById.delete(id);
+      }
+    }
+
+    let syncedCount = 0;
+    for (const rawCol of rawCollections) {
+      if (!rawCol || typeof rawCol !== 'object') continue;
+      const obj = rawCol as Record<string, unknown>;
+      const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+      const rawCode = typeof obj.code === 'string' ? obj.code.trim().toUpperCase() : '';
+      const normCode = normalizeShareCodeServer(rawCode);
+      const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+      if (!id || !isValidShareCodeServer(normCode) || !name) continue;
+
+      const col: ServerSharedCollection = {
+        id,
+        code: rawCode,
+        name: name.slice(0, 180),
+        ...(typeof obj.description === 'string' && obj.description.trim()
+          ? { description: obj.description.trim().slice(0, 500) }
+          : {}),
+        ownerUid: authUser.uid,
+        createdAt:
+          typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt)
+            ? obj.createdAt
+            : Date.now(),
+        updatedAt:
+          typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt)
+            ? obj.updatedAt
+            : Date.now(),
+        items: sanitizeServerSharedItems(obj.items),
+      };
+      sharedCollectionsById.set(id, col);
+      syncedCount += 1;
+    }
+
+    rebuildShareCodeIndex();
+    persistSharedCollectionsToDisk();
+    res.json({ ok: true, count: syncedCount });
+  });
+
+  // Public unauthenticated API for /shared/:code
+  function resolvePublicCollectionFromReq(codeParam: string): ServerSharedCollection | null {
+    const norm = normalizeShareCodeServer(codeParam);
+    if (!isValidShareCodeServer(norm)) return null;
+    const colId = sharedCodeToId.get(norm);
+    if (!colId) return null;
+    return sharedCollectionsById.get(colId) || null;
+  }
+
+  function findItemInCollection(
+    items: ServerSharedItem[],
+    targetId: string
+  ): ServerSharedItem | null {
+    for (const item of items) {
+      if (item.id === targetId || item.shortcutDetails?.targetId === targetId) {
+        return item;
+      }
+      if (Array.isArray(item.children) && item.children.length > 0) {
+        const hit = findItemInCollection(item.children, targetId);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+
+  app.get('/api/public/shared/:code', async (req: Request, res: Response) => {
+    const col = resolvePublicCollectionFromReq(req.params.code || '');
+    if (!col) {
+      res.status(404).json({ error: 'Nie znaleziono udostępnionego folderu dla podanego kodu.' });
+      return;
+    }
+    res.json({ collection: toPublicSharedCollection(col) });
+  });
+
+  app.get('/api/public/shared/:code/thumb/:fileId', async (req: Request, res: Response) => {
+    const col = resolvePublicCollectionFromReq(req.params.code || '');
+    const fileId = req.params.fileId;
+    if (!col || !isValidDriveId(fileId) || fileId === 'root') {
+      res.status(404).end();
+      return;
+    }
+
+    const allowedItem = findItemInCollection(col.items, fileId);
+    if (!allowedItem) {
+      res.status(403).end();
+      return;
+    }
+
+    const rawSize = typeof req.query.size === 'string' ? Number(req.query.size) : 640;
+    const requestedSize = Number.isFinite(rawSize) ? Math.max(160, Math.min(2000, rawSize)) : 640;
+    const cacheKey = `pub:${col.id}:${fileId}:${requestedSize}`;
+    const cached = getCachedThumbBuffer(cacheKey);
+    if (cached) {
+      res.setHeader('Content-Type', cached.contentType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      res.send(cached.buffer);
+      return;
+    }
+
+    const effId =
+      allowedItem.mimeType === SHORTCUT_MIME &&
+      allowedItem.shortcutDetails?.targetId &&
+      isValidDriveId(allowedItem.shortcutDetails.targetId)
+        ? allowedItem.shortcutDetails.targetId
+        : allowedItem.id;
+
+    try {
+      // 1) Try Google Drive public thumbnail endpoint
+      const thumbCandidates: string[] = [];
+      if (allowedItem.thumbnailLink && isTrustedGoogleThumbnailUrl(allowedItem.thumbnailLink)) {
+        thumbCandidates.push(resizeGoogleThumbnailUrl(allowedItem.thumbnailLink, requestedSize));
+      }
+      thumbCandidates.push(
+        `https://drive.google.com/thumbnail?id=${encodeURIComponent(effId)}&sz=w${requestedSize}`
+      );
+
+      for (const tUrl of thumbCandidates) {
+        const resp = await fetch(tUrl, { redirect: 'follow' }).catch(() => null);
+        if (resp?.ok) {
+          const cType = (resp.headers.get('content-type') || '').toLowerCase();
+          if (cType.startsWith('image/') && cType !== 'image/svg+xml') {
+            const buf = Buffer.from(await resp.arrayBuffer());
+            if (buf.length > 0) {
+              setCachedThumbBuffer(cacheKey, buf, cType);
+              res.setHeader('Content-Type', cType);
+              res.setHeader('X-Content-Type-Options', 'nosniff');
+              res.setHeader('Cache-Control', 'public, max-age=1800');
+              res.send(buf);
+              return;
+            }
+          }
+        }
+      }
+
+      // 2) Fallback: authenticated server candidate thumbnail/media
+      const candidates = getCollectionFallbackCandidates(col, allowedItem.sourceAccountId);
+      const { auth: saAuth } = getDriveClient();
+      for (const candidate of candidates) {
+        try {
+          const metaRes = await candidate.drive.files.get({
+            fileId: effId,
+            fields: 'id, mimeType, thumbnailLink',
+            supportsAllDrives: true,
+          });
+          if (metaRes.data.thumbnailLink && isTrustedGoogleThumbnailUrl(metaRes.data.thumbnailLink)) {
+            const token =
+              candidate.oauthToken || (saAuth ? await getCachedGoogleAccessToken(saAuth) : null);
+            const tResp = await fetch(
+              resizeGoogleThumbnailUrl(metaRes.data.thumbnailLink, requestedSize),
+              { headers: token ? { Authorization: `Bearer ${token}` } : undefined }
+            );
+            const tType = (tResp.headers.get('content-type') || '').toLowerCase();
+            if (tResp.ok && tType.startsWith('image/') && tType !== 'image/svg+xml') {
+              const buf = Buffer.from(await tResp.arrayBuffer());
+              setCachedThumbBuffer(cacheKey, buf, tType);
+              res.setHeader('Content-Type', tType);
+              res.setHeader('X-Content-Type-Options', 'nosniff');
+              res.send(buf);
+              return;
+            }
+          }
+        } catch {
+          // Try next candidate
+        }
+      }
+
+      // 3) Fallback for native images & HEIC: stream original media for client decode/display
+      const opened = await openSharedItemStream(allowedItem, col);
+      res.setHeader('Content-Type', opened.contentType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      opened.stream.pipe(res);
+    } catch {
+      if (!res.headersSent) {
+        res.status(404).end();
+      }
+    }
+  });
+
+  app.get('/api/public/shared/:code/file/:fileId', async (req: Request, res: Response) => {
+    const col = resolvePublicCollectionFromReq(req.params.code || '');
+    const fileId = req.params.fileId;
+    const forceDownload = req.query.download === '1';
+
+    if (!col || !isValidDriveId(fileId) || fileId === 'root') {
+      res.status(404).json({ error: 'Nie znaleziono pliku w tym udostępnieniu.' });
+      return;
+    }
+
+    const allowedItem = findItemInCollection(col.items, fileId);
+    if (!allowedItem) {
+      res.status(403).json({ error: 'Brak dostępu do tego pliku.' });
+      return;
+    }
+
+    const upstreamAbort = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        upstreamAbort.abort();
+      }
+    });
+
+    try {
+      const opened = await openSharedItemStream(allowedItem, col, upstreamAbort.signal);
+      const outName =
+        opened.exportExt && !allowedItem.name.toLowerCase().endsWith(opened.exportExt)
+          ? `${allowedItem.name}${opened.exportExt}`
+          : allowedItem.name;
+      const safeInline = !forceDownload && isSafeInlineMime(opened.contentType);
+      const headerMime = safeInline ? opened.contentType : 'application/octet-stream';
+      const disposition = safeInline ? 'inline' : 'attachment';
+
+      res.setHeader('Content-Type', headerMime);
+      res.setHeader(
+        'Content-Disposition',
+        `${disposition}; filename="${sanitizeFilenameForHeader(outName)}"`
+      );
+      if (opened.contentLength) {
+        res.setHeader('Content-Length', opened.contentLength);
+      }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', forceDownload ? 'no-store' : 'public, max-age=600');
+
+      opened.stream.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
+      opened.stream.pipe(res);
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(404).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Nie udało się pobrać pliku z udostępnionego folderu.',
+        });
+      }
+    }
+  });
+
+  app.get('/api/public/shared/:code/zip', async (req: Request, res: Response) => {
+    const col = resolvePublicCollectionFromReq(req.params.code || '');
+    if (!col) {
+      res.status(404).json({ error: 'Nie znaleziono udostępnionego folderu.' });
+      return;
+    }
+
+    const folderIdParam =
+      typeof req.query.folderId === 'string' ? req.query.folderId.trim() : '';
+    const idsParam = typeof req.query.ids === 'string' ? req.query.ids.trim() : '';
+    const requestedIds = idsParam
+      ? new Set(idsParam.split(',').map((s) => s.trim()).filter(isValidDriveId))
+      : null;
+
+    let rootItems: ServerSharedItem[] = col.items;
+    let zipBaseName = col.name || 'udostepniony-folder';
+
+    if (folderIdParam) {
+      if (!isValidDriveId(folderIdParam)) {
+        res.status(400).json({ error: 'Nieprawidłowe ID folderu.' });
+        return;
+      }
+      const targetFolder = findItemInCollection(col.items, folderIdParam);
+      if (!targetFolder) {
+        res.status(403).json({ error: 'Wybrany folder nie należy do tego udostępnienia.' });
+        return;
+      }
+      rootItems = Array.isArray(targetFolder.children) ? targetFolder.children : [];
+      zipBaseName = targetFolder.name || zipBaseName;
+    } else if (requestedIds && requestedIds.size > 0) {
+      const picked: ServerSharedItem[] = [];
+      for (const id of requestedIds) {
+        const hit = findItemInCollection(col.items, id);
+        if (hit) picked.push(hit);
+      }
+      rootItems = picked;
+      if (picked.length === 1) {
+        zipBaseName = picked[0].name || zipBaseName;
+      }
+    }
+
+    const entries: Array<{ archivePath: string; openStream: () => Promise<Readable> }> = [];
+    const MAX_ZIP_FILES = 1500;
+
+    const collectEntries = async (
+      list: ServerSharedItem[],
+      prefix: string,
+      visitedFolders = new Set<string>()
+    ) => {
+      for (const item of list) {
+        if (entries.length >= MAX_ZIP_FILES) break;
+        const effMime =
+          item.mimeType === SHORTCUT_MIME && item.shortcutDetails?.targetMimeType
+            ? item.shortcutDetails.targetMimeType
+            : item.mimeType;
+        const safeName = sanitizeZipSegment(item.name || 'plik');
+        const nextPath = prefix ? `${prefix}/${safeName}` : safeName;
+
+        if (effMime === FOLDER_MIME) {
+          let children = item.children;
+          if (!Array.isArray(children) || children.length === 0) {
+            const effId =
+              item.mimeType === SHORTCUT_MIME &&
+              item.shortcutDetails?.targetId &&
+              isValidDriveId(item.shortcutDetails.targetId)
+                ? item.shortcutDetails.targetId
+                : item.id;
+            const candidates = getCollectionFallbackCandidates(col, item.sourceAccountId);
+            if (candidates.length > 0 && !visitedFolders.has(effId)) {
+              visitedFolders.add(effId);
+              try {
+                children = await crawlFolderTreeItems(
+                  candidates[0].drive,
+                  effId,
+                  item.sourceAccountId,
+                  0,
+                  { remaining: 600 }
+                );
+              } catch {
+                children = [];
+              }
+            }
+          }
+          if (Array.isArray(children) && children.length > 0) {
+            await collectEntries(children, nextPath, visitedFolders);
+          }
+        } else {
+          const exportExt =
+            effMime === 'application/vnd.google-apps.document' ||
+            effMime === 'application/vnd.google-apps.presentation'
+              ? '.pdf'
+              : effMime === 'application/vnd.google-apps.spreadsheet'
+              ? '.xlsx'
+              : effMime === 'application/vnd.google-apps.drawing'
+              ? '.png'
+              : '';
+          const finalPath =
+            exportExt && !nextPath.toLowerCase().endsWith(exportExt)
+              ? `${nextPath}${exportExt}`
+              : nextPath;
+
+          entries.push({
+            archivePath: finalPath,
+            openStream: async () => {
+              const opened = await openSharedItemStream(item, col);
+              return opened.stream;
+            },
+          });
+        }
+      }
+    };
+
+    try {
+      await collectEntries(rootItems, '');
+      if (entries.length === 0) {
+        res.status(404).json({ error: 'Brak plików do spakowania w archiwum ZIP.' });
+        return;
+      }
+
+      const zipFileName = `${sanitizeZipSegment(zipBaseName)}.zip`;
+      await pipeZipEntriesToResponse(res, zipFileName, entries, req);
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Błąd tworzenia archiwum ZIP.',
+        });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'Nieznany punkt końcowy API.' });
   });
@@ -2655,6 +4120,7 @@ async function startServer() {
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(__dirname, 'dist');
+    app.use('/shared/assets', express.static(path.join(distDir, 'assets')));
     app.use(express.static(distDir));
     app.get('/{*splat}', (_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, 'index.html'));

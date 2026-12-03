@@ -38,7 +38,18 @@
           "selection": {
             "leftAccountId": { ".validate": "newData.isString()" },
             "rightAccountId": { ".validate": "newData.isString()" }
+          },
+          "sharedCollections": {
+            "$collectionId": {
+              ".validate": "newData.hasChildren(['id', 'code', 'name']) && newData.child('id').isString() && newData.child('code').isString() && newData.child('name').isString()"
+            }
           }
+        }
+      },
+      "publicShares": {
+        "$code": {
+          ".read": true,
+          ".write": "auth != null && (auth.token.email === 'forumowskyyy@gmail.com' || root.child('dualdrive/approvedUsers/' + auth.uid).val() === true) && (!newData.exists() || (newData.hasChildren(['id', 'code', 'name', 'ownerUid']) && newData.child('ownerUid').val() === auth.uid))"
         }
       },
       "sharesByRecipient": {

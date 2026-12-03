@@ -28,9 +28,11 @@ import {
   getEffectiveMimeType,
   getFileIconMeta,
   getSafeGoogleThumbnailUrl,
+  isAudioFile,
   isBrowserNativeImage,
   isHeicFile,
   isPreviewableImage,
+  isPreviewablePdf,
 } from '../utils/formatters';
 import { prewarmHeicDecoder } from '../utils/heicDecoder';
 
@@ -94,22 +96,30 @@ export function PreviewModal({
   const [fastImgFailed, setFastImgFailed] = useState(false);
   const [stage0ImgFailed, setStage0ImgFailed] = useState(false);
   const [directThumbFailed, setDirectThumbFailed] = useState(false);
+  const [audioPlaybackFailed, setAudioPlaybackFailed] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
   const effectiveMime = getEffectiveMimeType(file.mimeType, file.shortcutDetails);
   const isImg = isPreviewableImage(effectiveMime, file.name);
+  const isAudio = !isImg && isAudioFile(effectiveMime, file.name);
+  const isDocPdf = !isImg && !isAudio && isPreviewablePdf(effectiveMime);
+  const isUnsupportedPreview = !isImg && !isAudio && !isDocPdf;
   const isHeic = isHeicFile(effectiveMime, file.name);
   const isNativeImg = isBrowserNativeImage(effectiveMime, file.name);
   const numericSize = Number(file.size) || 0;
   const isLargeOriginal =
     isImg && (isNativeImg || isHeic) && numericSize > AUTO_LOAD_ORIGINAL_MAX_BYTES;
   const shouldLoadOriginal =
-    !isImg || (isNativeImg && (!isLargeOriginal || forceLoadOriginal || zoom > 1.1));
+    isAudio ||
+    isDocPdf ||
+    (isImg && isNativeImg && (!isLargeOriginal || forceLoadOriginal || zoom > 1.1));
 
-  const { Icon: FileTypeIcon, colorClass } = getFileIconMeta(
-    file.mimeType,
-    file.name,
-    file.shortcutDetails
-  );
+  const {
+    Icon: FileTypeIcon,
+    colorClass,
+    label: fileTypeLabel,
+  } = getFileIconMeta(file.mimeType, file.name, file.shortcutDetails);
   const encodedId = encodeURIComponent(file.id);
   const browserOnly = isBrowserOnlyDriveMode();
   const directGoogleThumbUrl =
@@ -141,15 +151,17 @@ export function PreviewModal({
   const shouldLoadHeicOriginal =
     isHeic && (fastThumbUnavailable || forceLoadOriginal || (zoom > 1.1 && !isLargeOriginal));
 
-  const fullPreviewUrl = !isImg
-    ? `/api/drive/preview/${encodedId}`
-    : isHeic
-      ? shouldLoadHeicOriginal
-        ? `/api/drive/preview/${encodedId}`
-        : null
-      : isNativeImg && shouldLoadOriginal
-        ? `/api/drive/preview/${encodedId}`
-        : null;
+  const fullPreviewUrl = isUnsupportedPreview
+    ? null
+    : !isImg
+      ? `/api/drive/preview/${encodedId}`
+      : isHeic
+        ? shouldLoadHeicOriginal
+          ? `/api/drive/preview/${encodedId}`
+          : null
+        : isNativeImg && shouldLoadOriginal
+          ? `/api/drive/preview/${encodedId}`
+          : null;
 
   const downloadUrl = `/api/drive/preview/${encodedId}?download=1`;
 
@@ -167,7 +179,7 @@ export function PreviewModal({
     Boolean(cachedStage0 && !stage0ImgFailed);
   const fastError = fastThumbUnavailable;
   const fullLoaded = Boolean(fullMedia.objectUrl && !fullImgFailed);
-  const fullError = fullMedia.error || fullImgFailed;
+  const fullError = fullMedia.error || fullImgFailed || (isAudio && audioPlaybackFailed);
 
   useEffect(() => {
     if (isHeic) {
@@ -238,9 +250,26 @@ export function PreviewModal({
     setFastImgFailed(false);
     setStage0ImgFailed(false);
     setDirectThumbFailed(false);
+    setAudioPlaybackFailed(false);
+    setDownloadError(null);
     setForceLoadOriginal(false);
     setOpenMenu(null);
   }, [file.id]);
+
+  const handleTriggerDownload = useCallback(async () => {
+    if (downloading) return;
+    setDownloading(true);
+    setDownloadError(null);
+    try {
+      await downloadAuthorizedFile(downloadUrl, file.name);
+    } catch (err) {
+      setDownloadError(
+        err instanceof Error && err.message ? err.message : 'Nie udało się pobrać pliku.'
+      );
+    } finally {
+      setDownloading(false);
+    }
+  }, [downloading, downloadUrl, file.name]);
 
   // Global mouse move / up listeners for smooth dragging
   useEffect(() => {
@@ -364,15 +393,19 @@ export function PreviewModal({
     (!stage0ImgFailed && cachedStage0) ||
     null;
 
-  const hasPreviewError = isImg
-    ? !fullPreviewUrl
-      ? fastError && (!cachedStage0 || stage0ImgFailed) && (!directGoogleThumbUrl || directThumbFailed)
-      : fastError && fullError && (!cachedStage0 || stage0ImgFailed) && (!directGoogleThumbUrl || directThumbFailed)
-    : fullError;
+  const hasPreviewError = isUnsupportedPreview
+    ? false
+    : isImg
+      ? !fullPreviewUrl
+        ? fastError && (!cachedStage0 || stage0ImgFailed) && (!directGoogleThumbUrl || directThumbFailed)
+        : fastError && fullError && (!cachedStage0 || stage0ImgFailed) && (!directGoogleThumbUrl || directThumbFailed)
+      : fullError;
 
-  const showInitialSpinner = isImg
-    ? !fastLoaded && !fullLoaded && !hasPreviewError
-    : !fullLoaded && !fullError;
+  const showInitialSpinner = isUnsupportedPreview
+    ? false
+    : isImg
+      ? !fastLoaded && !fullLoaded && !hasPreviewError
+      : !fullLoaded && !fullError;
 
   return (
     <div
@@ -440,23 +473,26 @@ export function PreviewModal({
                     <div className="absolute left-0 top-full z-40 mt-1 w-48 rounded-lg border border-slate-700 bg-[#1E1F22] py-1.5 text-xs text-slate-200 shadow-2xl">
                       <button
                         type="button"
+                        disabled={downloading}
                         onClick={() => {
                           setOpenMenu(null);
-                          void downloadAuthorizedFile(downloadUrl, file.name);
+                          void handleTriggerDownload();
                         }}
-                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10"
+                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10 disabled:opacity-50"
                       >
                         <Download className="h-3.5 w-3.5 text-slate-400" />
-                        Pobierz
+                        {downloading ? 'Pobieranie...' : 'Pobierz'}
                       </button>
-                      <button
-                        type="button"
-                        onClick={handlePrint}
-                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10"
-                      >
-                        <Printer className="h-3.5 w-3.5 text-slate-400" />
-                        Drukuj
-                      </button>
+                      {(isImg || isDocPdf) && (
+                        <button
+                          type="button"
+                          onClick={handlePrint}
+                          className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10"
+                        >
+                          <Printer className="h-3.5 w-3.5 text-slate-400" />
+                          Drukuj
+                        </button>
+                      )}
                       <div className="my-1 border-t border-slate-700/70" />
                       <button
                         type="button"
@@ -569,23 +605,30 @@ export function PreviewModal({
 
             <button
               type="button"
-              onClick={() => void downloadAuthorizedFile(downloadUrl, file.name)}
+              disabled={downloading}
+              onClick={() => void handleTriggerDownload()}
               title="Pobierz"
               aria-label="Pobierz"
-              className="flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition-colors hover:bg-white/10 hover:text-white"
+              className="flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-50"
             >
-              <Download className="h-4 w-4" />
+              {downloading ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Download className="h-4 w-4" />
+              )}
             </button>
 
-            <button
-              type="button"
-              onClick={handlePrint}
-              title="Drukuj"
-              aria-label="Drukuj"
-              className="hidden sm:flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition-colors hover:bg-white/10 hover:text-white"
-            >
-              <Printer className="h-4 w-4" />
-            </button>
+            {(isImg || isDocPdf) && (
+              <button
+                type="button"
+                onClick={handlePrint}
+                title="Drukuj"
+                aria-label="Drukuj"
+                className="hidden sm:flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition-colors hover:bg-white/10 hover:text-white"
+              >
+                <Printer className="h-4 w-4" />
+              </button>
+            )}
 
             {isImg && (
               <>
@@ -688,27 +731,86 @@ export function PreviewModal({
                 ? 'Dekodowanie zdjęcia HEIC...'
                 : isHeic && fastThumbUnavailable && fullMedia.progress !== null
                   ? `Pobieranie HEIC (${fullMedia.progress}%)...`
-                  : 'Ładowanie podglądu...'}
+                  : isAudio && fullMedia.progress !== null
+                    ? `Ładowanie audio (${fullMedia.progress}%)...`
+                    : 'Ładowanie podglądu...'}
             </div>
           </div>
         )}
 
-        {hasPreviewError ? (
-          <div className="max-w-md rounded-lg border border-slate-800 bg-[#1E1F22] p-6 text-center">
-            <p className="text-sm font-medium text-slate-200">
-              Nie udało się wyświetlić podglądu w oknie
+        {isUnsupportedPreview || hasPreviewError ? (
+          <div className="mx-4 w-full max-w-md rounded-2xl border border-white/10 bg-[#1E1F22] p-7 text-center shadow-2xl">
+            <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl border border-white/10 bg-white/5">
+              <FileTypeIcon className={`h-8 w-8 ${colorClass}`} />
+            </div>
+            <h4 className="mt-4 text-base font-semibold text-slate-100">
+              {isUnsupportedPreview
+                ? 'Nie można wyświetlić podglądu pliku'
+                : 'Nie udało się wyświetlić podglądu w oknie'}
+            </h4>
+            <p className="mt-1.5 truncate text-xs font-medium text-slate-300" title={file.name}>
+              {file.name}
             </p>
-            <p className="mt-1.5 text-xs text-slate-400">
-              Ten format pliku może wymagać bezpośredniego pobrania.
+            <p className="mt-1 text-xs text-slate-400">
+              {fileTypeLabel} · {formatBytes(file.size)}
+              {isUnsupportedPreview
+                ? ' — Ten format pliku wymaga pobrania na urządzenie.'
+                : ' — Ten plik może wymagać bezpośredniego pobrania.'}
             </p>
+            {downloadError && (
+              <p className="mt-2.5 text-xs text-[#F28B82]">{downloadError}</p>
+            )}
             <button
               type="button"
-              onClick={() => void downloadAuthorizedFile(downloadUrl, file.name)}
-              className="mt-4 inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+              disabled={downloading}
+              onClick={() => void handleTriggerDownload()}
+              className="mt-5 inline-flex items-center gap-2 rounded-full bg-[#0B57D0] px-5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#1B6EF3] disabled:opacity-60"
             >
-              <Download className="h-3.5 w-3.5" />
-              Pobierz plik
+              {downloading ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Download className="h-4 w-4" />
+              )}
+              {downloading ? 'Pobieranie...' : 'Pobierz'}
             </button>
+          </div>
+        ) : isAudio && fullMedia.objectUrl ? (
+          <div className="mx-4 w-full max-w-lg rounded-2xl border border-white/10 bg-[#1E1F22] p-6 sm:p-8 text-center shadow-2xl">
+            <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-full border border-[#00897B]/40 bg-[#00897B]/15">
+              <FileTypeIcon className="h-9 w-9 text-[#4DB6AC]" />
+            </div>
+            <h4 className="mt-4 truncate text-base font-semibold text-slate-100" title={file.name}>
+              {file.name}
+            </h4>
+            <p className="mt-1 text-xs text-slate-400">
+              {fileTypeLabel} · {formatBytes(file.size)} · {formatDate(file.modifiedTime)}
+            </p>
+            <audio
+              key={file.id}
+              src={fullMedia.objectUrl}
+              controls
+              preload="metadata"
+              onError={() => setAudioPlaybackFailed(true)}
+              className="mt-6 w-full rounded-xl"
+            />
+            {downloadError && (
+              <p className="mt-2.5 text-xs text-[#F28B82]">{downloadError}</p>
+            )}
+            <div className="mt-5 flex justify-center">
+              <button
+                type="button"
+                disabled={downloading}
+                onClick={() => void handleTriggerDownload()}
+                className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-4 py-2 text-xs font-medium text-slate-200 transition-colors hover:bg-white/15 disabled:opacity-60"
+              >
+                {downloading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                {downloading ? 'Pobieranie...' : 'Pobierz audio'}
+              </button>
+            </div>
           </div>
         ) : isImg && activeImageSrc ? (
           <div

@@ -358,3 +358,49 @@ export async function downloadAuthorizedFile(url: string, filename: string): Pro
   document.body.removeChild(anchor);
   setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
 }
+
+export async function downloadItemsAsZip(params: {
+  items: Array<{
+    id: string;
+    name: string;
+    mimeType: string;
+    sourceAccountId?: string;
+    oauthToken?: string;
+    shortcutDetails?: { targetId?: string; targetMimeType?: string };
+  }>;
+  zipName: string;
+  tokensByAccountId?: Record<string, string>;
+}): Promise<void> {
+  const res = await authorizedFetch('/api/drive/download-zip', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      items: params.items,
+      zipName: params.zipName,
+      tokensByAccountId: params.tokensByAccountId || {},
+    }),
+  });
+  if (!res.ok) {
+    let errMessage = `Nie udało się utworzyć archiwum ZIP (${res.status}).`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data?.error) errMessage = data.error;
+    } catch {
+      // Ignore parse error
+    }
+    throw new Error(errMessage);
+  }
+  const blob = await res.blob();
+  const safeZipName = params.zipName.toLowerCase().endsWith('.zip')
+    ? params.zipName
+    : `${params.zipName}.zip`;
+  const blobUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = blobUrl;
+  anchor.download = safeZipName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 20000);
+}
+

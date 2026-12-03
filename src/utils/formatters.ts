@@ -166,6 +166,74 @@ export function isBrowserNativeImage(mimeType: string, fileName?: string): boole
   return isPreviewableImage(lowerMime, fileName);
 }
 
+const AUDIO_EXTENSION_MIME_MAP: Record<string, string> = {
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.opus': 'audio/opus',
+  '.flac': 'audio/flac',
+  '.wma': 'audio/x-ms-wma',
+  '.aiff': 'audio/aiff',
+  '.aif': 'audio/aiff',
+  '.alac': 'audio/mp4',
+  '.amr': 'audio/amr',
+  '.caf': 'audio/x-caf',
+  '.weba': 'audio/webm',
+  '.mid': 'audio/midi',
+  '.midi': 'audio/midi',
+};
+
+const ARCHIVE_EXTENSIONS = [
+  '.zip',
+  '.rar',
+  '.7z',
+  '.tar',
+  '.gz',
+  '.tgz',
+  '.bz2',
+  '.xz',
+  '.iso',
+];
+
+export function inferAudioMimeType(fileName?: string): string | null {
+  if (!fileName) return null;
+  const lower = fileName.toLowerCase().trim();
+  for (const [ext, mime] of Object.entries(AUDIO_EXTENSION_MIME_MAP)) {
+    if (lower.endsWith(ext)) return mime;
+  }
+  return null;
+}
+
+export function isAudioFile(mimeType?: string, fileName?: string): boolean {
+  const lowerMime = (mimeType || '').toLowerCase().split(';')[0].trim();
+  if (lowerMime.startsWith('audio/')) {
+    return true;
+  }
+  return Boolean(inferAudioMimeType(fileName));
+}
+
+export function isArchiveFile(mimeType?: string, fileName?: string): boolean {
+  const lowerMime = (mimeType || '').toLowerCase().split(';')[0].trim();
+  if (
+    lowerMime.includes('zip') ||
+    lowerMime.includes('rar') ||
+    lowerMime.includes('7z') ||
+    lowerMime.includes('tar') ||
+    lowerMime.includes('gzip') ||
+    lowerMime.includes('compressed')
+  ) {
+    return true;
+  }
+  if (fileName) {
+    const lowerName = fileName.toLowerCase().trim();
+    return ARCHIVE_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+  }
+  return false;
+}
+
 export function isPreviewablePdf(mimeType: string): boolean {
   return (
     mimeType === 'application/pdf' ||
@@ -181,7 +249,7 @@ export function isPreviewable(
   shortcutDetails?: ShortcutDetailsLike | null
 ): boolean {
   const eff = getEffectiveMimeType(mimeType, shortcutDetails);
-  return isPreviewableImage(eff, fileName) || isPreviewablePdf(eff);
+  return isPreviewableImage(eff, fileName) || isPreviewablePdf(eff) || isAudioFile(eff, fileName);
 }
 
 export function extractFolderIdFromInput(raw: string): string {
@@ -242,15 +310,10 @@ export function getFileIconMeta(
   if (effMime.startsWith('video/')) {
     return { Icon: FileVideo, colorClass: 'text-[#D93025]', label: 'Wideo' };
   }
-  if (effMime.startsWith('audio/')) {
+  if (isAudioFile(effMime, fileName)) {
     return { Icon: FileAudio, colorClass: 'text-[#00897B]', label: 'Audio' };
   }
-  if (
-    effMime.includes('zip') ||
-    effMime.includes('tar') ||
-    effMime.includes('gzip') ||
-    effMime.includes('compressed')
-  ) {
+  if (isArchiveFile(effMime, fileName)) {
     return { Icon: FileArchive, colorClass: 'text-[#E37400]', label: 'Archiwum' };
   }
   if (

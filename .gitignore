@@ -12,4 +12,5 @@ coverage/
 *.pem
 *.key
 public/assets/aistudio/
+.dualdrive-data/
 

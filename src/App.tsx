@@ -21,14 +21,26 @@ import { GlobalSearchPanel } from './components/GlobalSearchPanel';
 import { LoginScreen } from './components/LoginScreen';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PreviewModal } from './components/PreviewModal';
+import { PublicSharedView } from './components/PublicSharedView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SetupModal } from './components/SetupModal';
+import {
+  AddToSharedCollectionModal,
+  SharedCollectionFormModal,
+} from './components/SharedCollectionModal';
 import { TransferToastBar } from './components/TransferToastBar';
 import { UnifiedDriveView, type UnifiedNavTab } from './components/UnifiedDriveView';
+import {
+  UploadConflictModal,
+  suggestUniqueUploadName,
+  type UploadConflictItem,
+  type UploadConflictResolution,
+} from './components/UploadConflictModal';
 import { UploadTargetModal } from './components/UploadTargetModal';
 import {
   authorizedFetch,
   connectDriveAccountOAuth,
+  formatShareCode,
   getCachedAuthUser,
   getConfiguredApiBaseUrl,
   getCurrentIdToken,
@@ -38,13 +50,16 @@ import {
   getSavedRtdbUrl,
   isAdminEmail,
   isBrowserOnlyDriveMode,
+  normalizeShareCode,
   readJsonSafe,
   removeFolderFromRtdb,
+  removeSharedCollectionFromRtdb,
   removeStarredFromRtdb,
   resolveApiUrl,
   saveAccountsToRtdb,
   saveCachedAuthUser,
   saveShareToRtdb,
+  saveSharedCollectionToRtdb,
   saveStarredToRtdb,
   signOutFirebase,
   subscribeAccessRequestsFromRtdb,
@@ -52,12 +67,15 @@ import {
   subscribeAuthState,
   subscribeDriveOAuthTokens,
   subscribeFoldersFromRtdb,
+  subscribeSharedCollectionsFromRtdb,
   subscribeSharedWithMeFromRtdb,
   subscribeStarredFromRtdb,
   subscribeUserAccessStatus,
+  syncSharedCollectionsToServer,
   translateAuthError,
   upsertFolderInRtdb,
 } from './firebase';
+import { downloadItemsAsZip } from './utils/authorizedMedia';
 import { uploadFileDirectlyToGoogleDrive } from './utils/driveBrowserApi';
 import type { AuthUserSummary, UserAccessEvaluation } from './firebase';
 import type {
@@ -69,6 +87,8 @@ import type {
   FolderStatsResponse,
   SavedFolderRecord,
   ServiceStatus,
+  SharedCollection,
+  SharedCollectionItem,
   ToastMessage,
   TransferProgressItem,
   ViewMode,
@@ -78,8 +98,12 @@ import {
   formatBytes,
   getEffectiveDriveId,
   isFolder,
-  isPreviewable,
 } from './utils/formatters';
+import {
+  getUploadBatchSummaryLabel,
+  normalizeToUploadBatch,
+  type ExtractedUploadBatch,
+} from './utils/folderUpload';
 
 interface UnifiedBreadcrumb extends BreadcrumbItem {
   accountId: string;
@@ -109,7 +133,39 @@ function loadInitialViewMode(): ViewMode {
   return saved === 'list' ? 'list' : 'grid';
 }
 
+function isPublicSharedLocation(): boolean {
+  if (typeof window === 'undefined') return false;
+  const path = window.location.pathname;
+  const hash = window.location.hash || '';
+  return (
+    path === '/shared' ||
+    path.startsWith('/shared/') ||
+    hash === '#/shared' ||
+    hash.startsWith('#/shared/') ||
+    hash.startsWith('#/shared?')
+  );
+}
+
 export default function App() {
+  const [isPublicRoute, setIsPublicRoute] = useState<boolean>(isPublicSharedLocation);
+
+  useEffect(() => {
+    const syncRoute = () => setIsPublicRoute(isPublicSharedLocation());
+    window.addEventListener('popstate', syncRoute);
+    window.addEventListener('hashchange', syncRoute);
+    return () => {
+      window.removeEventListener('popstate', syncRoute);
+      window.removeEventListener('hashchange', syncRoute);
+    };
+  }, []);
+
+  if (isPublicRoute) {
+    return <PublicSharedView />;
+  }
+  return <AuthenticatedApp />;
+}
+
+function AuthenticatedApp() {
   const [cachedUserHint] = useState<AuthUserSummary | null>(getCachedAuthUser);
   const [authLoading, setAuthLoading] = useState(true);
   const [authUser, setAuthUser] = useState<AuthUserSummary | null>(null);
@@ -137,6 +193,19 @@ export default function App() {
   const starredFilesRef = useRef<DriveFile[]>([]);
   starredFilesRef.current = starredFiles;
 
+  const [sharedCollections, setSharedCollections] = useState<SharedCollection[]>([]);
+  const sharedCollectionsRef = useRef<SharedCollection[]>([]);
+  sharedCollectionsRef.current = sharedCollections;
+  const [activeCollectionId, setActiveCollectionId] = useState<string | null>(null);
+  const [collectionFormModal, setCollectionFormModal] = useState<{
+    mode: 'create' | 'edit';
+    collection?: SharedCollection;
+    preselectedItems?: DriveFile[];
+  } | null>(null);
+  const [addToCollectionItems, setAddToCollectionItems] = useState<DriveFile[] | null>(null);
+  const [deleteCollectionTarget, setDeleteCollectionTarget] = useState<SharedCollection | null>(null);
+  const [driveTokensVersion, setDriveTokensVersion] = useState(0);
+
   const [rtdbUrl] = useState<string>(getSavedRtdbUrl);
   const [rtdbError, setRtdbError] = useState<string | null>(null);
   const migratedKeysRef = useRef<Set<string>>(new Set());
@@ -157,6 +226,7 @@ export default function App() {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   const [pendingUpload, setPendingUpload] = useState<{
+    batch: ExtractedUploadBatch;
     files: File[];
     currentFolderTarget?: {
       folderId: string;
@@ -165,6 +235,25 @@ export default function App() {
       accountName: string;
     } | null;
     defaultAccountId?: string;
+    targetCollectionId?: string;
+  } | null>(null);
+
+  const [pendingConflict, setPendingConflict] = useState<{
+    batch: ExtractedUploadBatch;
+    targetFolderId: string;
+    targetLabel: string;
+    accountId?: string;
+    driveOAuthToken: string;
+    conflicts: UploadConflictItem[];
+    existingNamesLower: Set<string>;
+    existingByLowerName: Map<string, DriveFile>;
+    targetCollectionId?: string;
+  } | null>(null);
+
+  const [folderPrepareState, setFolderPrepareState] = useState<{
+    active: boolean;
+    label?: string;
+    message?: string;
   } | null>(null);
 
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
@@ -282,6 +371,8 @@ export default function App() {
         setSavedFolders([]);
         setSharedFiles([]);
         setStarredFiles([]);
+        setSharedCollections([]);
+        setActiveCollectionId(null);
         setAccessRequests([]);
         setApprovedUids(new Set());
         setAccessEvaluation({ status: 'checking', request: null });
@@ -337,6 +428,8 @@ export default function App() {
       setSavedFolders([]);
       setSharedFiles([]);
       setStarredFiles([]);
+      setSharedCollections([]);
+      setActiveCollectionId(null);
       setUnifiedBreadcrumbs([]);
       setUnifiedFiles([]);
       await signOutFirebase();
@@ -431,11 +524,16 @@ export default function App() {
       setStarredFiles(items);
     });
 
+    const unsubCollections = subscribeSharedCollectionsFromRtdb(rtdbUrl, authUserUid, (cols) => {
+      setSharedCollections(cols);
+    });
+
     return () => {
       unsubAccounts();
       unsubFolders();
       unsubShared();
       unsubStarred();
+      unsubCollections();
     };
   }, [authUserUid, authUserEmail, sessionReady, isAccessApproved, rtdbUrl]);
 
@@ -470,7 +568,7 @@ export default function App() {
       (a) =>
         `${a.id}:${a.folderId}:${(a.additionalFolders || [])
           .map((lf) => lf.folderId)
-          .join(',')}:${a.quotaLimitGb ?? 15}:${a.extraUsedGb ?? 0}`
+          .join(',')}:${a.quotaLimitGb ?? 15}:${a.extraUsedGb ?? 0}:${a.bufferGb ?? 0}`
     )
     .join('|');
 
@@ -487,10 +585,16 @@ export default function App() {
       for (const acc of valid) {
         const limitBytes = Math.round((acc.quotaLimitGb || 15) * 1024 * 1024 * 1024);
         const extraBytes = Math.round((acc.extraUsedGb || 0) * 1024 * 1024 * 1024);
+        const bufferBytes = Math.round((acc.bufferGb || 0) * 1024 * 1024 * 1024);
         next[acc.id] = next[acc.id]
           ? {
               ...next[acc.id],
+              bufferBytes,
               limitBytes,
+              freeBytes: Math.max(
+                0,
+                limitBytes - (next[acc.id].usedBytes ?? extraBytes) - bufferBytes
+              ),
               loading: true,
             }
           : {
@@ -498,8 +602,9 @@ export default function App() {
               folderId: acc.folderId,
               folderBytes: 0,
               usedBytes: extraBytes,
+              bufferBytes,
               limitBytes,
-              freeBytes: Math.max(0, limitBytes - extraBytes),
+              freeBytes: Math.max(0, limitBytes - extraBytes - bufferBytes),
               fileCount: 0,
               folderCount: 0,
               canUpload: true,
@@ -522,6 +627,7 @@ export default function App() {
               .filter(Boolean),
             quotaLimitGb: a.quotaLimitGb || 15,
             extraUsedGb: a.extraUsedGb || 0,
+            bufferGb: a.bufferGb || 0,
             oauthToken: resolveAccountInfo(a.id).explicitToken || undefined,
           })),
         }),
@@ -707,11 +813,27 @@ export default function App() {
   useEffect(() => {
     if (!authUserUid || !sessionReady || !isAccessApproved) return;
     return subscribeDriveOAuthTokens(() => {
+      setDriveTokensVersion((v) => v + 1);
       void fetchStatus();
       void fetchUnifiedFiles();
       void refreshAccountsStorage();
     });
   }, [authUserUid, sessionReady, isAccessApproved, fetchStatus, fetchUnifiedFiles, refreshAccountsStorage]);
+
+  // Keep backend public /shared store synced with user's collections and current tokens
+  useEffect(() => {
+    if (!authUserUid || !sessionReady || !isAccessApproved) return;
+    const tokenMap: Record<string, string> = {};
+    for (const acc of accounts) {
+      const tok =
+        getExplicitDriveOAuthForAccount(acc.id, acc.email)?.accessToken ||
+        getDriveOAuthTokenForAccount(acc.id, acc.email)?.accessToken;
+      if (tok) {
+        tokenMap[acc.id] = tok;
+      }
+    }
+    void syncSharedCollectionsToServer(sharedCollections, tokenMap);
+  }, [authUserUid, sessionReady, isAccessApproved, sharedCollections, accounts, driveTokensVersion]);
 
   const calculateAndSaveFolderToRtdb = useCallback(
     async (
@@ -727,8 +849,10 @@ export default function App() {
         setCalculatingFolderId(folderId);
       }
       try {
+        const folderToken = accountId ? resolveAccountInfo(accountId).token : null;
         const res = await authorizedFetch(
-          `/api/drive/folder-stats/${encodeURIComponent(folderId)}`
+          `/api/drive/folder-stats/${encodeURIComponent(folderId)}`,
+          { driveOAuthToken: folderToken }
         );
         const data = await readJsonSafe<FolderStatsResponse & { error?: string }>(
           res,
@@ -776,6 +900,31 @@ export default function App() {
       }
     },
     [authUserUid, rtdbUrl, addToast]
+  );
+
+  const handleFetchFolderStats = useCallback(
+    async (folderId: string, accountId?: string): Promise<FolderStatsResponse | null> => {
+      if (!folderId) return null;
+      const folderToken = resolveAccountInfo(accountId).token;
+      try {
+        const res = await authorizedFetch(
+          `/api/drive/folder-stats/${encodeURIComponent(folderId)}`,
+          { driveOAuthToken: folderToken }
+        );
+        if (!res.ok) return null;
+        const data = await readJsonSafe<FolderStatsResponse>(
+          res,
+          'Nie udało się pobrać liczby plików w folderze.'
+        );
+        if (typeof data?.fileCount === 'number') {
+          return data;
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    },
+    []
   );
 
   const autoResolvedFolderIdsRef = useRef<Set<string>>(new Set());
@@ -1038,16 +1187,22 @@ export default function App() {
     };
   };
 
-  const uploadFilesDirectly = (
-    filesToUpload: File[],
+  const uploadBatchDirectly = (
+    batch: ExtractedUploadBatch,
     targetFolderId: string,
     targetLabel: string,
     accountId?: string,
-    explicitTokenOverride?: string
+    explicitTokenOverride?: string,
+    options?: {
+      onUploadedRootItems?: (createdFiles: DriveFile[]) => void;
+    }
   ) => {
+    if (batch.files.length === 0 && batch.emptyFolders.length === 0) return;
+
     const CHUNK_SIZE = 2 * 1024 * 1024;
     const accInfo = resolveAccountInfo(accountId);
     const driveOAuthToken = explicitTokenOverride || accInfo.token;
+    const summaryLabel = getUploadBatchSummaryLabel(batch);
 
     if (!driveOAuthToken) {
       setOAuthConnectError(null);
@@ -1056,71 +1211,295 @@ export default function App() {
         accountName: accInfo.account?.name || targetLabel,
         accountEmail: accInfo.accountEmail,
         actionSummary:
-          filesToUpload.length === 1
-            ? `Wysyłanie pliku: ${filesToUpload[0].name}`
-            : `Wysyłanie ${filesToUpload.length} plików do: ${targetLabel}`,
+          batch.files.length === 1 && batch.rootFolderNames.length === 0
+            ? `Wysyłanie pliku: ${batch.files[0].file.name}`
+            : `Wysyłanie (${summaryLabel}) do: ${targetLabel}`,
         retry: (newToken) => {
-          uploadFilesDirectly(filesToUpload, targetFolderId, targetLabel, accountId, newToken);
+          uploadBatchDirectly(batch, targetFolderId, targetLabel, accountId, newToken, options);
         },
       });
       return;
     }
 
-    let oauthPromptQueued = false;
+    const batchTransferId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-    filesToUpload.forEach((file) => {
-      void (async () => {
-        const transferId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        setTransfers((prev) => [
-          ...prev,
-          {
-            id: transferId,
-            fileName: file.name,
-            mode: 'upload',
-            targetLabel,
-            progress: 0,
-            status: 'active',
+    void (async () => {
+      // Collect every unique subfolder path in the batch (from files + emptyFolders)
+      const folderPathSet = new Set<string>();
+      for (const entry of batch.files) {
+        const parts = entry.relativePath.split('/').filter(Boolean);
+        for (let i = 1; i < parts.length; i += 1) {
+          folderPathSet.add(parts.slice(0, i).join('/'));
+        }
+      }
+      for (const dirPath of batch.emptyFolders) {
+        const parts = dirPath.split('/').filter(Boolean);
+        for (let i = 1; i <= parts.length; i += 1) {
+          folderPathSet.add(parts.slice(0, i).join('/'));
+        }
+      }
+      const uniqueFolderPaths = Array.from(folderPathSet).sort((a, b) => {
+        const depthDiff = a.split('/').length - b.split('/').length;
+        return depthDiff !== 0 ? depthDiff : a.localeCompare(b);
+      });
+
+      setFolderPrepareState(null);
+      setTransfers((prev) => [
+        ...prev,
+        {
+          id: batchTransferId,
+          fileName: summaryLabel,
+          mode: 'upload',
+          targetLabel,
+          progress: 0,
+          status: 'active',
+          message:
+            batch.trashFolderIdsBeforeCreate && batch.trashFolderIdsBeforeCreate.length > 0
+              ? 'Podmienianie istniejącego folderu...'
+              : uniqueFolderPaths.length > 0
+              ? `Tworzenie struktury folderów (${uniqueFolderPaths.length})...`
+              : batch.files.length > 1
+              ? `Przesyłanie: 0 / ${batch.files.length} plików...`
+              : 'Wysyłanie pliku...',
+        },
+      ]);
+
+      const promptOAuthRetry = (summary: string) => {
+        setTransfers((prev) => prev.filter((t) => t.id !== batchTransferId));
+        setOAuthConnectError(null);
+        setPendingOAuthAction({
+          accountId: accInfo.account?.id || accountId || '',
+          accountName: accInfo.account?.name || targetLabel,
+          accountEmail: accInfo.accountEmail,
+          actionSummary: summary,
+          retry: (newToken) => {
+            uploadBatchDirectly(batch, targetFolderId, targetLabel, accountId, newToken, options);
           },
-        ]);
+        });
+      };
 
-        const markSuccess = () => {
-          setTransfers((prev) => prev.filter((t) => t.id !== transferId));
-          addToast({
-            type: 'success',
-            title: `Wysłano do: ${targetLabel}`,
-            description: file.name,
-          });
-          void fetchUnifiedFiles();
-          void refreshSavedFolderStatsQuietly(targetFolderId);
-          void refreshAccountsStorage();
-        };
+      if (batch.trashFolderIdsBeforeCreate && batch.trashFolderIdsBeforeCreate.length > 0) {
+        for (const oldFolderId of batch.trashFolderIdsBeforeCreate) {
+          try {
+            const delRes = await authorizedFetch(
+              `/api/drive/files/${encodeURIComponent(oldFolderId)}?parentId=${encodeURIComponent(
+                targetFolderId
+              )}`,
+              { method: 'DELETE', driveOAuthToken }
+            );
+            if (!delRes.ok) {
+              const delData = await readJsonSafe<{ error?: string; code?: string }>(
+                delRes,
+                'Nie udało się podmienić istniejącego folderu.'
+              );
+              if (delData.code === 'DRIVE_OAUTH_REQUIRED') {
+                promptOAuthRetry(`Połącz konto Google, aby podmienić folder w: ${targetLabel}`);
+                return;
+              }
+              throw new Error(delData.error || 'Nie udało się podmienić istniejącego folderu.');
+            }
+          } catch (err) {
+            const msg =
+              err instanceof Error && err.message
+                ? err.message
+                : 'Nie udało się podmienić istniejącego folderu.';
+            setTransfers((prev) =>
+              prev.map((t) =>
+                t.id === batchTransferId ? { ...t, status: 'error', message: msg } : t
+              )
+            );
+            addToast({
+              type: 'error',
+              title: 'Błąd podmieniania folderu',
+              description: msg,
+            });
+            return;
+          }
+        }
+      }
 
-        const markError = (errMsg: string) => {
-          setTransfers((prev) =>
-            prev.map((t) =>
-              t.id === transferId ? { ...t, status: 'error', message: errMsg } : t
-            )
-          );
-          addToast({
-            type: 'error',
-            title: `Błąd wysyłania (${file.name})`,
-            description: errMsg,
-          });
-        };
+      const folderIdMap = new Map<string, string>([['', targetFolderId]]);
+      const createdRootItems: DriveFile[] = [];
+
+      // Create nested subfolders level-by-level (parents always exist before children)
+      if (uniqueFolderPaths.length > 0) {
+        const byDepth = new Map<number, string[]>();
+        for (const p of uniqueFolderPaths) {
+          const d = p.split('/').length;
+          const list = byDepth.get(d) || [];
+          list.push(p);
+          byDepth.set(d, list);
+        }
+        const depths = Array.from(byDepth.keys()).sort((a, b) => a - b);
+
+        for (const depth of depths) {
+          const pathsAtDepth = byDepth.get(depth) || [];
+          for (let i = 0; i < pathsAtDepth.length; i += 3) {
+            const slice = pathsAtDepth.slice(i, i + 3);
+            try {
+              await Promise.all(
+                slice.map(async (relDirPath) => {
+                  const lastSlash = relDirPath.lastIndexOf('/');
+                  const parentRel = lastSlash >= 0 ? relDirPath.slice(0, lastSlash) : '';
+                  const folderName =
+                    lastSlash >= 0 ? relDirPath.slice(lastSlash + 1) : relDirPath;
+                  const parentDriveId = folderIdMap.get(parentRel) || targetFolderId;
+
+                  const res = await authorizedFetch('/api/drive/folder', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    driveOAuthToken,
+                    body: JSON.stringify({ name: folderName, parentId: parentDriveId }),
+                  });
+                  const data = await readJsonSafe<{
+                    file?: DriveFile;
+                    error?: string;
+                    code?: string;
+                  }>(res, `Nie udało się utworzyć folderu „${folderName}”.`);
+                  if (!res.ok) {
+                    const err = new Error(
+                      data.error || `Nie udało się utworzyć folderu „${folderName}”.`
+                    ) as Error & { code?: string };
+                    err.code = data.code;
+                    throw err;
+                  }
+                  if (data.file?.id) {
+                    folderIdMap.set(relDirPath, data.file.id);
+                    if (!relDirPath.includes('/')) {
+                      createdRootItems.push({
+                        ...data.file,
+                        sourceAccountId: accountId || '',
+                        sourceAccountName: accInfo.accountName,
+                        sourceAccountEmail: accInfo.accountEmail,
+                      });
+                    }
+                  }
+                })
+              );
+            } catch (err) {
+              const code =
+                err && typeof err === 'object' ? (err as { code?: string }).code : undefined;
+              const msg =
+                err instanceof Error && err.message
+                  ? err.message
+                  : 'Nie udało się utworzyć struktury folderów.';
+              if (code === 'DRIVE_OAUTH_REQUIRED') {
+                promptOAuthRetry(
+                  `Połącz konto Google, aby utworzyć foldery w: ${targetLabel}`
+                );
+                return;
+              }
+              setTransfers((prev) =>
+                prev.map((t) =>
+                  t.id === batchTransferId ? { ...t, status: 'error', message: msg } : t
+                )
+              );
+              addToast({
+                type: 'error',
+                title: 'Błąd tworzenia folderu',
+                description: msg,
+              });
+              return;
+            }
+          }
+        }
+      }
+
+      const totalFiles = batch.files.length;
+      if (totalFiles === 0) {
+        setTransfers((prev) => prev.filter((t) => t.id !== batchTransferId));
+        addToast({
+          type: 'success',
+          title: `Wysłano do: ${targetLabel}`,
+          description:
+            uniqueFolderPaths.length === 1
+              ? `Utworzono folder „${uniqueFolderPaths[0]}”`
+              : `Utworzono ${uniqueFolderPaths.length} folderów`,
+        });
+        if (options?.onUploadedRootItems && createdRootItems.length > 0) {
+          options.onUploadedRootItems(createdRootItems);
+        }
+        void fetchUnifiedFiles();
+        void refreshSavedFolderStatsQuietly(targetFolderId);
+        void refreshAccountsStorage();
+        return;
+      }
+
+      const perFileLoaded = new Array<number>(totalFiles).fill(0);
+      const perFileTotal = batch.files.map((e) => Math.max(1, e.file.size || 0));
+      const grandTotalBytes = Math.max(
+        1,
+        perFileTotal.reduce((sum, val) => sum + val, 0)
+      );
+
+      let completedCount = 0;
+      let succeededCount = 0;
+      let failedCount = 0;
+      let lastErrorMsg = '';
+      let oauthAborted = false;
+      let lastProgressUiAt = 0;
+
+      const updateBatchProgress = (force = false) => {
+        const now = Date.now();
+        if (!force && now - lastProgressUiAt < 100) return;
+        lastProgressUiAt = now;
+
+        let loadedSum = 0;
+        for (let idx = 0; idx < totalFiles; idx += 1) {
+          loadedSum += perFileLoaded[idx];
+        }
+        const pct =
+          completedCount >= totalFiles
+            ? 100
+            : Math.min(99, Math.round((loadedSum / grandTotalBytes) * 100));
+
+        const statusMessage =
+          totalFiles > 1
+            ? `Przesyłanie: ${completedCount} / ${totalFiles} plików...`
+            : 'Wysyłanie pliku...';
+
+        setTransfers((prev) =>
+          prev.map((t) =>
+            t.id === batchTransferId
+              ? { ...t, progress: pct, message: statusMessage }
+              : t
+          )
+        );
+      };
+
+      const uploadSingleEntry = async (entryIndex: number) => {
+        if (oauthAborted) return;
+        const entry = batch.files[entryIndex];
+        const file = entry.file;
+        const lastSlash = entry.relativePath.lastIndexOf('/');
+        const parentRel = lastSlash >= 0 ? entry.relativePath.slice(0, lastSlash) : '';
+        const entryParentId = folderIdMap.get(parentRel) || targetFolderId;
 
         try {
+          const uploadFileName = entry.relativePath.split('/').pop() || file.name;
+
           if (isBrowserOnlyDriveMode()) {
-            await uploadFileDirectlyToGoogleDrive({
+            const uploadedDriveFile = await uploadFileDirectlyToGoogleDrive({
               file,
-              parentId: targetFolderId,
+              parentId: entryParentId,
               accessToken: driveOAuthToken,
+              fileNameOverride: uploadFileName,
+              overwriteFileId: entry.overwriteFileId,
               onProgress: (pct) => {
-                setTransfers((prev) =>
-                  prev.map((t) => (t.id === transferId ? { ...t, progress: pct } : t))
-                );
+                perFileLoaded[entryIndex] = Math.round((pct / 100) * perFileTotal[entryIndex]);
+                updateBatchProgress(false);
               },
             });
-            markSuccess();
+            if (!entry.relativePath.includes('/') && uploadedDriveFile?.id) {
+              createdRootItems.push({
+                ...uploadedDriveFile,
+                sourceAccountId: accountId || '',
+                sourceAccountName: accInfo.accountName,
+                sourceAccountEmail: accInfo.accountEmail,
+              });
+            }
+            perFileLoaded[entryIndex] = perFileTotal[entryIndex];
+            succeededCount += 1;
             return;
           }
 
@@ -1132,38 +1511,49 @@ export default function App() {
               token = null;
             }
             const formData = new FormData();
-            formData.append('parentId', targetFolderId);
+            formData.append('parentId', entryParentId);
+            formData.append('name', uploadFileName);
+            if (entry.overwriteFileId) {
+              formData.append('overwriteFileId', entry.overwriteFileId);
+            }
             formData.append('file', file);
             const result = await sendFormUploadWithProgress(
-              resolveApiUrl(`/api/drive/upload?parentId=${encodeURIComponent(targetFolderId)}`),
+              resolveApiUrl(`/api/drive/upload?parentId=${encodeURIComponent(entryParentId)}`),
               formData,
               token,
               driveOAuthToken,
               (pct) => {
-                setTransfers((prev) =>
-                  prev.map((t) => (t.id === transferId ? { ...t, progress: pct } : t))
-                );
+                perFileLoaded[entryIndex] = Math.round((pct / 100) * perFileTotal[entryIndex]);
+                updateBatchProgress(false);
               }
             );
             if (result.status >= 200 && result.status < 300) {
-              markSuccess();
+              if (!entry.relativePath.includes('/')) {
+                try {
+                  const parsed = JSON.parse(result.responseText) as { file?: DriveFile };
+                  if (parsed.file?.id) {
+                    createdRootItems.push({
+                      ...parsed.file,
+                      sourceAccountId: accountId || '',
+                      sourceAccountName: accInfo.accountName,
+                      sourceAccountEmail: accInfo.accountEmail,
+                    });
+                  }
+                } catch {
+                  // Ignore JSON parse error
+                }
+              }
+              perFileLoaded[entryIndex] = perFileTotal[entryIndex];
+              succeededCount += 1;
             } else if (parseErrorCode(result.responseText) === 'DRIVE_OAUTH_REQUIRED') {
-              setTransfers((prev) => prev.filter((t) => t.id !== transferId));
-              if (!oauthPromptQueued) {
-                oauthPromptQueued = true;
-                setOAuthConnectError(null);
-                setPendingOAuthAction({
-                  accountId: accInfo.account?.id || accountId || '',
-                  accountName: accInfo.account?.name || targetLabel,
-                  accountEmail: accInfo.accountEmail,
-                  actionSummary: `Ponowne połączenie wymagane do wysłania (${filesToUpload.length} pl.)`,
-                  retry: (newToken) => {
-                    uploadFilesDirectly(filesToUpload, targetFolderId, targetLabel, accountId, newToken);
-                  },
-                });
+              if (!oauthAborted) {
+                oauthAborted = true;
+                promptOAuthRetry(
+                  `Ponowne połączenie wymagane do wysłania (${summaryLabel})`
+                );
               }
             } else {
-              markError(
+              throw new Error(
                 extractUploadErrorText(
                   result.status,
                   result.responseText,
@@ -1179,29 +1569,22 @@ export default function App() {
             headers: { 'Content-Type': 'application/json' },
             driveOAuthToken,
             body: JSON.stringify({
-              parentId: targetFolderId,
-              name: file.name,
+              parentId: entryParentId,
+              name: uploadFileName,
               mimeType: file.type || 'application/octet-stream',
               size: file.size,
+              ...(entry.overwriteFileId ? { overwriteFileId: entry.overwriteFileId } : {}),
             }),
           });
 
           const initText = await initRes.text();
           if (!initRes.ok) {
             if (parseErrorCode(initText) === 'DRIVE_OAUTH_REQUIRED') {
-              setTransfers((prev) => prev.filter((t) => t.id !== transferId));
-              if (!oauthPromptQueued) {
-                oauthPromptQueued = true;
-                setOAuthConnectError(null);
-                setPendingOAuthAction({
-                  accountId: accInfo.account?.id || accountId || '',
-                  accountName: accInfo.account?.name || targetLabel,
-                  accountEmail: accInfo.accountEmail,
-                  actionSummary: `Połącz konto Google, aby wysłać do: ${targetLabel}`,
-                  retry: (newToken) => {
-                    uploadFilesDirectly(filesToUpload, targetFolderId, targetLabel, accountId, newToken);
-                  },
-                });
+              if (!oauthAborted) {
+                oauthAborted = true;
+                promptOAuthRetry(
+                  `Połącz konto Google, aby wysłać do: ${targetLabel}`
+                );
               }
               return;
             }
@@ -1227,6 +1610,7 @@ export default function App() {
 
           let offset = 0;
           while (offset < file.size) {
+            if (oauthAborted) return;
             const end = Math.min(offset + CHUNK_SIZE, file.size) - 1;
             const chunkBlob = file.slice(offset, end + 1);
 
@@ -1252,13 +1636,8 @@ export default function App() {
               chunkBlob,
               chunkHeaders,
               (loadedInChunk) => {
-                const overall = Math.min(
-                  99,
-                  Math.round(((offset + loadedInChunk) / file.size) * 100)
-                );
-                setTransfers((prev) =>
-                  prev.map((t) => (t.id === transferId ? { ...t, progress: overall } : t))
-                );
+                perFileLoaded[entryIndex] = Math.min(file.size, offset + loadedInChunk);
+                updateBatchProgress(false);
               }
             );
 
@@ -1272,42 +1651,408 @@ export default function App() {
               );
             }
 
+            if (end + 1 >= file.size && !entry.relativePath.includes('/')) {
+              try {
+                const parsed = JSON.parse(chunkResult.responseText) as { file?: DriveFile };
+                if (parsed.file?.id) {
+                  createdRootItems.push({
+                    ...parsed.file,
+                    sourceAccountId: accountId || '',
+                    sourceAccountName: accInfo.accountName,
+                    sourceAccountEmail: accInfo.accountEmail,
+                  });
+                }
+              } catch {
+                // Ignore JSON parse error
+              }
+            }
+
             offset = end + 1;
-            const chunkPct = Math.round((offset / file.size) * 100);
-            setTransfers((prev) =>
-              prev.map((t) => (t.id === transferId ? { ...t, progress: chunkPct } : t))
-            );
+            perFileLoaded[entryIndex] = offset;
+            updateBatchProgress(false);
           }
 
-          markSuccess();
+          perFileLoaded[entryIndex] = perFileTotal[entryIndex];
+          succeededCount += 1;
         } catch (err) {
-          const message =
+          failedCount += 1;
+          lastErrorMsg =
             err instanceof Error && err.message
               ? err.message
               : 'Wysyłanie pliku nie powiodło się.';
-          markError(message);
+        } finally {
+          completedCount += 1;
+          updateBatchProgress(true);
         }
-      })();
+      };
+
+      const concurrency = Math.min(4, totalFiles);
+      let cursor = 0;
+      await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          while (!oauthAborted) {
+            const idx = cursor;
+            cursor += 1;
+            if (idx >= totalFiles) break;
+            await uploadSingleEntry(idx);
+          }
+        })
+      );
+
+      if (oauthAborted) return;
+
+      if (succeededCount === 0 && failedCount > 0) {
+        setTransfers((prev) =>
+          prev.map((t) =>
+            t.id === batchTransferId
+              ? { ...t, status: 'error', message: lastErrorMsg || 'Wysyłanie nie powiodło się.' }
+              : t
+          )
+        );
+        addToast({
+          type: 'error',
+          title:
+            totalFiles === 1
+              ? `Błąd wysyłania (${batch.files[0].file.name})`
+              : `Błąd wysyłania (${totalFiles} plików)`,
+          description: lastErrorMsg || 'Wysyłanie nie powiodło się.',
+        });
+        return;
+      }
+
+      setTransfers((prev) => prev.filter((t) => t.id !== batchTransferId));
+
+      if (failedCount === 0) {
+        const desc =
+          totalFiles === 1 && batch.rootFolderNames.length === 0
+            ? batch.files[0].file.name
+            : batch.rootFolderNames.length === 1
+            ? `Folder „${batch.rootFolderNames[0]}” — przesłano ${succeededCount} plików`
+            : batch.rootFolderNames.length > 1
+            ? `${batch.rootFolderNames.length} foldery — przesłano ${succeededCount} plików`
+            : `Przesłano ${succeededCount} plików`;
+        addToast({
+          type: 'success',
+          title: `Wysłano do: ${targetLabel}`,
+          description: desc,
+        });
+      } else {
+        addToast({
+          type: 'info',
+          title: `Wysłano częściowo do: ${targetLabel}`,
+          description: `Przesłano ${succeededCount} z ${totalFiles} plików (${failedCount} błędów).`,
+        });
+      }
+
+      if (options?.onUploadedRootItems && createdRootItems.length > 0) {
+        options.onUploadedRootItems(createdRootItems);
+      }
+
+      void fetchUnifiedFiles();
+      void refreshSavedFolderStatsQuietly(targetFolderId);
+      void refreshAccountsStorage();
+    })();
+  };
+
+  const listTargetFolderChildren = async (
+    folderId: string,
+    driveOAuthToken: string
+  ): Promise<DriveFile[]> => {
+    const existing: DriveFile[] = [];
+    let pageToken: string | null = null;
+    let pageCount = 0;
+    do {
+      const params = new URLSearchParams();
+      params.set('folderId', folderId);
+      if (pageToken) params.set('pageToken', pageToken);
+      const res = await authorizedFetch(`/api/drive/files?${params.toString()}`, {
+        driveOAuthToken,
+      });
+      if (!res.ok) break;
+      const data = await readJsonSafe<{ files?: DriveFile[]; nextPageToken?: string | null }>(
+        res,
+        'Nie udało się sprawdzić zawartości folderu.'
+      );
+      if (Array.isArray(data.files)) {
+        existing.push(...data.files);
+      }
+      pageToken = data.nextPageToken || null;
+      pageCount += 1;
+    } while (pageToken && pageCount < 30);
+    return existing;
+  };
+
+  const prepareUploadAndCheckConflicts = async (
+    batch: ExtractedUploadBatch,
+    targetFolderId: string,
+    targetLabel: string,
+    accountId?: string,
+    explicitTokenOverride?: string,
+    targetCollectionId?: string
+  ) => {
+    if (batch.files.length === 0 && batch.emptyFolders.length === 0) {
+      setFolderPrepareState(null);
+      return;
+    }
+
+    const accInfo = resolveAccountInfo(accountId);
+    const driveOAuthToken = explicitTokenOverride || accInfo.token;
+    const summaryLabel = getUploadBatchSummaryLabel(batch);
+
+    if (!driveOAuthToken) {
+      setFolderPrepareState(null);
+      setOAuthConnectError(null);
+      setPendingOAuthAction({
+        accountId: accInfo.account?.id || accountId || '',
+        accountName: accInfo.account?.name || targetLabel,
+        accountEmail: accInfo.accountEmail,
+        actionSummary: `Wysyłanie (${summaryLabel}) do: ${targetLabel}`,
+        retry: (newToken) => {
+          void prepareUploadAndCheckConflicts(
+            batch,
+            targetFolderId,
+            targetLabel,
+            accountId,
+            newToken,
+            targetCollectionId
+          );
+        },
+      });
+      return;
+    }
+
+    setFolderPrepareState({
+      active: true,
+      label: summaryLabel,
+      message: 'Sprawdzanie duplikatów nazw w folderze...',
+    });
+
+    try {
+      const existingChildren = await listTargetFolderChildren(targetFolderId, driveOAuthToken);
+      const existingByLowerName = new Map<string, DriveFile>();
+      const existingNamesLower = new Set<string>();
+
+      for (const item of existingChildren) {
+        const lower = (item.name || '').trim().toLowerCase();
+        if (!lower) continue;
+        existingNamesLower.add(lower);
+        if (!existingByLowerName.has(lower)) {
+          existingByLowerName.set(lower, item);
+        }
+      }
+
+      const conflicts: UploadConflictItem[] = [];
+      const seenConflictKeys = new Set<string>();
+
+      for (const folderName of batch.rootFolderNames) {
+        const lower = folderName.trim().toLowerCase();
+        if (!lower) continue;
+        const match = existingByLowerName.get(lower);
+        if (match && !seenConflictKeys.has(`folder:${lower}`)) {
+          seenConflictKeys.add(`folder:${lower}`);
+          conflicts.push({
+            kind: 'folder',
+            name: folderName,
+            existingId: getEffectiveDriveId(match),
+          });
+        }
+      }
+
+      for (const entry of batch.files) {
+        if (entry.relativePath.includes('/')) continue;
+        const fileName = entry.relativePath.trim() || entry.file.name;
+        const lower = fileName.toLowerCase();
+        const match = existingByLowerName.get(lower);
+        if (match && !seenConflictKeys.has(`file:${lower}`)) {
+          seenConflictKeys.add(`file:${lower}`);
+          conflicts.push({
+            kind: 'file',
+            name: fileName,
+            existingId: getEffectiveDriveId(match),
+            existingSize: match.size,
+          });
+        }
+      }
+
+      if (conflicts.length > 0) {
+        setFolderPrepareState(null);
+        setPendingConflict({
+          batch,
+          targetFolderId,
+          targetLabel,
+          accountId,
+          driveOAuthToken,
+          conflicts,
+          existingNamesLower,
+          existingByLowerName,
+          targetCollectionId,
+        });
+        return;
+      }
+    } catch {
+      // Fall through to upload if folder listing check couldn't complete
+    }
+
+    uploadBatchDirectly(batch, targetFolderId, targetLabel, accountId, driveOAuthToken, {
+      onUploadedRootItems: targetCollectionId
+        ? (created) => {
+            void appendItemsToSharedCollection(targetCollectionId, created);
+          }
+        : undefined,
+    });
+  };
+
+  const handleResolveUploadConflict = (resolution: UploadConflictResolution) => {
+    if (!pendingConflict) return;
+    const {
+      batch,
+      targetFolderId,
+      targetLabel,
+      accountId,
+      driveOAuthToken,
+      conflicts,
+      existingNamesLower,
+      existingByLowerName,
+      targetCollectionId,
+    } = pendingConflict;
+    setPendingConflict(null);
+
+    const conflictFolderNames = new Set(
+      conflicts.filter((c) => c.kind === 'folder').map((c) => c.name.trim().toLowerCase())
+    );
+    const conflictFileNames = new Set(
+      conflicts.filter((c) => c.kind === 'file').map((c) => c.name.trim().toLowerCase())
+    );
+
+    let resolvedBatch: ExtractedUploadBatch = batch;
+
+    if (resolution.action === 'replace') {
+      const trashFolderIds = conflicts
+        .filter((c) => c.kind === 'folder' && c.existingId)
+        .map((c) => c.existingId);
+
+      const nextFiles = batch.files.map((entry) => {
+        if (entry.relativePath.includes('/')) return entry;
+        const lower = (entry.relativePath.trim() || entry.file.name).toLowerCase();
+        const existing = existingByLowerName.get(lower);
+        if (
+          existing &&
+          !isFolder(existing.mimeType, existing.shortcutDetails) &&
+          !existing.mimeType?.startsWith('application/vnd.google-apps.')
+        ) {
+          return { ...entry, overwriteFileId: getEffectiveDriveId(existing) };
+        }
+        return entry;
+      });
+
+      resolvedBatch = {
+        ...batch,
+        files: nextFiles,
+        ...(trashFolderIds.length > 0 ? { trashFolderIdsBeforeCreate: trashFolderIds } : {}),
+      };
+    } else if (resolution.action === 'rename') {
+      const occupied = new Set<string>(existingNamesLower);
+      const folderRenameMap = new Map<string, string>();
+      const fileRenameMap = new Map<string, string>();
+
+      if (conflicts.length === 1 && resolution.singleCustomName) {
+        const single = conflicts[0];
+        if (single.kind === 'folder') {
+          folderRenameMap.set(single.name.trim().toLowerCase(), resolution.singleCustomName);
+        } else {
+          fileRenameMap.set(single.name.trim().toLowerCase(), resolution.singleCustomName);
+        }
+      } else {
+        for (const folderName of batch.rootFolderNames) {
+          const lower = folderName.trim().toLowerCase();
+          if (conflictFolderNames.has(lower) && !folderRenameMap.has(lower)) {
+            const unique = suggestUniqueUploadName(folderName, occupied, true);
+            occupied.add(unique.toLowerCase());
+            folderRenameMap.set(lower, unique);
+          }
+        }
+        for (const entry of batch.files) {
+          if (entry.relativePath.includes('/')) continue;
+          const fileName = entry.relativePath.trim() || entry.file.name;
+          const lower = fileName.toLowerCase();
+          if (conflictFileNames.has(lower) && !fileRenameMap.has(lower)) {
+            const unique = suggestUniqueUploadName(fileName, occupied, false);
+            occupied.add(unique.toLowerCase());
+            fileRenameMap.set(lower, unique);
+          }
+        }
+      }
+
+      const nextFiles = batch.files.map((entry) => {
+        if (!entry.relativePath.includes('/')) {
+          const fileName = entry.relativePath.trim() || entry.file.name;
+          const renamed = fileRenameMap.get(fileName.toLowerCase());
+          return renamed ? { ...entry, relativePath: renamed } : entry;
+        }
+        const slashIdx = entry.relativePath.indexOf('/');
+        const rootSeg = entry.relativePath.slice(0, slashIdx);
+        const renamedRoot = folderRenameMap.get(rootSeg.trim().toLowerCase());
+        if (renamedRoot) {
+          return {
+            ...entry,
+            relativePath: `${renamedRoot}${entry.relativePath.slice(slashIdx)}`,
+          };
+        }
+        return entry;
+      });
+
+      const nextEmptyFolders = batch.emptyFolders.map((dirPath) => {
+        const slashIdx = dirPath.indexOf('/');
+        const rootSeg = slashIdx >= 0 ? dirPath.slice(0, slashIdx) : dirPath;
+        const renamedRoot = folderRenameMap.get(rootSeg.trim().toLowerCase());
+        if (!renamedRoot) return dirPath;
+        return slashIdx >= 0 ? `${renamedRoot}${dirPath.slice(slashIdx)}` : renamedRoot;
+      });
+
+      const nextRoots = batch.rootFolderNames.map((rootName) => {
+        return folderRenameMap.get(rootName.trim().toLowerCase()) || rootName;
+      });
+
+      resolvedBatch = {
+        ...batch,
+        files: nextFiles,
+        emptyFolders: nextEmptyFolders,
+        rootFolderNames: nextRoots,
+      };
+    }
+
+    uploadBatchDirectly(resolvedBatch, targetFolderId, targetLabel, accountId, driveOAuthToken, {
+      onUploadedRootItems: targetCollectionId
+        ? (created) => {
+            void appendItemsToSharedCollection(targetCollectionId, created);
+          }
+        : undefined,
     });
   };
 
   const handleUnifiedRequestUpload = (
-    fileList: FileList | File[],
+    input: FileList | File[] | ExtractedUploadBatch,
     directFolder?: { id: string; name: string; accountId: string }
   ) => {
-    const filesArr = Array.from(fileList);
-    if (filesArr.length === 0) return;
-
-    if (directFolder?.id) {
-      const accName = accounts.find((a) => a.id === directFolder.accountId)?.name || '';
-      const label = accName ? `${accName} / ${directFolder.name}` : directFolder.name;
-      uploadFilesDirectly(filesArr, directFolder.id, label, directFolder.accountId);
+    const batch = normalizeToUploadBatch(input);
+    if (batch.files.length === 0 && batch.emptyFolders.length === 0) {
+      setFolderPrepareState(null);
       return;
     }
 
+    if (directFolder?.id) {
+      const acc = accounts.find((a) => a.id === directFolder.accountId);
+      const accLabel = acc?.email || acc?.name || '';
+      const label = accLabel ? `${accLabel} / ${directFolder.name}` : directFolder.name;
+      void prepareUploadAndCheckConflicts(batch, directFolder.id, label, directFolder.accountId);
+      return;
+    }
+
+    setFolderPrepareState(null);
     const activeCrumb = unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1];
     setPendingUpload({
-      files: filesArr,
+      batch,
+      files: batch.files.map((e) => e.file),
       currentFolderTarget: activeCrumb
         ? {
             folderId: activeCrumb.id,
@@ -1327,172 +2072,268 @@ export default function App() {
     accountId: string
   ) => {
     if (!pendingUpload) return;
-    const { files: filesToSend } = pendingUpload;
+    const { batch, targetCollectionId } = pendingUpload;
     setPendingUpload(null);
 
     const accInfo = resolveAccountInfo(accountId);
     if (accInfo.token) {
-      uploadFilesDirectly(filesToSend, targetFolderId, targetLabel, accountId, accInfo.token);
+      void prepareUploadAndCheckConflicts(
+        batch,
+        targetFolderId,
+        targetLabel,
+        accountId,
+        accInfo.token,
+        targetCollectionId
+      );
       return;
     }
 
-    // If this specific account has not been connected yet, prompt user to pick its Google account (or use an already connected one)
+    // If this specific account has not been connected yet, prompt user to pick its Google account
     setOAuthConnectError(null);
     setPendingOAuthAction({
       accountId: accInfo.account?.id || accountId,
       accountName: accInfo.accountName,
       accountEmail: accInfo.accountEmail,
-      actionSummary:
-        filesToSend.length === 1
-          ? `Wysyłanie pliku „${filesToSend[0].name}” do: ${targetLabel}`
-          : `Wysyłanie ${filesToSend.length} plików do: ${targetLabel}`,
+      actionSummary: `Wysyłanie (${getUploadBatchSummaryLabel(batch)}) do: ${targetLabel}`,
       retry: (newToken) => {
-        uploadFilesDirectly(filesToSend, targetFolderId, targetLabel, accountId, newToken);
+        void prepareUploadAndCheckConflicts(
+          batch,
+          targetFolderId,
+          targetLabel,
+          accountId,
+          newToken,
+          targetCollectionId
+        );
       },
     });
   };
 
-  const executeTransfer = async (
-    file: DriveFile,
-    sourceParentId: string,
-    targetParentId: string,
-    mode: 'copy' | 'move',
-    sourceLabel: string | undefined,
-    targetLabel: string,
-    onDone: () => void,
-    targetAccountId?: string,
-    explicitTokenOverride?: string
+  const executeBatchTransfer = async (
+    itemsToTransfer: DriveFile[],
+    opts: {
+      targetFolderId: string;
+      targetAccountId: string;
+      targetLabel: string;
+      mode: 'copy' | 'move';
+      explicitTokenOverride?: string;
+    }
   ) => {
-    const accInfo = resolveAccountInfo(targetAccountId);
-    const driveOAuthToken = explicitTokenOverride || accInfo.token;
+    const activeCrumb = unifiedBreadcrumbsRef.current[unifiedBreadcrumbsRef.current.length - 1];
+    const items = itemsToTransfer.filter((item) => {
+      if (!item.id || item.id === opts.targetFolderId) return false;
+      if (opts.mode === 'move' && item.parents?.includes(opts.targetFolderId)) return false;
+      return true;
+    });
 
-    if (!driveOAuthToken) {
+    if (items.length === 0) {
+      addToast({
+        type: 'info',
+        title: 'Elementy znajdują się już w wybranym folderze',
+      });
+      return;
+    }
+
+    const targetAccInfo = resolveAccountInfo(opts.targetAccountId);
+    const targetToken = opts.explicitTokenOverride || targetAccInfo.token;
+
+    if (!targetToken) {
       setOAuthConnectError(null);
       setPendingOAuthAction({
-        accountId: accInfo.account?.id || targetAccountId || '',
-        accountName: accInfo.account?.name || targetLabel,
-        accountEmail: accInfo.accountEmail,
-        actionSummary: `${mode === 'move' ? 'Przenoszenie' : 'Kopiowanie'} „${file.name}” do: ${targetLabel}`,
+        accountId: targetAccInfo.account?.id || opts.targetAccountId || '',
+        accountName: targetAccInfo.account?.name || opts.targetLabel,
+        accountEmail: targetAccInfo.accountEmail,
+        actionSummary: `${opts.mode === 'move' ? 'Przenoszenie' : 'Kopiowanie'} ${
+          items.length === 1 ? `„${items[0].name}”` : `${items.length} elementów`
+        } do: ${opts.targetLabel}`,
         retry: (newToken) => {
-          void executeTransfer(
-            file,
-            sourceParentId,
-            targetParentId,
-            mode,
-            sourceLabel,
-            targetLabel,
-            onDone,
-            targetAccountId,
-            newToken
-          );
+          void executeBatchTransfer(itemsToTransfer, {
+            ...opts,
+            explicitTokenOverride: newToken,
+          });
         },
       });
       return;
     }
 
-    const transferId = `tr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const batchId = `tr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const summaryLabel =
+      items.length === 1 ? items[0].name : `${items.length} elementów`;
+
     setTransfers((prev) => [
       ...prev,
       {
-        id: transferId,
-        fileName: file.name,
-        mode,
-        sourceLabel,
-        targetLabel,
-        progress: -1,
+        id: batchId,
+        fileName: summaryLabel,
+        mode: opts.mode,
+        targetLabel: opts.targetLabel,
+        progress: items.length === 1 ? -1 : 0,
         status: 'active',
-        message: sourceLabel
-          ? `Strumieniowanie: ${sourceLabel} → ${targetLabel}...`
-          : `Strumieniowanie do: ${targetLabel}...`,
+        message:
+          items.length === 1
+            ? opts.mode === 'move'
+              ? `Przenoszenie do: ${opts.targetLabel}...`
+              : `Kopiowanie do: ${opts.targetLabel}...`
+            : `${opts.mode === 'move' ? 'Przenoszenie' : 'Kopiowanie'}: 0 / ${items.length}...`,
       },
     ]);
 
-    try {
-      const res = await authorizedFetch('/api/drive/transfer', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        driveOAuthToken,
-        body: JSON.stringify({
-          fileId: file.id,
-          sourceParentId,
-          targetParentId,
-          mode,
-        }),
-      });
+    let completed = 0;
+    let succeeded = 0;
+    let failed = 0;
+    let copyOnlyPermissionDenied = 0;
+    let lastError = '';
+    let oauthTriggered = false;
 
-      const data = await readJsonSafe<{
-        file?: DriveFile;
-        moveStatus?: 'copied' | 'trashed' | 'unlinked' | 'copy_only_permission_denied';
-        error?: string;
-        code?: string;
-      }>(res, 'Transfer nie powiodł się.');
+    const runSingleTransfer = async (item: DriveFile) => {
+      if (oauthTriggered) return;
+      const sourceAccountId = item.sourceAccountId || activeCrumb?.accountId || '';
+      const sourceAccInfo = resolveAccountInfo(sourceAccountId);
+      const sourceToken = sourceAccInfo.explicitToken || sourceAccInfo.token || '';
+      const sourceParentId =
+        activeCrumb?.id ||
+        item.parents?.[0] ||
+        sourceAccInfo.account?.folderId ||
+        '';
+      const sameAccount =
+        Boolean(
+          sourceAccountId && opts.targetAccountId && sourceAccountId === opts.targetAccountId
+        ) || Boolean(sourceToken && targetToken && sourceToken === targetToken);
 
-      if (!res.ok) {
-        if (data.code === 'DRIVE_OAUTH_REQUIRED') {
-          setTransfers((prev) => prev.filter((t) => t.id !== transferId));
-          setOAuthConnectError(null);
-          setPendingOAuthAction({
-            accountId: accInfo.account?.id || targetAccountId || '',
-            accountName: accInfo.account?.name || targetLabel,
-            accountEmail: accInfo.accountEmail,
-            actionSummary: `Połącz konto Google, aby zapisać „${file.name}” w: ${targetLabel}`,
-            retry: (newToken) => {
-              void executeTransfer(
-                file,
-                sourceParentId,
-                targetParentId,
-                mode,
-                sourceLabel,
-                targetLabel,
-                onDone,
-                targetAccountId,
-                newToken
-              );
-            },
-          });
-          return;
+      try {
+        const res = await authorizedFetch('/api/drive/transfer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          driveOAuthToken: targetToken,
+          body: JSON.stringify({
+            fileId: item.id,
+            sourceParentId,
+            targetParentId: opts.targetFolderId,
+            mode: opts.mode,
+            sourceOAuthToken: sourceToken || undefined,
+            sameAccount,
+          }),
+        });
+
+        const data = await readJsonSafe<{
+          file?: DriveFile;
+          moveStatus?: 'copied' | 'trashed' | 'unlinked' | 'copy_only_permission_denied';
+          error?: string;
+          code?: string;
+        }>(res, 'Transfer nie powiódł się.');
+
+        if (!res.ok) {
+          if (data.code === 'DRIVE_OAUTH_REQUIRED' && !oauthTriggered) {
+            oauthTriggered = true;
+            setTransfers((prev) => prev.filter((t) => t.id !== batchId));
+            setOAuthConnectError(null);
+            setPendingOAuthAction({
+              accountId: targetAccInfo.account?.id || opts.targetAccountId || '',
+              accountName: targetAccInfo.account?.name || opts.targetLabel,
+              accountEmail: targetAccInfo.accountEmail,
+              actionSummary: `Połącz konto Google, aby zapisać w: ${opts.targetLabel}`,
+              retry: (newToken) => {
+                void executeBatchTransfer(itemsToTransfer, {
+                  ...opts,
+                  explicitTokenOverride: newToken,
+                });
+              },
+            });
+            return;
+          }
+          throw new Error(data.error || 'Transfer nie powiódł się.');
         }
-        throw new Error(data.error || 'Transfer nie powiódł się.');
+
+        succeeded += 1;
+        if (opts.mode === 'move' && data.moveStatus === 'copy_only_permission_denied') {
+          copyOnlyPermissionDenied += 1;
+        }
+      } catch (err) {
+        failed += 1;
+        lastError =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Transfer między kontami nie powiódł się.';
+      } finally {
+        completed += 1;
+        if (!oauthTriggered && items.length > 1) {
+          const pct = Math.min(99, Math.round((completed / items.length) * 100));
+          setTransfers((prev) =>
+            prev.map((t) =>
+              t.id === batchId
+                ? {
+                    ...t,
+                    progress: pct,
+                    message: `${opts.mode === 'move' ? 'Przenoszenie' : 'Kopiowanie'}: ${completed} / ${items.length}...`,
+                  }
+                : t
+            )
+          );
+        }
       }
+    };
 
-      setTransfers((prev) => prev.filter((t) => t.id !== transferId));
+    const concurrency = Math.min(3, items.length);
+    let cursor = 0;
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (!oauthTriggered) {
+          const idx = cursor;
+          cursor += 1;
+          if (idx >= items.length) break;
+          await runSingleTransfer(items[idx]);
+        }
+      })
+    );
 
-      if (mode === 'move' && data.moveStatus === 'copy_only_permission_denied') {
+    if (oauthTriggered) return;
+
+    if (succeeded === 0 && failed > 0) {
+      setTransfers((prev) =>
+        prev.map((t) =>
+          t.id === batchId ? { ...t, status: 'error', message: lastError } : t
+        )
+      );
+      addToast({
+        type: 'error',
+        title: `Błąd ${opts.mode === 'move' ? 'przenoszenia' : 'kopiowania'}`,
+        description: lastError,
+      });
+      return;
+    }
+
+    setTransfers((prev) => prev.filter((t) => t.id !== batchId));
+
+    if (failed === 0) {
+      if (opts.mode === 'move' && copyOnlyPermissionDenied === succeeded) {
         addToast({
           type: 'info',
-          title: `Skopiowano „${file.name}” do: ${targetLabel}`,
+          title: `Skopiowano do: ${opts.targetLabel}`,
           description:
-            'Plik źródłowy pozostał na miejscu, ponieważ konto nie ma uprawnień do usunięcia oryginału.',
-        });
-      } else if (mode === 'move' && data.moveStatus === 'unlinked') {
-        addToast({
-          type: 'success',
-          title: `Przeniesiono „${file.name}” do: ${targetLabel}`,
-          description: 'Skopiowano do miejsca docelowego i odpięto z folderu źródłowego.',
+            items.length === 1
+              ? 'Plik źródłowy pozostał na miejscu (brak uprawnień do usunięcia oryginału).'
+              : `Skopiowano ${succeeded} elementów, ale oryginały pozostały z powodu braku uprawnień.`,
         });
       } else {
         addToast({
           type: 'success',
-          title: `${mode === 'move' ? 'Przeniesiono' : 'Skopiowano'} do: ${targetLabel}`,
-          description: file.name,
+          title: `${opts.mode === 'move' ? 'Przeniesiono' : 'Skopiowano'} do: ${opts.targetLabel}`,
+          description:
+            items.length === 1 ? items[0].name : `Przetworzono ${succeeded} elementów`,
         });
       }
-
-      onDone();
-      void refreshSavedFolderStatsQuietly(targetParentId);
-      if (mode === 'move' && sourceParentId) {
-        void refreshSavedFolderStatsQuietly(sourceParentId);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Transfer między kontami nie powiódł się.';
-      setTransfers((prev) =>
-        prev.map((t) => (t.id === transferId ? { ...t, status: 'error', message: msg } : t))
-      );
+    } else {
       addToast({
-        type: 'error',
-        title: `Błąd transferu (${file.name})`,
-        description: msg,
+        type: 'info',
+        title: `Zakończono częściowo (${succeeded} z ${items.length})`,
+        description: `${failed} elementów nie udało się przetworzyć.`,
       });
+    }
+
+    void fetchUnifiedFiles();
+    void refreshAccountsStorage();
+    void refreshSavedFolderStatsQuietly(opts.targetFolderId);
+    if (opts.mode === 'move' && activeCrumb?.id) {
+      void refreshSavedFolderStatsQuietly(activeCrumb.id);
     }
   };
 
@@ -1510,19 +2351,12 @@ export default function App() {
       return;
     }
 
-    await executeTransfer(
-      file,
-      file.parents?.[0] || '',
-      targetAcc.folderId,
+    await executeBatchTransfer([file], {
+      targetFolderId: targetAcc.folderId,
+      targetAccountId: targetAcc.id,
+      targetLabel: targetAcc.email || targetAcc.name,
       mode,
-      undefined,
-      targetAcc.name,
-      () => {
-        void fetchUnifiedFiles();
-        void refreshAccountsStorage();
-      },
-      targetAcc.id
-    );
+    });
   };
 
   const handleTransferToSavedFolder = async (
@@ -1532,19 +2366,12 @@ export default function App() {
     mode: 'copy' | 'move'
   ) => {
     const matchedFolder = savedFoldersRef.current.find((f) => f.id === targetFolderId);
-    await executeTransfer(
-      file,
-      file.parents?.[0] || '',
+    await executeBatchTransfer([file], {
       targetFolderId,
-      mode,
-      undefined,
+      targetAccountId: matchedFolder?.accountId || '',
       targetLabel,
-      () => {
-        void fetchUnifiedFiles();
-        void refreshAccountsStorage();
-      },
-      matchedFolder?.accountId
-    );
+      mode,
+    });
   };
 
   const handleDuplicateItem = async (file: DriveFile, explicitTokenOverride?: string) => {
@@ -1619,48 +2446,193 @@ export default function App() {
     }
   };
 
-  const handleConfirmShare = async (recipientEmail: string, role: 'reader' | 'writer') => {
+  const handleConfirmShare = async (
+    recipientEmail: string,
+    role: 'reader' | 'writer',
+    explicitTokenOverride?: string
+  ) => {
     if (!shareTarget || !authUserUid) return;
     setModalBusy(true);
-    const accInfo = resolveAccountInfo(shareTarget.sourceAccountId);
+    const activeCrumb = unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1];
+    const accountId = shareTarget.sourceAccountId || activeCrumb?.accountId || '';
+    const accInfo = resolveAccountInfo(accountId);
+    const driveOAuthToken = explicitTokenOverride || accInfo.token;
+    const effectiveFileId = getEffectiveDriveId(shareTarget);
     try {
       const shareRes = await authorizedFetch('/api/drive/share', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        driveOAuthToken: accInfo.token,
+        driveOAuthToken,
         body: JSON.stringify({
-          fileId: shareTarget.id,
+          fileId: effectiveFileId,
           email: recipientEmail,
           role,
+          shareType: 'user',
+          sourceOAuthToken: driveOAuthToken || undefined,
         }),
       });
       const shareData = (await shareRes.json().catch(() => ({}))) as {
         driveShared?: boolean;
+        reason?: string;
+        code?: string;
+        webViewLink?: string;
       };
 
-      await saveShareToRtdb(
-        authUserUid,
-        authUserEmail || 'Użytkownik',
-        authUser?.displayName || '',
-        recipientEmail,
-        role,
-        shareTarget,
-        rtdbUrl
-      );
+      if (shareData.code === 'DRIVE_OAUTH_REQUIRED' && !explicitTokenOverride) {
+        setModalBusy(false);
+        setOAuthConnectError(null);
+        setPendingOAuthAction({
+          accountId: accInfo.account?.id || accountId,
+          accountName: accInfo.accountName,
+          accountEmail: accInfo.accountEmail,
+          actionSummary: `Udostępnianie „${shareTarget.name}” dla ${recipientEmail}`,
+          retry: (newToken) => {
+            void handleConfirmShare(recipientEmail, role, newToken);
+          },
+        });
+        return;
+      }
 
-      addToast({
-        type: 'success',
-        title: `Udostępniono dla: ${recipientEmail}`,
-        description: shareData.driveShared
-          ? `Nadano dostęp na Dysku Google i w zakładce „Udostępnione mnie” (${shareTarget.name}).`
-          : `Element „${shareTarget.name}” pojawi się w zakładce „Udostępnione mnie” u odbiorcy.`,
-      });
+      const sharedItemForRtdb: DriveFile = shareData.webViewLink
+        ? { ...shareTarget, webViewLink: shareData.webViewLink }
+        : shareTarget;
+
+      let rtdbWarning = '';
+      try {
+        await saveShareToRtdb(
+          authUserUid,
+          authUserEmail || 'Użytkownik',
+          authUser?.displayName || '',
+          recipientEmail,
+          role,
+          sharedItemForRtdb,
+          rtdbUrl
+        );
+      } catch (rtdbErr) {
+        rtdbWarning =
+          rtdbErr instanceof Error ? rtdbErr.message : 'Błąd zapisu w Firebase RTDB.';
+        if (!shareData.driveShared) {
+          throw rtdbErr;
+        }
+      }
+
+      if (shareData.driveShared) {
+        addToast({
+          type: 'success',
+          title: `Udostępniono dla: ${recipientEmail}`,
+          description: rtdbWarning
+            ? `Nadano dostęp na Dysku Google (${shareTarget.name}), ale nie zapisano w zakładce: ${rtdbWarning}`
+            : `Nadano dostęp na Dysku Google i w zakładce „Udostępnione mnie” (${shareTarget.name}).`,
+        });
+      } else {
+        addToast({
+          type: 'info',
+          title: `Zapisano udostępnienie dla: ${recipientEmail}`,
+          description: shareData.reason
+            ? `Dodano w zakładce „Udostępnione mnie”, ale Dysk Google zwrócił: ${shareData.reason}`
+            : `Element „${shareTarget.name}” pojawi się w zakładce „Udostępnione mnie” u odbiorcy.`,
+        });
+      }
       setShareTarget(null);
     } catch (err) {
       addToast({
         type: 'error',
         title: 'Nie udało się udostępnić elementu',
         description: err instanceof Error ? err.message : 'Błąd zapisu udostępnienia.',
+      });
+    } finally {
+      setModalBusy(false);
+    }
+  };
+
+  const handleShareAnyoneLink = async (
+    role: 'reader' | 'writer',
+    explicitTokenOverride?: string
+  ) => {
+    if (!shareTarget) return;
+    setModalBusy(true);
+    const activeCrumb = unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1];
+    const accountId = shareTarget.sourceAccountId || activeCrumb?.accountId || '';
+    const accInfo = resolveAccountInfo(accountId);
+    const driveOAuthToken = explicitTokenOverride || accInfo.token;
+    const effectiveFileId = getEffectiveDriveId(shareTarget);
+
+    if (!driveOAuthToken) {
+      setModalBusy(false);
+      setOAuthConnectError(null);
+      setPendingOAuthAction({
+        accountId: accInfo.account?.id || accountId,
+        accountName: accInfo.accountName,
+        accountEmail: accInfo.accountEmail,
+        actionSummary: `Włączenie udostępniania linkiem dla „${shareTarget.name}”`,
+        retry: (newToken) => {
+          void handleShareAnyoneLink(role, newToken);
+        },
+      });
+      return;
+    }
+
+    try {
+      const res = await authorizedFetch('/api/drive/share', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        driveOAuthToken,
+        body: JSON.stringify({
+          fileId: effectiveFileId,
+          role,
+          shareType: 'anyone',
+          sourceOAuthToken: driveOAuthToken,
+        }),
+      });
+      const data = await readJsonSafe<{
+        driveShared?: boolean;
+        webViewLink?: string;
+        error?: string;
+        code?: string;
+      }>(res, 'Nie udało się włączyć udostępniania linkiem.');
+
+      if (!res.ok) {
+        if (data.code === 'DRIVE_OAUTH_REQUIRED' && !explicitTokenOverride) {
+          setModalBusy(false);
+          setOAuthConnectError(null);
+          setPendingOAuthAction({
+            accountId: accInfo.account?.id || accountId,
+            accountName: accInfo.accountName,
+            accountEmail: accInfo.accountEmail,
+            actionSummary: `Połącz konto Google, aby włączyć link dla „${shareTarget.name}”`,
+            retry: (newToken) => {
+              void handleShareAnyoneLink(role, newToken);
+            },
+          });
+          return;
+        }
+        throw new Error(data.error || 'Nie udało się włączyć udostępniania linkiem.');
+      }
+
+      const linkToCopy =
+        data.webViewLink ||
+        shareTarget.webViewLink ||
+        (isFolder(shareTarget.mimeType, shareTarget.shortcutDetails)
+          ? `https://drive.google.com/drive/folders/${effectiveFileId}`
+          : `https://drive.google.com/file/d/${effectiveFileId}/view`);
+
+      try {
+        await navigator.clipboard?.writeText(linkToCopy);
+      } catch {
+        // Clipboard blocked; toast still confirms link enabled
+      }
+
+      addToast({
+        type: 'success',
+        title: 'Włączono udostępnianie linkiem i skopiowano link',
+        description: shareTarget.name,
+      });
+      setShareTarget(null);
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Nie udało się włączyć udostępniania linkiem',
+        description: err instanceof Error ? err.message : 'Błąd Dysku Google.',
       });
     } finally {
       setModalBusy(false);
@@ -1905,6 +2877,392 @@ export default function App() {
     );
   };
 
+  const handleCopyPlainText = (text: string, label: string) => {
+    void navigator.clipboard?.writeText(text).then(
+      () =>
+        addToast({
+          type: 'success',
+          title: label,
+        }),
+      () =>
+        addToast({
+          type: 'error',
+          title: 'Nie udało się skopiować do schowka',
+        })
+    );
+  };
+
+  const buildAccountTokenMap = (): Record<string, string> => {
+    const tokenMap: Record<string, string> = {};
+    for (const acc of accountsRef.current) {
+      const tok =
+        getExplicitDriveOAuthForAccount(acc.id, acc.email)?.accessToken ||
+        getDriveOAuthTokenForAccount(acc.id, acc.email)?.accessToken;
+      if (tok) tokenMap[acc.id] = tok;
+    }
+    return tokenMap;
+  };
+
+  const convertDriveFilesToCollectionItems = async (
+    itemsToConvert: DriveFile[]
+  ): Promise<SharedCollectionItem[]> => {
+    const out: SharedCollectionItem[] = [];
+    const seen = new Set<string>();
+
+    for (const f of itemsToConvert) {
+      const effId = getEffectiveDriveId(f);
+      if (!effId || seen.has(effId)) continue;
+      seen.add(effId);
+
+      const accId = f.sourceAccountId || '';
+      const driveToken = resolveAccountInfo(accId).token;
+      const folder = isFolder(f.mimeType, f.shortcutDetails);
+
+      // Best-effort enable public reader link so /shared visitors can browse even after 1h OAuth expiry
+      if (driveToken && !isBrowserOnlyDriveMode()) {
+        void authorizedFetch('/api/drive/share', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          driveOAuthToken: driveToken,
+          body: JSON.stringify({
+            fileId: effId,
+            role: 'reader',
+            shareType: 'anyone',
+            sourceOAuthToken: driveToken,
+          }),
+        }).catch(() => {});
+      }
+
+      let children: SharedCollectionItem[] | undefined;
+      if (folder && !isBrowserOnlyDriveMode()) {
+        try {
+          const treeRes = await authorizedFetch(
+            `/api/drive/folder-tree/${encodeURIComponent(effId)}?accountId=${encodeURIComponent(
+              accId
+            )}`,
+            { driveOAuthToken: driveToken }
+          );
+          if (treeRes.ok) {
+            const treeData = (await treeRes.json()) as { items?: SharedCollectionItem[] };
+            if (Array.isArray(treeData.items) && treeData.items.length > 0) {
+              children = treeData.items;
+            }
+          }
+        } catch {
+          // Non-fatal: ZIP & /shared route also crawl folder on demand
+        }
+      }
+
+      out.push({
+        id: f.id,
+        name: f.name || 'Plik',
+        mimeType: f.mimeType || 'application/octet-stream',
+        ...(f.size ? { size: f.size } : {}),
+        ...(f.modifiedTime ? { modifiedTime: f.modifiedTime } : {}),
+        ...(f.thumbnailLink ? { thumbnailLink: f.thumbnailLink } : {}),
+        ...(f.webViewLink ? { webViewLink: f.webViewLink } : {}),
+        ...(accId ? { sourceAccountId: accId } : {}),
+        ...(f.sourceAccountName ? { sourceAccountName: f.sourceAccountName } : {}),
+        ...(f.sourceAccountEmail ? { sourceAccountEmail: f.sourceAccountEmail } : {}),
+        ...(f.shortcutDetails ? { shortcutDetails: f.shortcutDetails } : {}),
+        addedAt: Date.now(),
+        ...(children && children.length > 0 ? { children } : {}),
+      });
+    }
+    return out;
+  };
+
+  async function appendItemsToSharedCollection(collectionId: string, itemsToAdd: DriveFile[]) {
+    if (!authUserUid || itemsToAdd.length === 0) return;
+    const target = sharedCollectionsRef.current.find((c) => c.id === collectionId);
+    if (!target) return;
+
+    const converted = await convertDriveFilesToCollectionItems(itemsToAdd);
+    if (converted.length === 0) return;
+
+    const existingIds = new Set(target.items.map((it) => getEffectiveDriveId(it)));
+    const freshItems = converted.filter((it) => !existingIds.has(getEffectiveDriveId(it)));
+    if (freshItems.length === 0) {
+      addToast({
+        type: 'info',
+        title: `Elementy są już w folderze „${target.name}”`,
+      });
+      return;
+    }
+
+    const updated: SharedCollection = {
+      ...target,
+      updatedAt: Date.now(),
+      items: [...target.items, ...freshItems],
+    };
+
+    try {
+      await saveSharedCollectionToRtdb(authUserUid, updated, rtdbUrl);
+      const nextList = sharedCollectionsRef.current.map((c) =>
+        c.id === updated.id ? updated : c
+      );
+      setSharedCollections(nextList);
+      void syncSharedCollectionsToServer(nextList, buildAccountTokenMap());
+      addToast({
+        type: 'success',
+        title: `Dodano do folderu „${updated.name}”`,
+        description: `Kod dostępu: ${updated.code} · +${freshItems.length} elem.`,
+      });
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Nie udało się zapisać zmian w folderze z kodem',
+        description: err instanceof Error ? err.message : 'Błąd zapisu.',
+      });
+    }
+  }
+
+  const handleSaveCollectionForm = async (payload: {
+    name: string;
+    description: string;
+    code: string;
+  }) => {
+    if (!authUserUid || !collectionFormModal) return;
+    setModalBusy(true);
+    try {
+      const normalizedNewCode = normalizeShareCode(payload.code);
+      const formattedNewCode = formatShareCode(normalizedNewCode);
+      const duplicateCodeOwner = sharedCollectionsRef.current.find(
+        (c) =>
+          normalizeShareCode(c.code) === normalizedNewCode &&
+          c.id !== collectionFormModal.collection?.id
+      );
+      if (duplicateCodeOwner) {
+        throw new Error(`Kod „${formattedNewCode}” jest już używany przez inny folder.`);
+      }
+
+      if (collectionFormModal.mode === 'create') {
+        const initialItems =
+          collectionFormModal.preselectedItems && collectionFormModal.preselectedItems.length > 0
+            ? await convertDriveFilesToCollectionItems(collectionFormModal.preselectedItems)
+            : [];
+        const created: SharedCollection = {
+          id: `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          code: formattedNewCode,
+          name: payload.name,
+          ...(payload.description ? { description: payload.description } : {}),
+          ownerUid: authUserUid,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          items: initialItems,
+        };
+        await saveSharedCollectionToRtdb(authUserUid, created, rtdbUrl);
+        const nextList = [created, ...sharedCollectionsRef.current.filter((c) => c.id !== created.id)];
+        setSharedCollections(nextList);
+        void syncSharedCollectionsToServer(nextList, buildAccountTokenMap());
+        setUnifiedNav('collections');
+        setActiveCollectionId(created.id);
+        setUnifiedBreadcrumbs([]);
+        setCollectionFormModal(null);
+        addToast({
+          type: 'success',
+          title: `Utworzono folder „${created.name}”`,
+          description: `Kod dostępu dla strony /shared: ${created.code}`,
+        });
+      } else if (collectionFormModal.collection) {
+        const prev = collectionFormModal.collection;
+        const updated: SharedCollection = {
+          ...prev,
+          name: payload.name,
+          description: payload.description || undefined,
+          code: formattedNewCode,
+          updatedAt: Date.now(),
+        };
+        await saveSharedCollectionToRtdb(authUserUid, updated, rtdbUrl, prev.code);
+        const nextList = sharedCollectionsRef.current.map((c) =>
+          c.id === updated.id ? updated : c
+        );
+        setSharedCollections(nextList);
+        void syncSharedCollectionsToServer(nextList, buildAccountTokenMap());
+        setCollectionFormModal(null);
+        addToast({
+          type: 'success',
+          title: 'Zaktualizowano folder z kodem',
+          description: `Aktualny kod: ${updated.code}`,
+        });
+      }
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Nie udało się zapisać folderu z kodem',
+        description: err instanceof Error ? err.message : 'Błąd zapisu.',
+      });
+    } finally {
+      setModalBusy(false);
+    }
+  };
+
+  const handleRemoveItemFromCollection = async (collectionId: string, itemId: string) => {
+    if (!authUserUid) return;
+    const target = sharedCollectionsRef.current.find((c) => c.id === collectionId);
+    if (!target) return;
+    const updated: SharedCollection = {
+      ...target,
+      updatedAt: Date.now(),
+      items: target.items.filter((it) => it.id !== itemId),
+    };
+    try {
+      await saveSharedCollectionToRtdb(authUserUid, updated, rtdbUrl);
+      const nextList = sharedCollectionsRef.current.map((c) =>
+        c.id === updated.id ? updated : c
+      );
+      setSharedCollections(nextList);
+      void syncSharedCollectionsToServer(nextList, buildAccountTokenMap());
+      addToast({
+        type: 'info',
+        title: `Usunięto element z folderu „${updated.name}”`,
+      });
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Nie udało się usunąć elementu z folderu',
+        description: err instanceof Error ? err.message : 'Błąd zapisu.',
+      });
+    }
+  };
+
+  const handleConfirmDeleteCollection = async () => {
+    if (!authUserUid || !deleteCollectionTarget) return;
+    setModalBusy(true);
+    const target = deleteCollectionTarget;
+    try {
+      await removeSharedCollectionFromRtdb(authUserUid, target.id, target.code, rtdbUrl);
+      const nextList = sharedCollectionsRef.current.filter((c) => c.id !== target.id);
+      setSharedCollections(nextList);
+      void syncSharedCollectionsToServer(nextList, buildAccountTokenMap());
+      if (activeCollectionId === target.id) {
+        setActiveCollectionId(null);
+      }
+      setDeleteCollectionTarget(null);
+      addToast({
+        type: 'info',
+        title: `Usunięto folder z kodem „${target.name}”`,
+      });
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Nie udało się usunąć folderu z kodem',
+        description: err instanceof Error ? err.message : 'Błąd usuwania.',
+      });
+    } finally {
+      setModalBusy(false);
+    }
+  };
+
+  const handleUploadToSharedCollection = (
+    collectionId: string,
+    input: FileList | File[] | ExtractedUploadBatch
+  ) => {
+    const batch = normalizeToUploadBatch(input);
+    if (batch.files.length === 0 && batch.emptyFolders.length === 0) {
+      setFolderPrepareState(null);
+      return;
+    }
+
+    const validAccounts = accounts.filter((a) => a.folderId.trim().length > 0);
+    if (validAccounts.length === 0) {
+      addToast({
+        type: 'error',
+        title: 'Brak skonfigurowanego dysku',
+        description: 'Dodaj najpierw konto Dysku Google w ustawieniach.',
+      });
+      return;
+    }
+
+    if (validAccounts.length === 1) {
+      const only = validAccounts[0];
+      const label = only.email || only.name || 'Dysk Google';
+      void prepareUploadAndCheckConflicts(
+        batch,
+        extractFolderIdFromInput(only.folderId),
+        label,
+        only.id,
+        undefined,
+        collectionId
+      );
+      return;
+    }
+
+    setFolderPrepareState(null);
+    setPendingUpload({
+      batch,
+      files: batch.files.map((e) => e.file),
+      currentFolderTarget: null,
+      defaultAccountId: unifiedAccountFilter !== 'all' ? unifiedAccountFilter : validAccounts[0].id,
+      targetCollectionId: collectionId,
+    });
+  };
+
+  const handleDownloadZipItems = async (itemsToZip: DriveFile[], zipName: string) => {
+    if (itemsToZip.length === 0) return;
+    if (isBrowserOnlyDriveMode()) {
+      addToast({
+        type: 'error',
+        title: 'Pobieranie archiwum ZIP wymaga serwera aplikacji',
+        description: 'W trybie statycznym bez backendu pakowanie ZIP jest niedostępne.',
+      });
+      return;
+    }
+
+    const transferId = `zip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const cleanZipName = (zipName || 'pliki-dualdrive').trim();
+    setTransfers((prev) => [
+      ...prev,
+      {
+        id: transferId,
+        fileName: `${cleanZipName}.zip`,
+        mode: 'download',
+        targetLabel: `${itemsToZip.length} elem.`,
+        progress: -1,
+        status: 'active',
+        message: 'Pakowanie plików do archiwum ZIP...',
+      },
+    ]);
+
+    try {
+      const tokensByAccountId = buildAccountTokenMap();
+      const defaultTok = getDefaultDriveOAuthToken()?.accessToken;
+      if (defaultTok) {
+        tokensByAccountId['__default__'] = defaultTok;
+      }
+
+      await downloadItemsAsZip({
+        items: itemsToZip.map((f) => ({
+          id: f.id,
+          name: f.name,
+          mimeType: f.mimeType,
+          sourceAccountId: f.sourceAccountId,
+          oauthToken: resolveAccountInfo(f.sourceAccountId).token || undefined,
+          shortcutDetails: f.shortcutDetails,
+        })),
+        zipName: cleanZipName,
+        tokensByAccountId,
+      });
+
+      setTransfers((prev) => prev.filter((t) => t.id !== transferId));
+      addToast({
+        type: 'success',
+        title: 'Pobrano archiwum ZIP',
+        description: `${cleanZipName}.zip`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Nie udało się pobrać archiwum ZIP.';
+      setTransfers((prev) =>
+        prev.map((t) => (t.id === transferId ? { ...t, status: 'error', message: msg } : t))
+      );
+      addToast({
+        type: 'error',
+        title: 'Błąd tworzenia archiwum ZIP',
+        description: msg,
+      });
+    }
+  };
+
   const activePreviewPool =
     unifiedNav === 'shared' && unifiedBreadcrumbs.length === 0
       ? sharedFiles
@@ -2097,6 +3455,8 @@ export default function App() {
           files={unifiedFiles}
           sharedFiles={sharedFiles}
           starredFiles={starredFiles}
+          sharedCollections={sharedCollections}
+          activeCollectionId={activeCollectionId}
           loading={unifiedLoading}
           error={unifiedError}
           breadcrumbs={unifiedBreadcrumbs}
@@ -2110,7 +3470,45 @@ export default function App() {
           onChangeNav={(nav) => {
             setUnifiedNav(nav);
             setUnifiedBreadcrumbs([]);
+            if (nav !== 'collections') {
+              setActiveCollectionId(null);
+            }
           }}
+          onSelectCollection={(colId) => {
+            setUnifiedNav('collections');
+            setActiveCollectionId(colId);
+            setUnifiedBreadcrumbs([]);
+          }}
+          onCreateSharedCollection={(preselectedItems) => {
+            setCollectionFormModal({
+              mode: 'create',
+              preselectedItems,
+            });
+          }}
+          onEditSharedCollection={(col) => {
+            setCollectionFormModal({
+              mode: 'edit',
+              collection: col,
+            });
+          }}
+          onDeleteSharedCollection={(col) => {
+            setDeleteCollectionTarget(col);
+          }}
+          onAddItemsToSharedCollection={(itemsToAdd, targetColId) => {
+            if (targetColId) {
+              void appendItemsToSharedCollection(targetColId, itemsToAdd);
+            } else {
+              setAddToCollectionItems(itemsToAdd);
+            }
+          }}
+          onRemoveItemFromSharedCollection={(colId, itemId) =>
+            void handleRemoveItemFromCollection(colId, itemId)
+          }
+          onUploadToSharedCollection={handleUploadToSharedCollection}
+          onDownloadZipItems={(itemsToZip, zipName) =>
+            void handleDownloadZipItems(itemsToZip, zipName)
+          }
+          onCopyText={handleCopyPlainText}
           onSelectAccountFilter={(accId) => {
             setUnifiedAccountFilter(accId);
             setUnifiedBreadcrumbs([]);
@@ -2179,52 +3577,26 @@ export default function App() {
           onTransferItems={(itemsToTransfer, targetAccountId, mode) => {
             const targetAcc = accounts.find((a) => a.id === targetAccountId);
             if (!targetAcc?.folderId) return;
-            const activeParentId = unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1]?.id || '';
-            const accInfo = resolveAccountInfo(targetAcc.id);
-
-            const runBatchTransfer = async (oauthToken: string) => {
-              for (const item of itemsToTransfer) {
-                const sourceParentId =
-                  activeParentId ||
-                  item.parents?.[0] ||
-                  accounts.find((a) => a.id === item.sourceAccountId)?.folderId ||
-                  '';
-                await executeTransfer(
-                  item,
-                  sourceParentId,
-                  targetAcc.folderId,
-                  mode,
-                  item.sourceAccountName,
-                  targetAcc.name,
-                  () => {
-                    void fetchUnifiedFiles();
-                    void refreshAccountsStorage();
-                  },
-                  targetAcc.id,
-                  oauthToken
-                );
-              }
-            };
-
-            if (!accInfo.token) {
-              setOAuthConnectError(null);
-              setPendingOAuthAction({
-                accountId: targetAcc.id,
-                accountName: targetAcc.name,
-                accountEmail: targetAcc.email,
-                actionSummary: `${mode === 'move' ? 'Przenoszenie' : 'Kopiowanie'} ${
-                  itemsToTransfer.length
-                } elementów do: ${targetAcc.name}`,
-                retry: (newToken) => {
-                  void runBatchTransfer(newToken);
-                },
-              });
-              return;
-            }
-
-            void runBatchTransfer(accInfo.token);
+            void executeBatchTransfer(itemsToTransfer, {
+              targetFolderId: targetAcc.folderId,
+              targetAccountId: targetAcc.id,
+              targetLabel: targetAcc.email || targetAcc.name,
+              mode,
+            });
+          }}
+          onMoveItemsToFolder={(itemsToMove, targetFolder) => {
+            void executeBatchTransfer(itemsToMove, {
+              targetFolderId: targetFolder.folderId,
+              targetAccountId: targetFolder.accountId,
+              targetLabel: targetFolder.folderName,
+              mode: 'move',
+            });
           }}
           onCopyLink={copyItemsLinks}
+          onFetchFolderStats={handleFetchFolderStats}
+          onFolderPrepareProgress={(state) =>
+            setFolderPrepareState(state.active ? state : null)
+          }
           onSaveAndCalculateFolder={(folderId, folderName, parentId, pathLabel, accountId) =>
             void calculateAndSaveFolderToRtdb(
               folderId,
@@ -2299,6 +3671,7 @@ export default function App() {
       {pendingUpload && (
         <UploadTargetModal
           files={pendingUpload.files}
+          uploadBatch={pendingUpload.batch}
           accounts={accounts}
           storageMap={accountStorageMap}
           currentFolderTarget={pendingUpload.currentFolderTarget}
@@ -2307,6 +3680,16 @@ export default function App() {
             handleConfirmUploadTarget(targetFolderId, targetLabel, accountId)
           }
           onClose={() => setPendingUpload(null)}
+        />
+      )}
+
+      {pendingConflict && (
+        <UploadConflictModal
+          conflicts={pendingConflict.conflicts}
+          existingNamesLower={pendingConflict.existingNamesLower}
+          targetLabel={pendingConflict.targetLabel}
+          onResolve={handleResolveUploadConflict}
+          onCancel={() => setPendingConflict(null)}
         />
       )}
 
@@ -2362,9 +3745,7 @@ export default function App() {
         (() => {
           const sourcePool = previewPool || activePreviewPool;
           const previewableFiles = sourcePool.filter(
-            (f) =>
-              !isFolder(f.mimeType, f.shortcutDetails) &&
-              isPreviewable(f.mimeType, f.name, f.shortcutDetails)
+            (f) => !isFolder(f.mimeType, f.shortcutDetails)
           );
           const currentIdx = previewableFiles.findIndex((f) => f.id === previewTarget.id);
           const hasPrev = currentIdx > 0;
@@ -2404,11 +3785,38 @@ export default function App() {
       {promptModal &&
         (() => {
           const currentCrumb = unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1];
-          const validAccountOptions = accounts
-            .filter((a) => a.folderId.trim().length > 0)
-            .map((a) => ({ id: a.id, name: a.name }));
+          const validAccounts = accounts.filter((a) => a.folderId.trim().length > 0);
+          const getAccFreeBytes = (a?: DriveAccountConfig | null) => {
+            if (!a) return undefined;
+            const info = accountStorageMap[a.id];
+            const limitBytes =
+              info?.limitBytes ?? Math.round((a.quotaLimitGb || 15) * 1024 * 1024 * 1024);
+            const usedBytes =
+              info?.usedBytes ?? Math.round((a.extraUsedGb || 0) * 1024 * 1024 * 1024);
+            const bufferBytes =
+              info?.bufferBytes ?? Math.round((a.bufferGb || 0) * 1024 * 1024 * 1024);
+            return info?.freeBytes ?? Math.max(0, limitBytes - usedBytes - bufferBytes);
+          };
+          const validAccountOptions = validAccounts.map((a) => {
+            const info = accountStorageMap[a.id];
+            const limitBytes =
+              info?.limitBytes ?? Math.round((a.quotaLimitGb || 15) * 1024 * 1024 * 1024);
+            return {
+              id: a.id,
+              name: a.name,
+              email: a.email,
+              freeBytes: getAccFreeBytes(a),
+              limitBytes,
+            };
+          });
           const showUnifiedAccountOptions =
             promptModal.mode === 'create-folder' && unifiedBreadcrumbs.length === 0;
+          const activeModalAccount =
+            accounts.find((a) => a.id === currentCrumb?.accountId) ||
+            accounts.find((a) => a.id === promptModal.targetFile?.sourceAccountId) ||
+            accounts.find((a) => a.id === unifiedAccountFilter) ||
+            validAccounts[0] ||
+            null;
 
           return (
             <TextPromptModal
@@ -2416,8 +3824,12 @@ export default function App() {
               accountLabel={
                 currentCrumb?.accountName ||
                 promptModal.targetFile?.sourceAccountName ||
+                activeModalAccount?.email ||
+                activeModalAccount?.name ||
                 'Dysk'
               }
+              accountEmail={activeModalAccount?.email || ''}
+              accountFreeBytes={getAccFreeBytes(activeModalAccount)}
               targetFile={promptModal.targetFile}
               accountOptions={showUnifiedAccountOptions ? validAccountOptions : undefined}
               initialAccountId={
@@ -2435,6 +3847,7 @@ export default function App() {
           file={shareTarget}
           busy={modalBusy}
           onConfirm={handleConfirmShare}
+          onShareAnyoneLink={handleShareAnyoneLink}
           onCopyLink={() => copyItemsLinks([shareTarget])}
           onClose={() => !modalBusy && setShareTarget(null)}
         />
@@ -2456,8 +3869,98 @@ export default function App() {
         />
       )}
 
+      {collectionFormModal && (
+        <SharedCollectionFormModal
+          mode={collectionFormModal.mode}
+          initialCollection={collectionFormModal.collection}
+          preselectedItems={collectionFormModal.preselectedItems}
+          busy={modalBusy}
+          onConfirm={handleSaveCollectionForm}
+          onClose={() => !modalBusy && setCollectionFormModal(null)}
+        />
+      )}
+
+      {addToCollectionItems && addToCollectionItems.length > 0 && (
+        <AddToSharedCollectionModal
+          items={addToCollectionItems}
+          collections={sharedCollections}
+          busy={modalBusy}
+          onSelectCollection={async (colId) => {
+            setModalBusy(true);
+            try {
+              await appendItemsToSharedCollection(colId, addToCollectionItems);
+              setAddToCollectionItems(null);
+            } finally {
+              setModalBusy(false);
+            }
+          }}
+          onCreateNewForItems={() => {
+            const items = addToCollectionItems;
+            setAddToCollectionItems(null);
+            setCollectionFormModal({
+              mode: 'create',
+              preselectedItems: items,
+            });
+          }}
+          onClose={() => !modalBusy && setAddToCollectionItems(null)}
+        />
+      )}
+
+      {deleteCollectionTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-sm rounded-2xl border border-[#E1E3E1] bg-white p-5 shadow-2xl">
+            <h3 className="text-[15px] font-semibold text-[#1F1F1F]">
+              Usunąć folder z kodem?
+            </h3>
+            <p className="mt-1.5 text-xs text-[#444746]">
+              Folder <span className="font-semibold text-[#1F1F1F]">{deleteCollectionTarget.name}</span>{' '}
+              (kod <span className="font-mono font-semibold text-[#0B57D0]">{deleteCollectionTarget.code}</span>)
+              przestanie działać pod adresem /shared. Oryginalne pliki na Dysku Google pozostaną nienaruszone.
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={modalBusy}
+                onClick={() => setDeleteCollectionTarget(null)}
+                className="rounded-full px-4 py-2 text-xs font-medium text-[#444746] hover:bg-[#F0F4F9] disabled:opacity-50"
+              >
+                Anuluj
+              </button>
+              <button
+                type="button"
+                disabled={modalBusy}
+                onClick={() => void handleConfirmDeleteCollection()}
+                className="rounded-full bg-[#D93025] px-4 py-2 text-xs font-medium text-white hover:bg-[#B3261E] disabled:opacity-60"
+              >
+                {modalBusy ? 'Usuwanie...' : 'Usuń folder'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <TransferToastBar
-        transfers={transfers}
+        transfers={
+          folderPrepareState?.active
+            ? [
+                {
+                  id: 'prepare-folder',
+                  fileName: folderPrepareState.label || 'Wczytywanie folderu...',
+                  mode: 'upload',
+                  targetLabel: 'Dysk Google',
+                  progress: -1,
+                  status: 'active',
+                  message:
+                    folderPrepareState.message || 'Wczytywanie zawartości folderu...',
+                },
+                ...transfers,
+              ]
+            : transfers
+        }
         toasts={toasts}
         onDismissToast={dismissToast}
         onDismissTransfer={dismissTransfer}

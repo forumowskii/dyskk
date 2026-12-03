@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Archive,
   ArrowDown,
   ArrowUp,
   BookmarkCheck,
@@ -14,11 +15,13 @@ import {
   ExternalLink,
   Eye,
   Folder,
+  FolderHeart,
   FolderInput,
   FolderOpen,
   FolderPlus,
   HardDrive,
   Info,
+  KeyRound,
   LayoutGrid,
   Link2,
   Loader2,
@@ -40,7 +43,10 @@ import type {
   BreadcrumbItem,
   DriveAccountConfig,
   DriveFile,
+  FolderStatsResponse,
   SavedFolderRecord,
+  SharedCollection,
+  SharedCollectionItem,
   ViewMode,
 } from '../types/drive';
 import { isBrowserOnlyDriveMode } from '../firebase';
@@ -54,17 +60,26 @@ import {
   extractFolderIdFromInput,
   formatBytes,
   formatDate,
+  getEffectiveDriveId,
   getEffectiveMimeType,
   getFileIconMeta,
   getSafeDriveExternalUrl,
   getSafeGoogleThumbnailUrl,
+  isArchiveFile,
+  isAudioFile,
   isFolder,
   isHeicFile,
-  isPreviewable,
   isPreviewableImage,
 } from '../utils/formatters';
+import {
+  extractUploadBatchFromDataTransfer,
+  extractUploadBatchFromFiles,
+  getDataTransferHintLabel,
+  type ExtractedUploadBatch,
+} from '../utils/folderUpload';
 import { prewarmHeicDecoder } from '../utils/heicDecoder';
 import { DriveApiHelpBanner, isDriveApiDisabledError } from './DriveApiHelpBanner';
+import { buildPublicSharedUrl } from './SharedCollectionModal';
 
 interface UnifiedBreadcrumb extends BreadcrumbItem {
   accountId: string;
@@ -73,7 +88,15 @@ interface UnifiedBreadcrumb extends BreadcrumbItem {
 
 const GIB = 1024 * 1024 * 1024;
 
-export type UnifiedNavTab = 'home' | 'drive' | 'shared' | 'recent' | 'saved' | 'trash' | 'storage';
+export type UnifiedNavTab =
+  | 'home'
+  | 'drive'
+  | 'shared'
+  | 'recent'
+  | 'saved'
+  | 'collections'
+  | 'trash'
+  | 'storage';
 
 interface UnifiedDriveViewProps {
   serviceConfigured: boolean;
@@ -87,6 +110,8 @@ interface UnifiedDriveViewProps {
   files: DriveFile[];
   sharedFiles: DriveFile[];
   starredFiles?: DriveFile[];
+  sharedCollections?: SharedCollection[];
+  activeCollectionId?: string | null;
   loading: boolean;
   error: string | null;
   breadcrumbs: UnifiedBreadcrumb[];
@@ -98,6 +123,18 @@ interface UnifiedDriveViewProps {
   mobileSidebarOpen: boolean;
   onCloseMobileSidebar: () => void;
   onChangeNav: (nav: UnifiedNavTab) => void;
+  onSelectCollection?: (collectionId: string | null) => void;
+  onCreateSharedCollection?: (preselectedItems?: DriveFile[]) => void;
+  onEditSharedCollection?: (collection: SharedCollection) => void;
+  onDeleteSharedCollection?: (collection: SharedCollection) => void;
+  onAddItemsToSharedCollection?: (items: DriveFile[], targetCollectionId?: string) => void;
+  onRemoveItemFromSharedCollection?: (collectionId: string, itemId: string) => void;
+  onUploadToSharedCollection?: (
+    collectionId: string,
+    input: FileList | File[] | ExtractedUploadBatch
+  ) => void;
+  onDownloadZipItems?: (items: DriveFile[], zipName: string) => void;
+  onCopyText?: (text: string, label: string) => void;
   onSelectAccountFilter: (accountId: string) => void;
   onSearchChange: (q: string) => void;
   onSetViewMode: (mode: ViewMode) => void;
@@ -108,7 +145,7 @@ interface UnifiedDriveViewProps {
   onRefreshStorage: () => void;
   onUpdateAccountLimits: (updatedAccounts: DriveAccountConfig[]) => void;
   onRequestUpload: (
-    files: FileList | File[],
+    files: FileList | File[] | ExtractedUploadBatch,
     directFolder?: { id: string; name: string; accountId: string }
   ) => void;
   onRequestCreateFolder: () => void;
@@ -122,6 +159,10 @@ interface UnifiedDriveViewProps {
   onDeleteItem: (file: DriveFile) => void;
   onBatchDeleteItems?: (files: DriveFile[]) => void;
   onTransferItems?: (files: DriveFile[], targetAccountId: string, mode: 'copy' | 'move') => void;
+  onMoveItemsToFolder?: (
+    files: DriveFile[],
+    targetFolder: { folderId: string; folderName: string; accountId: string }
+  ) => void;
   onCopyLink?: (files: DriveFile[]) => void;
   onSaveAndCalculateFolder: (
     folderId: string,
@@ -130,6 +171,8 @@ interface UnifiedDriveViewProps {
     pathLabel: string,
     accountId: string
   ) => void;
+  onFetchFolderStats?: (folderId: string, accountId?: string) => Promise<FolderStatsResponse | null>;
+  onFolderPrepareProgress?: (state: { active: boolean; label?: string; message?: string }) => void;
   onOpenSavedFolder: (folder: SavedFolderRecord) => void;
   onRemoveSavedFolder: (folderId: string) => void;
 }
@@ -150,6 +193,8 @@ function ItemContextMenu({
   validAccounts,
   storageMap,
   savedInfo,
+  folderStats,
+  folderStatsLoading,
   isStarred,
   isCalculating,
   currentCrumbId,
@@ -157,6 +202,7 @@ function ItemContextMenu({
   onOpenItem,
   onToggleStar,
   onTriggerUploadToFolder,
+  onTriggerFolderUploadToFolder,
   onSaveAndCalculateFolder,
   onRenameItem,
   onDuplicateItem,
@@ -164,6 +210,9 @@ function ItemContextMenu({
   onShowFileInfo,
   onCopyLink,
   onTransferItems,
+  onDownloadAsZip,
+  onAddToSharedCollection,
+  onRemoveFromCollection,
   onDeleteItem,
 }: {
   item: DriveFile;
@@ -171,6 +220,8 @@ function ItemContextMenu({
   validAccounts: DriveAccountConfig[];
   storageMap: Record<string, AccountStorageInfo>;
   savedInfo?: SavedFolderRecord;
+  folderStats?: FolderStatsResponse | null;
+  folderStatsLoading?: boolean;
   isStarred: boolean;
   isCalculating: boolean;
   currentCrumbId: string;
@@ -178,6 +229,7 @@ function ItemContextMenu({
   onOpenItem: () => void;
   onToggleStar?: () => void;
   onTriggerUploadToFolder?: () => void;
+  onTriggerFolderUploadToFolder?: () => void;
   onSaveAndCalculateFolder?: () => void;
   onRenameItem: () => void;
   onDuplicateItem: () => void;
@@ -185,11 +237,14 @@ function ItemContextMenu({
   onShowFileInfo: () => void;
   onCopyLink: () => void;
   onTransferItems?: (targetAccountId: string, mode: 'copy' | 'move') => void;
+  onDownloadAsZip?: () => void;
+  onAddToSharedCollection?: () => void;
+  onRemoveFromCollection?: () => void;
   onDeleteItem: () => void;
 }) {
   const [submenu, setSubmenu] = useState<'open' | 'share' | 'organize' | null>(null);
   const folder = isFolder(item.mimeType, item.shortcutDetails);
-  const previewOk = !folder && isPreviewable(item.mimeType, item.name, item.shortcutDetails);
+  const previewOk = !folder;
   const driveLink = getSafeDriveExternalUrl(item.webViewLink, item.id, folder);
 
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
@@ -229,6 +284,7 @@ function ItemContextMenu({
         zIndex: 9999,
       };
 
+  const resolvedFolderStats = folderStats || savedInfo || null;
   const menuContent = (
     <div
       style={menuStyle}
@@ -236,6 +292,37 @@ function ItemContextMenu({
       onDoubleClick={(e) => e.stopPropagation()}
       className="overflow-y-auto rounded-lg border border-[#E1E3E1] bg-white py-1.5 text-[13px] text-[#1F1F1F] shadow-[0_6px_24px_rgba(60,64,67,0.28)]"
     >
+      {folder && (
+        <div className="mx-1.5 mb-1 rounded-md border border-[#E1E3E1] bg-[#F8FAFD] px-2.5 py-1.5 text-[11px] text-[#444746]">
+          {folderStatsLoading && !resolvedFolderStats ? (
+            <span className="inline-flex items-center gap-1.5 text-[#5F6368]">
+              <Loader2 className="h-3 w-3 animate-spin text-[#0B57D0]" />
+              Liczenie plików w folderze...
+            </span>
+          ) : resolvedFolderStats ? (
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+              <span className="inline-flex items-center gap-1.5 font-medium text-[#1F1F1F]">
+                <span>
+                  Plików w folderze: {resolvedFolderStats.fileCount}
+                  {'truncated' in resolvedFolderStats && resolvedFolderStats.truncated ? '+' : ''}
+                  {resolvedFolderStats.folderCount > 0
+                    ? ` · Podfolderów: ${resolvedFolderStats.folderCount}`
+                    : ''}
+                </span>
+                {folderStatsLoading && (
+                  <Loader2 className="h-3 w-3 animate-spin text-[#0B57D0]" />
+                )}
+              </span>
+              <span className="font-mono text-[10px] tabular-nums text-[#5F6368]">
+                {formatBytes(resolvedFolderStats.totalBytes)}
+              </span>
+            </div>
+          ) : (
+            <span className="text-[#5F6368]">Brak danych o liczbie plików</span>
+          )}
+        </div>
+      )}
+
       {/* Otwórz w */}
       <button
         type="button"
@@ -287,7 +374,7 @@ function ItemContextMenu({
 
       <div className="my-1 border-t border-[#E1E3E1]" />
 
-      {/* Pobierz / Wyślij do folderu */}
+      {/* Pobierz / Pobierz jako ZIP / Wyślij do folderu */}
       {!folder ? (
         <button
           type="button"
@@ -304,19 +391,75 @@ function ItemContextMenu({
           <span>Pobierz</span>
         </button>
       ) : (
-        onTriggerUploadToFolder && (
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onTriggerUploadToFolder();
-            }}
-            className="flex w-full items-center gap-3 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
-          >
-            <Upload className="h-4 w-4 shrink-0 text-[#444746]" />
-            <span>Prześlij plik tutaj</span>
-          </button>
-        )
+        <>
+          {onDownloadAsZip && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onDownloadAsZip();
+              }}
+              className="flex w-full items-center gap-3 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+            >
+              <Archive className="h-4 w-4 shrink-0 text-[#0B57D0]" />
+              <span>Pobierz folder (.zip)</span>
+            </button>
+          )}
+          {onTriggerUploadToFolder && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onTriggerUploadToFolder();
+              }}
+              className="flex w-full items-center gap-3 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+            >
+              <Upload className="h-4 w-4 shrink-0 text-[#444746]" />
+              <span>Prześlij plik tutaj</span>
+            </button>
+          )}
+          {onTriggerFolderUploadToFolder && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onTriggerFolderUploadToFolder();
+              }}
+              className="flex w-full items-center gap-3 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+            >
+              <FolderInput className="h-4 w-4 shrink-0 text-[#444746]" />
+              <span>Prześlij folder tutaj</span>
+            </button>
+          )}
+        </>
+      )}
+
+      {onAddToSharedCollection && (
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            onAddToSharedCollection();
+          }}
+          className="flex w-full items-center gap-3 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+        >
+          <FolderHeart className="h-4 w-4 shrink-0 text-[#0B57D0]" />
+          <span>Dodaj do folderu z kodem</span>
+        </button>
+      )}
+
+      {onRemoveFromCollection && (
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            onRemoveFromCollection();
+          }}
+          className="flex w-full items-center gap-3 px-3.5 py-2 text-left text-[#B06000] hover:bg-[#FEF7E0]"
+        >
+          <X className="h-4 w-4 shrink-0" />
+          <span>Usuń z folderu z kodem</span>
+        </button>
       )}
 
       {/* Zmień nazwę */}
@@ -455,7 +598,7 @@ function ItemContextMenu({
               <span>{savedInfo ? 'Przelicz rozmiar folderu' : 'Dodaj do oznaczonych'}</span>
             </button>
           )}
-          {!folder && validAccounts.length > 0 && onTransferItems && (
+          {validAccounts.length > 0 && onTransferItems && (
             <>
               <p className="pl-9 pr-3.5 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#5F6368]">
                 Przenieś na konto
@@ -596,9 +739,12 @@ function UnifiedThumbnail({
   const effectiveMime = getEffectiveMimeType(file.mimeType, file.shortcutDetails);
   const heic = isHeicFile(effectiveMime, file.name);
   const skipKnownFailedThumb = heic && hasThumbnailFailed(file.id);
+  const skipNonVisualThumb =
+    !file.thumbnailLink &&
+    (isAudioFile(effectiveMime, file.name) || isArchiveFile(effectiveMime, file.name));
 
   const { objectUrl, loading, error } = useAuthorizedMediaUrl(
-    inView && !directThumbUrl && !skipKnownFailedThumb
+    inView && !directThumbUrl && !skipKnownFailedThumb && !skipNonVisualThumb
       ? `/api/drive/thumbnail/${encodeURIComponent(file.id)}?size=480`
       : null,
     { fileName: file.name, mimeType: effectiveMime, heicQuality: 0.78, maxDimension: 640 }
@@ -619,8 +765,8 @@ function UnifiedThumbnail({
   const activeThumbUrl =
     directThumbUrl || (!thumbImgFailed && objectUrl) || heicFallback.objectUrl;
   const isWaiting =
-    !inView ||
-    (!directThumbUrl && loading) ||
+    (!inView && !skipNonVisualThumb) ||
+    (!directThumbUrl && !skipNonVisualThumb && loading) ||
     (shouldDecodeHeicFallback && heicFallback.loading);
 
   const { Icon, colorClass, label } = getFileIconMeta(
@@ -679,6 +825,8 @@ function StorageLimitsModal({
     accounts.map((a) => ({ ...a }))
   );
   const [usedDraftText, setUsedDraftText] = useState<Record<string, string>>({});
+  const [limitDraftText, setLimitDraftText] = useState<Record<string, string>>({});
+  const [bufferDraftText, setBufferDraftText] = useState<Record<string, string>>({});
 
   const validDraft = draft.filter((a) => a.folderId.trim().length > 0);
 
@@ -719,14 +867,19 @@ function StorageLimitsModal({
               const folderBytes = info?.folderBytes ?? 0;
               const extraBytes = Math.round((acc.extraUsedGb ?? 0) * GIB);
               const usedBytes = folderBytes + extraBytes;
+              const bufferGb =
+                typeof acc.bufferGb === 'number' && acc.bufferGb > 0 ? acc.bufferGb : 0;
+              const bufferBytes = Math.round(bufferGb * GIB);
               const limitGb =
                 typeof acc.quotaLimitGb === 'number' && acc.quotaLimitGb > 0
                   ? acc.quotaLimitGb
                   : 15;
               const limitBytes = Math.round(limitGb * GIB);
-              const freeBytes = Math.max(0, limitBytes - usedBytes);
+              const freeBytes = Math.max(0, limitBytes - usedBytes - bufferBytes);
               const pct =
-                limitBytes > 0 ? Math.min(100, Math.round((usedBytes / limitBytes) * 100)) : 0;
+                limitBytes > 0
+                  ? Math.min(100, Math.round(((usedBytes + bufferBytes) / limitBytes) * 100))
+                  : 0;
               const computedUsedStr = Number((usedBytes / GIB).toFixed(2)).toString();
               const usedFieldVal =
                 usedDraftText[acc.id] !== undefined ? usedDraftText[acc.id] : computedUsedStr;
@@ -754,13 +907,14 @@ function StorageLimitsModal({
                     />
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <div className="flex flex-col gap-2 pt-1">
                     <span className="font-mono text-[11px] tabular-nums text-[#444746]">
                       Zajęte: {formatBytes(usedBytes)} / {formatBytes(limitBytes)}
+                      {bufferBytes > 0 ? ` · Bufor: ${formatBytes(bufferBytes)}` : ''}
                       {folderBytes > 0 ? ` (Drive: ${formatBytes(folderBytes)})` : ''}
                     </span>
 
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex flex-wrap items-center gap-2.5">
                       <label className="flex items-center gap-1.5 text-[11px] font-medium text-[#444746]">
                         <span>Zajęte (GB)</span>
                         <input
@@ -802,20 +956,71 @@ function StorageLimitsModal({
                           type="number"
                           min={0.1}
                           step="0.5"
-                          value={limitGb}
+                          value={
+                            limitDraftText[acc.id] !== undefined
+                              ? limitDraftText[acc.id]
+                              : String(limitGb)
+                          }
                           onChange={(e) => {
-                            const parsed = Number(e.target.value.replace(',', '.'));
-                            setDraft((prev) =>
-                              prev.map((item) =>
-                                item.id === acc.id
-                                  ? {
-                                      ...item,
-                                      quotaLimitGb:
-                                        Number.isFinite(parsed) && parsed > 0 ? parsed : 15,
-                                    }
-                                  : item
-                              )
-                            );
+                            const raw = e.target.value;
+                            setLimitDraftText((prev) => ({ ...prev, [acc.id]: raw }));
+                            const parsed = Number(raw.replace(',', '.'));
+                            if (Number.isFinite(parsed) && parsed > 0) {
+                              setDraft((prev) =>
+                                prev.map((item) =>
+                                  item.id === acc.id ? { ...item, quotaLimitGb: parsed } : item
+                                )
+                              );
+                            }
+                          }}
+                          onBlur={() => {
+                            setLimitDraftText((prev) => {
+                              const copy = { ...prev };
+                              delete copy[acc.id];
+                              return copy;
+                            });
+                          }}
+                          className="w-20 rounded-lg border border-[#C4C7C5] bg-white px-2 py-1 text-right font-mono text-[16px] sm:text-xs text-[#1F1F1F] tabular-nums focus:border-[#0B57D0] focus:outline-none"
+                        />
+                      </label>
+
+                      <label className="flex items-center gap-1.5 text-[11px] font-medium text-[#444746]">
+                        <span>Bufor (GB)</span>
+                        <input
+                          type="number"
+                          min={0}
+                          step="0.1"
+                          value={
+                            bufferDraftText[acc.id] !== undefined
+                              ? bufferDraftText[acc.id]
+                              : String(bufferGb)
+                          }
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setBufferDraftText((prev) => ({ ...prev, [acc.id]: raw }));
+                            if (raw.trim() === '') {
+                              setDraft((prev) =>
+                                prev.map((item) =>
+                                  item.id === acc.id ? { ...item, bufferGb: 0 } : item
+                                )
+                              );
+                              return;
+                            }
+                            const parsed = Number(raw.replace(',', '.'));
+                            if (Number.isFinite(parsed) && parsed >= 0) {
+                              setDraft((prev) =>
+                                prev.map((item) =>
+                                  item.id === acc.id ? { ...item, bufferGb: parsed } : item
+                                )
+                              );
+                            }
+                          }}
+                          onBlur={() => {
+                            setBufferDraftText((prev) => {
+                              const copy = { ...prev };
+                              delete copy[acc.id];
+                              return copy;
+                            });
                           }}
                           className="w-20 rounded-lg border border-[#C4C7C5] bg-white px-2 py-1 text-right font-mono text-[16px] sm:text-xs text-[#1F1F1F] tabular-nums focus:border-[#0B57D0] focus:outline-none"
                         />
@@ -860,6 +1065,8 @@ export function UnifiedDriveView({
   files,
   sharedFiles,
   starredFiles = [],
+  sharedCollections = [],
+  activeCollectionId = null,
   loading,
   error,
   breadcrumbs,
@@ -871,6 +1078,15 @@ export function UnifiedDriveView({
   mobileSidebarOpen,
   onCloseMobileSidebar,
   onChangeNav,
+  onSelectCollection,
+  onCreateSharedCollection,
+  onEditSharedCollection,
+  onDeleteSharedCollection,
+  onAddItemsToSharedCollection,
+  onRemoveItemFromSharedCollection,
+  onUploadToSharedCollection,
+  onDownloadZipItems,
+  onCopyText,
   onSelectAccountFilter,
   onSetViewMode,
   onNavigateFolder,
@@ -891,8 +1107,11 @@ export function UnifiedDriveView({
   onDeleteItem,
   onBatchDeleteItems,
   onTransferItems,
+  onMoveItemsToFolder,
   onCopyLink,
   onSaveAndCalculateFolder,
+  onFetchFolderStats,
+  onFolderPrepareProgress,
   onOpenSavedFolder,
   onRemoveSavedFolder,
 }: UnifiedDriveViewProps) {
@@ -907,6 +1126,8 @@ export function UnifiedDriveView({
     accId: string;
     anchorRect: AnchorRect;
   } | null>(null);
+  const [folderStatsCache, setFolderStatsCache] = useState<Record<string, FolderStatsResponse>>({});
+  const [folderStatsLoadingId, setFolderStatsLoadingId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [selectionMenuOpen, setSelectionMenuOpen] = useState(false);
   const [selectionTransferMenu, setSelectionTransferMenu] = useState<'copy' | 'move' | null>(null);
@@ -917,11 +1138,29 @@ export function UnifiedDriveView({
     name: string;
     accountId: string;
   } | null>(null);
+  const [draggingItemIds, setDraggingItemIds] = useState<Set<string>>(() => new Set());
+  const [dragTargetAccountId, setDragTargetAccountId] = useState<string | null>(null);
+  const [dragTargetCollectionId, setDragTargetCollectionId] = useState<string | null>(null);
+  const [dragTargetBreadcrumbIdx, setDragTargetBreadcrumbIdx] = useState<number | null>(null);
+  const [collectionSubfolderStack, setCollectionSubfolderStack] = useState<SharedCollectionItem[]>(
+    []
+  );
+  const [stickySelectionDock, setStickySelectionDock] = useState<{
+    docked: boolean;
+    top: number;
+    left: number;
+    width: number;
+  }>({ docked: false, top: 72, left: 0, width: 0 });
 
   const dragCounterRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const directUploadFolderRef = useRef<{ id: string; name: string; accountId: string } | null>(null);
+  const directUploadCollectionRef = useRef<string | null>(null);
   const selectionAnchorIdRef = useRef<string | null>(null);
+  const draggingItemsRef = useRef<DriveFile[]>([]);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const selectionSentinelRef = useRef<HTMLDivElement | null>(null);
 
   // Close popover menus when clicking outside or resizing window
   useEffect(() => {
@@ -953,27 +1192,65 @@ export function UnifiedDriveView({
     setSelectionMenuOpen(false);
     setSelectionTransferMenu(null);
     setOpenCardMenu(null);
-  }, [activeNav, selectedAccountFilter, breadcrumbs]);
+  }, [activeNav, selectedAccountFilter, breadcrumbs, activeCollectionId]);
+
+  useEffect(() => {
+    setCollectionSubfolderStack([]);
+  }, [activeNav, activeCollectionId]);
+
+  // Fetch folder file/subfolder counts automatically when opening 3-dots menu on a folder
+  useEffect(() => {
+    if (!openCardMenu || !onFetchFolderStats) {
+      setFolderStatsLoadingId(null);
+      return;
+    }
+    const targetItem = openCardMenu.item;
+    if (!isFolder(targetItem.mimeType, targetItem.shortcutDetails)) {
+      setFolderStatsLoadingId(null);
+      return;
+    }
+    const effectiveId = getEffectiveDriveId(targetItem);
+    let active = true;
+    setFolderStatsLoadingId(effectiveId);
+    void onFetchFolderStats(effectiveId, openCardMenu.accId)
+      .then((stats) => {
+        if (!active) return;
+        if (stats) {
+          setFolderStatsCache((prev) => ({ ...prev, [effectiveId]: stats }));
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setFolderStatsLoadingId((prev) => (prev === effectiveId ? null : prev));
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [openCardMenu, onFetchFolderStats]);
 
   const validAccounts = useMemo(
     () => accounts.filter((a) => a.folderId.trim().length > 0),
     [accounts]
   );
 
-  // Total storage across all connected accounts
+  // Total storage across all connected accounts (accounting for optional reserve buffer)
   const storageTotals = useMemo(() => {
     let used = 0;
+    let buffer = 0;
     let limit = 0;
     for (const acc of validAccounts) {
       const info = storageMap[acc.id];
       const accLimit = info?.limitBytes ?? Math.round((acc.quotaLimitGb || 15) * GIB);
       const accUsed = info?.usedBytes ?? Math.round((acc.extraUsedGb || 0) * GIB);
+      const accBuffer = info?.bufferBytes ?? Math.round((acc.bufferGb || 0) * GIB);
       limit += accLimit;
       used += accUsed;
+      buffer += accBuffer;
     }
-    const free = Math.max(0, limit - used);
-    const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
-    return { used, limit, free, pct };
+    const free = Math.max(0, limit - used - buffer);
+    const pct = limit > 0 ? Math.min(100, Math.round(((used + buffer) / limit) * 100)) : 0;
+    return { used, buffer, limit, free, pct };
   }, [validAccounts, storageMap]);
 
   const savedFolderMap = useMemo(
@@ -1037,11 +1314,59 @@ export function UnifiedDriveView({
 
   const currentCrumb = breadcrumbs[breadcrumbs.length - 1];
 
+  const activeCollection = useMemo(() => {
+    if (activeNav !== 'collections' || !activeCollectionId) return null;
+    return sharedCollections.find((c) => c.id === activeCollectionId) || null;
+  }, [activeNav, activeCollectionId, sharedCollections]);
+
+  const isCollectionListRoot = activeNav === 'collections' && !activeCollection;
+  const isInsideCollection = activeNav === 'collections' && Boolean(activeCollection);
+
+  const resolvedCollectionStack = useMemo(() => {
+    if (!activeCollection || collectionSubfolderStack.length === 0) return [];
+    const nextStack: SharedCollectionItem[] = [];
+    let currentItems = activeCollection.items;
+    for (const step of collectionSubfolderStack) {
+      const found = currentItems.find((it) => it.id === step.id);
+      if (!found) break;
+      nextStack.push(found);
+      currentItems = found.children || [];
+    }
+    return nextStack;
+  }, [activeCollection, collectionSubfolderStack]);
+
+  const currentCollectionFolder =
+    resolvedCollectionStack.length > 0
+      ? resolvedCollectionStack[resolvedCollectionStack.length - 1]
+      : null;
+
+  const activeCollectionDriveFiles = useMemo<DriveFile[]>(() => {
+    if (!activeCollection) return [];
+    const sourceItems = currentCollectionFolder
+      ? currentCollectionFolder.children || []
+      : activeCollection.items;
+    return sourceItems.map((it) => ({
+      id: it.id,
+      name: it.name,
+      mimeType: it.mimeType,
+      size: it.size,
+      modifiedTime: it.modifiedTime,
+      thumbnailLink: it.thumbnailLink,
+      webViewLink: it.webViewLink,
+      sourceAccountId: it.sourceAccountId,
+      sourceAccountName: it.sourceAccountName,
+      sourceAccountEmail: it.sourceAccountEmail,
+      shortcutDetails: it.shortcutDetails,
+    }));
+  }, [activeCollection, currentCollectionFolder]);
+
   const isSharedRoot = activeNav === 'shared' && breadcrumbs.length === 0;
   const isStarredRoot = activeNav === 'saved' && breadcrumbs.length === 0;
   const isDriveRoot = activeNav === 'drive' && breadcrumbs.length === 0;
 
   const activeSourceFiles = useMemo(() => {
+    if (isCollectionListRoot) return [];
+    if (isInsideCollection) return activeCollectionDriveFiles;
     if (isSharedRoot) return sharedFiles;
     if (isStarredRoot) return starredFiles;
     if (isDriveRoot) {
@@ -1052,7 +1377,19 @@ export function UnifiedDriveView({
       return rootAccountFolders;
     }
     return files;
-  }, [isSharedRoot, isStarredRoot, isDriveRoot, sharedFiles, starredFiles, rootAccountFolders, files, searchQuery]);
+  }, [
+    isCollectionListRoot,
+    isInsideCollection,
+    activeCollectionDriveFiles,
+    isSharedRoot,
+    isStarredRoot,
+    isDriveRoot,
+    sharedFiles,
+    starredFiles,
+    rootAccountFolders,
+    files,
+    searchQuery,
+  ]);
 
   const filteredFiles = useMemo(() => {
     const queryLower = searchQuery.trim().toLowerCase();
@@ -1142,6 +1479,105 @@ export function UnifiedDriveView({
     [filteredFiles, selectedIds]
   );
 
+  // Dock selection action pill bar just below top header whenever user scrolls down past Row 2
+  useEffect(() => {
+    if (selectedItems.length === 0 || activeNav === 'trash' || activeNav === 'storage') {
+      setStickySelectionDock((prev) => (prev.docked ? { ...prev, docked: false } : prev));
+      return;
+    }
+
+    const updateDockPosition = () => {
+      const sentinel = selectionSentinelRef.current;
+      const sectionEl = sectionRef.current;
+      if (!sentinel || !sectionEl) return;
+      const headerEl = document.querySelector('header');
+      const headerBottom = headerEl ? Math.round(headerEl.getBoundingClientRect().bottom) : 64;
+      const sentinelRect = sentinel.getBoundingClientRect();
+      const sectionRect = sectionEl.getBoundingClientRect();
+      const shouldDock = sentinelRect.top < headerBottom + 6;
+      const measuredLeft =
+        sentinelRect.width > 0 ? Math.round(sentinelRect.left) : Math.round(sectionRect.left + 12);
+      const measuredWidth =
+        sentinelRect.width > 0
+          ? Math.round(sentinelRect.width)
+          : Math.round(sectionRect.width - 24);
+      const left = Math.max(8, measuredLeft);
+      const width = Math.max(240, Math.min(measuredWidth, window.innerWidth - 16));
+      const top = Math.max(8, headerBottom + 6);
+
+      setStickySelectionDock((prev) => {
+        if (
+          prev.docked === shouldDock &&
+          Math.abs(prev.top - top) < 2 &&
+          Math.abs(prev.left - left) < 2 &&
+          Math.abs(prev.width - width) < 2
+        ) {
+          return prev;
+        }
+        return { docked: shouldDock, top, left, width };
+      });
+    };
+
+    const rafId = window.requestAnimationFrame(updateDockPosition);
+    updateDockPosition();
+    window.addEventListener('scroll', updateDockPosition, { passive: true, capture: true });
+    document.addEventListener('scroll', updateDockPosition, { passive: true, capture: true });
+    window.addEventListener('resize', updateDockPosition, { passive: true });
+    const headerEl = document.querySelector('header');
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(updateDockPosition)
+        : null;
+    if (ro && sectionRef.current) ro.observe(sectionRef.current);
+    if (ro && headerEl) ro.observe(headerEl);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('scroll', updateDockPosition, true);
+      document.removeEventListener('scroll', updateDockPosition, true);
+      window.removeEventListener('resize', updateDockPosition);
+      ro?.disconnect();
+    };
+  }, [selectedItems.length, activeNav, breadcrumbs.length, draggingItemIds.size]);
+
+  const processExternalDrop = (
+    dataTransfer: DataTransfer | null | undefined,
+    directFolder?: { id: string; name: string; accountId: string }
+  ) => {
+    const hintLabel = getDataTransferHintLabel(dataTransfer);
+    onFolderPrepareProgress?.({
+      active: true,
+      label: hintLabel,
+      message: 'Wczytywanie zawartości folderu...',
+    });
+
+    const batchPromise = extractUploadBatchFromDataTransfer(dataTransfer, (scannedCount) => {
+      onFolderPrepareProgress?.({
+        active: true,
+        label: hintLabel,
+        message:
+          scannedCount > 0
+            ? `Wczytywanie zawartości (${scannedCount} plików)...`
+            : 'Skanowanie folderu...',
+      });
+    });
+
+    void batchPromise
+      .then((batch) => {
+        if (batch.files.length > 0 || batch.emptyFolders.length > 0) {
+          if (!directFolder) {
+            onFolderPrepareProgress?.({ active: false });
+          }
+          onRequestUpload(batch, directFolder);
+        } else {
+          onFolderPrepareProgress?.({ active: false });
+        }
+      })
+      .catch(() => {
+        onFolderPrepareProgress?.({ active: false });
+      });
+  };
+
   const handleSelectItem = (e: React.MouseEvent, item: DriveFile) => {
     e.stopPropagation();
     setOpenCardMenu(null);
@@ -1196,18 +1632,43 @@ export function UnifiedDriveView({
     e.stopPropagation();
     setOpenCardMenu(null);
     if (isFolder(item.mimeType, item.shortcutDetails)) {
+      if (isInsideCollection && activeCollection) {
+        const list = currentCollectionFolder
+          ? currentCollectionFolder.children || []
+          : activeCollection.items;
+        const matched = list.find((c) => c.id === item.id);
+        if (matched) {
+          setCollectionSubfolderStack((prev) => [...prev, matched]);
+          return;
+        }
+      }
       onNavigateFolder(item);
-    } else if (isPreviewable(item.mimeType, item.name, item.shortcutDetails)) {
-      onPreviewItem(item, filteredFiles);
     } else {
-      void downloadAuthorizedFile(
-        `/api/drive/preview/${encodeURIComponent(item.id)}?download=1`,
-        item.name
-      );
+      onPreviewItem(item, filteredFiles);
     }
   };
 
   const handleDownloadSelected = () => {
+    if (selectedItems.length === 0) return;
+    if (
+      selectedItems.length === 1 &&
+      !isFolder(selectedItems[0].mimeType, selectedItems[0].shortcutDetails)
+    ) {
+      const single = selectedItems[0];
+      void downloadAuthorizedFile(
+        `/api/drive/preview/${encodeURIComponent(single.id)}?download=1`,
+        single.name
+      );
+      return;
+    }
+    if (onDownloadZipItems) {
+      const zipBaseName =
+        selectedItems.length === 1
+          ? selectedItems[0].name
+          : activeCollection?.name || currentCrumb?.name || 'DualDrive-paczka';
+      onDownloadZipItems(selectedItems, zipBaseName);
+      return;
+    }
     const downloadable = selectedItems.filter((f) => !isFolder(f.mimeType, f.shortcutDetails));
     for (const item of downloadable) {
       void downloadAuthorizedFile(
@@ -1290,6 +1751,97 @@ export function UnifiedDriveView({
     onCloseMobileSidebar();
   };
 
+  const triggerFolderPicker = (directFolder?: { id: string; name: string; accountId: string }) => {
+    if (!serviceConfigured || validAccounts.length === 0) {
+      onOpenSetupModal();
+      return;
+    }
+    directUploadFolderRef.current = directFolder || null;
+    if (folderInputRef.current) {
+      folderInputRef.current.value = '';
+      folderInputRef.current.click();
+    }
+    setNewMenuOpen(false);
+    setFabMenuOpen(false);
+    onCloseMobileSidebar();
+  };
+
+  const isInternalDragActive = (e?: React.DragEvent): boolean => {
+    if (draggingItemsRef.current.length > 0) return true;
+    if (e?.dataTransfer?.types) {
+      return Array.from(e.dataTransfer.types).includes('application/x-dualdrive-items');
+    }
+    return false;
+  };
+
+  const canDropInternalIntoFolder = (targetFolderId: string): boolean => {
+    const dragged = draggingItemsRef.current;
+    if (dragged.length === 0) return false;
+    if (dragged.some((item) => item.id === targetFolderId || getEffectiveDriveId(item) === targetFolderId)) {
+      return false;
+    }
+    if (currentCrumb && currentCrumb.id === targetFolderId) {
+      return false;
+    }
+    return true;
+  };
+
+  const startInternalDrag = (e: React.DragEvent, item: DriveFile) => {
+    const draggedList =
+      selectedIds.has(item.id) && selectedItems.length > 0 ? selectedItems : [item];
+    draggingItemsRef.current = draggedList;
+    setDraggingItemIds(new Set(draggedList.map((f) => f.id)));
+    e.dataTransfer.effectAllowed = 'copyMove';
+    e.dataTransfer.setData(
+      'application/x-dualdrive-items',
+      JSON.stringify(draggedList.map((f) => f.id))
+    );
+    e.dataTransfer.setData('text/plain', draggedList.map((f) => f.name).join(', '));
+  };
+
+  const endInternalDrag = () => {
+    draggingItemsRef.current = [];
+    setDraggingItemIds(new Set());
+    setDragTargetFolder(null);
+    setDragTargetAccountId(null);
+    setDragTargetBreadcrumbIdx(null);
+    setIsDraggingOver(false);
+    dragCounterRef.current = 0;
+  };
+
+  const handleDropInternalOntoFolder = (
+    folderId: string,
+    folderName: string,
+    accountId: string
+  ) => {
+    const items = draggingItemsRef.current;
+    endInternalDrag();
+    if (items.length === 0) return;
+    if (items.some((f) => f.id === folderId || getEffectiveDriveId(f) === folderId)) return;
+    onMoveItemsToFolder?.(items, {
+      folderId,
+      folderName,
+      accountId,
+    });
+    setSelectedIds(new Set());
+  };
+
+  const handleDropInternalOntoAccount = (targetAcc: DriveAccountConfig) => {
+    const items = draggingItemsRef.current;
+    endInternalDrag();
+    if (items.length === 0 || !targetAcc.folderId) return;
+    onTransferItems?.(items, targetAcc.id, 'move');
+    setSelectedIds(new Set());
+  };
+
+  const handleDropInternalOntoCollection = (collection: SharedCollection) => {
+    const items = draggingItemsRef.current;
+    endInternalDrag();
+    if (items.length === 0) return;
+    onAddItemsToSharedCollection?.(items, collection.id);
+    setSelectedIds(new Set());
+  };
+
   const navItemClass = (isActive: boolean) =>
     `flex w-full items-center gap-3 rounded-full px-3.5 py-2 text-[14px] transition-colors ${
       isActive
@@ -1326,6 +1878,14 @@ export function UnifiedDriveView({
               </button>
               <button
                 type="button"
+                onClick={() => triggerFolderPicker()}
+                className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-[#F0F4F9]"
+              >
+                <FolderInput className="h-4 w-4 text-[#444746]" />
+                <span>Prześlij folder</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => {
                   setNewMenuOpen(false);
                   onCloseMobileSidebar();
@@ -1340,6 +1900,23 @@ export function UnifiedDriveView({
                 <FolderPlus className="h-4 w-4 text-[#444746]" />
                 <span>Nowy folder</span>
               </button>
+              {onCreateSharedCollection && (
+                <>
+                  <div className="my-1 border-t border-[#E1E3E1]" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewMenuOpen(false);
+                      onCloseMobileSidebar();
+                      onCreateSharedCollection();
+                    }}
+                    className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-[#EDF2FA]"
+                  >
+                    <FolderHeart className="h-4 w-4 text-[#0B57D0]" />
+                    <span className="font-medium text-[#0B57D0]">Nowy folder z kodem</span>
+                  </button>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -1409,8 +1986,26 @@ export function UnifiedDriveView({
             <Star className="h-[18px] w-[18px] shrink-0 text-[#444746]" />
             <span className="flex-1 truncate text-left">Oznaczone gwiazdką</span>
             {starredFiles.length > 0 && (
-              <span className="text-[11px] font-medium text-[#5F6368]">
+              <span className="text-[11px] font-medium tabular-nums text-[#5F6368]">
                 {starredFiles.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onChangeNav('collections');
+              onSelectCollection?.(null);
+              onCloseMobileSidebar();
+            }}
+            className={navItemClass(activeNav === 'collections')}
+          >
+            <FolderHeart className="h-[18px] w-[18px] shrink-0 text-[#0B57D0]" />
+            <span className="flex-1 truncate text-left">Foldery z kodem</span>
+            {sharedCollections.length > 0 && (
+              <span className="text-[11px] font-medium tabular-nums text-[#5F6368]">
+                {sharedCollections.length}
               </span>
             )}
           </button>
@@ -1429,6 +2024,152 @@ export function UnifiedDriveView({
             <span className="truncate">Kosz</span>
           </button>
         </nav>
+
+        {/* Shared Collections Drop Targets */}
+        {sharedCollections.length > 0 && (
+          <div className="mt-4 border-t border-[#E1E3E1] pt-3">
+            <div className="mb-1.5 flex items-center justify-between px-3.5">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-[#5F6368]">
+                {draggingItemIds.size > 0 ? 'Upuść, aby dodać do kodu' : 'Foldery z kodem'}
+              </p>
+              {onCreateSharedCollection && (
+                <button
+                  type="button"
+                  onClick={() => onCreateSharedCollection()}
+                  title="Utwórz folder z kodem"
+                  className="rounded-full p-1 text-[#0B57D0] hover:bg-[#EDF2FA]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            <div className="space-y-0.5">
+              {sharedCollections.map((col) => {
+                const isColDropTarget = dragTargetCollectionId === col.id;
+                const isSelectedCol =
+                  activeNav === 'collections' && activeCollectionId === col.id;
+                return (
+                  <button
+                    key={col.id}
+                    type="button"
+                    onClick={() => {
+                      onChangeNav('collections');
+                      onSelectCollection?.(col.id);
+                      onCloseMobileSidebar();
+                    }}
+                    onDragOver={(e) => {
+                      if (!isInternalDragActive(e)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'copy';
+                      if (dragTargetCollectionId !== col.id) {
+                        setDragTargetCollectionId(col.id);
+                      }
+                    }}
+                    onDragLeave={(e) => {
+                      e.stopPropagation();
+                      if (dragTargetCollectionId === col.id) {
+                        setDragTargetCollectionId(null);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (!isInternalDragActive(e)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDragTargetCollectionId(null);
+                      handleDropInternalOntoCollection(col);
+                    }}
+                    title={`${col.name} (Kod: ${col.code})`}
+                    className={`flex w-full items-center justify-between gap-2 rounded-full px-3.5 py-1.5 text-[13px] transition-colors ${
+                      isColDropTarget
+                        ? 'bg-[#D3E3FD] font-medium text-[#001D35] ring-2 ring-[#0B57D0]'
+                        : isSelectedCol
+                        ? 'bg-[#C2E7FF] font-medium text-[#001D35]'
+                        : 'text-[#1F1F1F] hover:bg-[#E9EEF6]'
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <FolderHeart className="h-4 w-4 shrink-0 text-[#0B57D0]" />
+                      <span className="truncate">{col.name}</span>
+                    </span>
+                    <span className="shrink-0 font-mono text-[10px] tabular-nums text-[#5F6368]">
+                      {col.code}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Drive Account Drop Targets & Quick Switcher */}
+        {validAccounts.length > 0 && (
+          <div className="mt-4 border-t border-[#E1E3E1] pt-3">
+            <p className="mb-1.5 px-3.5 text-[11px] font-semibold uppercase tracking-wider text-[#5F6368]">
+              {draggingItemIds.size > 0 ? 'Upuść, aby przenieść na dysk' : 'Dyski'}
+            </p>
+            <div className="space-y-0.5">
+              {validAccounts.map((acc) => {
+                const isAccDropTarget = dragTargetAccountId === acc.id;
+                const info = storageMap[acc.id];
+                const isSelectedAcc =
+                  activeNav === 'drive' &&
+                  selectedAccountFilter === acc.id &&
+                  breadcrumbs.length === 0;
+                return (
+                  <button
+                    key={acc.id}
+                    type="button"
+                    onClick={() => {
+                      onChangeNav('drive');
+                      onSelectAccountFilter(acc.id);
+                      onCloseMobileSidebar();
+                    }}
+                    onDragOver={(e) => {
+                      if (!isInternalDragActive(e)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'move';
+                      if (dragTargetAccountId !== acc.id) {
+                        setDragTargetAccountId(acc.id);
+                      }
+                    }}
+                    onDragLeave={(e) => {
+                      e.stopPropagation();
+                      if (dragTargetAccountId === acc.id) {
+                        setDragTargetAccountId(null);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (!isInternalDragActive(e)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      handleDropInternalOntoAccount(acc);
+                    }}
+                    title={acc.email ? `${acc.name} (${acc.email})` : acc.name}
+                    className={`flex w-full items-center justify-between gap-2 rounded-full px-3.5 py-1.5 text-[13px] transition-colors ${
+                      isAccDropTarget
+                        ? 'bg-[#D3E3FD] font-medium text-[#001D35] ring-2 ring-[#0B57D0]'
+                        : isSelectedAcc
+                        ? 'bg-[#C2E7FF] font-medium text-[#001D35]'
+                        : 'text-[#1F1F1F] hover:bg-[#E9EEF6]'
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <HardDrive className="h-4 w-4 shrink-0 text-[#444746]" />
+                      <span className="truncate">{acc.email || acc.name}</span>
+                    </span>
+                    {info && !info.loading && (
+                      <span className="shrink-0 font-mono text-[10px] text-[#188038]">
+                        {formatBytes(info.freeBytes)}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Bottom Storage & Connected Accounts Section */}
@@ -1464,6 +2205,11 @@ export function UnifiedDriveView({
             wykorzystano {formatBytes(storageTotals.used)} z{' '}
             {formatBytes(storageTotals.limit)}
           </p>
+          {storageTotals.buffer > 0 && (
+            <p className="mt-0.5 text-[11px] leading-snug text-[#5F6368]">
+              Bufor: {formatBytes(storageTotals.buffer)} · Wolne: {formatBytes(storageTotals.free)}
+            </p>
+          )}
         </div>
 
         {/* Bottom quick status pill */}
@@ -1490,6 +2236,8 @@ export function UnifiedDriveView({
       ? 'Ostatnie'
       : activeNav === 'saved'
       ? 'Oznaczone gwiazdką'
+      : activeNav === 'collections'
+      ? 'Foldery z kodem'
       : activeNav === 'shared'
       ? 'Udostępnione mnie'
       : activeNav === 'trash'
@@ -1515,8 +2263,56 @@ export function UnifiedDriveView({
           e.target.value = '';
           if (picked.length > 0) {
             const direct = directUploadFolderRef.current;
+            const targetColId = directUploadCollectionRef.current;
             directUploadFolderRef.current = null;
-            onRequestUpload(picked, direct || undefined);
+            directUploadCollectionRef.current = null;
+            const batch = extractUploadBatchFromFiles(picked);
+            if (targetColId && onUploadToSharedCollection) {
+              onUploadToSharedCollection(targetColId, batch);
+            } else {
+              onRequestUpload(batch, direct || undefined);
+            }
+          }
+        }}
+      />
+
+      {/* Hidden folder picker */}
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        {...({
+          webkitdirectory: '',
+          directory: '',
+        } as React.InputHTMLAttributes<HTMLInputElement>)}
+        className="hidden"
+        onChange={(e) => {
+          const picked = e.target.files ? Array.from(e.target.files) : [];
+          e.target.value = '';
+          if (picked.length > 0) {
+            const direct = directUploadFolderRef.current;
+            const targetColId = directUploadCollectionRef.current;
+            directUploadFolderRef.current = null;
+            directUploadCollectionRef.current = null;
+            const firstPath =
+              (picked[0] as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+            const folderHint = firstPath.split('/')[0] || 'Wczytywanie folderu...';
+            onFolderPrepareProgress?.({
+              active: true,
+              label: folderHint,
+              message: `Wczytywanie zawartości (${picked.length} plików)...`,
+            });
+            setTimeout(() => {
+              const batch = extractUploadBatchFromFiles(picked);
+              if (!direct) {
+                onFolderPrepareProgress?.({ active: false });
+              }
+              if (targetColId && onUploadToSharedCollection) {
+                onUploadToSharedCollection(targetColId, batch);
+              } else {
+                onRequestUpload(batch, direct || undefined);
+              }
+            }, 0);
           }
         }}
       />
@@ -1549,8 +2345,10 @@ export function UnifiedDriveView({
 
       {/* Main White Workspace Card (#FFFFFF rounded-2xl) */}
       <section
+        ref={sectionRef}
         onDragEnter={(e) => {
           e.preventDefault();
+          if (isInternalDragActive(e)) return;
           dragCounterRef.current += 1;
           if (serviceConfigured && validAccounts.length > 0) {
             setIsDraggingOver(true);
@@ -1558,6 +2356,10 @@ export function UnifiedDriveView({
         }}
         onDragOver={(e) => {
           e.preventDefault();
+          if (isInternalDragActive(e)) {
+            e.dataTransfer.dropEffect = 'move';
+            return;
+          }
           e.dataTransfer.dropEffect = 'copy';
           if (serviceConfigured && validAccounts.length > 0 && !isDraggingOver) {
             setIsDraggingOver(true);
@@ -1565,6 +2367,7 @@ export function UnifiedDriveView({
         }}
         onDragLeave={(e) => {
           e.preventDefault();
+          if (isInternalDragActive(e)) return;
           dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
           if (dragCounterRef.current === 0) {
             setIsDraggingOver(false);
@@ -1573,27 +2376,53 @@ export function UnifiedDriveView({
         }}
         onDrop={(e) => {
           e.preventDefault();
+          if (isInternalDragActive(e)) {
+            if (isInsideCollection && activeCollection) {
+              handleDropInternalOntoCollection(activeCollection);
+              return;
+            }
+            endInternalDrag();
+            return;
+          }
           dragCounterRef.current = 0;
           setIsDraggingOver(false);
           const target = dragTargetFolder;
           setDragTargetFolder(null);
           if (!serviceConfigured || validAccounts.length === 0) return;
-          const dropped = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
-          if (dropped.length > 0) {
-            onRequestUpload(dropped, target || undefined);
+          if (isInsideCollection && activeCollection && onUploadToSharedCollection && !target) {
+            const hintLabel = getDataTransferHintLabel(e.dataTransfer);
+            onFolderPrepareProgress?.({
+              active: true,
+              label: hintLabel,
+              message: 'Wczytywanie zawartości do folderu z kodem...',
+            });
+            void extractUploadBatchFromDataTransfer(e.dataTransfer)
+              .then((batch) => {
+                onFolderPrepareProgress?.({ active: false });
+                if (batch.files.length > 0 || batch.emptyFolders.length > 0) {
+                  onUploadToSharedCollection(activeCollection.id, batch);
+                }
+              })
+              .catch(() => {
+                onFolderPrepareProgress?.({ active: false });
+              });
+            return;
           }
+          processExternalDrop(e.dataTransfer, target || undefined);
         }}
-        className={`relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl bg-white transition-all ${
+        className={`relative flex min-w-0 flex-1 flex-col overflow-x-clip rounded-2xl bg-white transition-all ${
           isDraggingOver ? 'ring-2 ring-[#0B57D0]' : ''
         }`}
       >
         {/* Drag-and-drop overlay */}
-        {isDraggingOver && !dragTargetFolder && (
-          <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-[#E8F0FE]/90">
+        {isDraggingOver && !dragTargetFolder && draggingItemIds.size === 0 && (
+          <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center rounded-2xl bg-[#E8F0FE]/90">
             <div className="rounded-2xl border-2 border-dashed border-[#0B57D0] bg-white px-8 py-6 text-center shadow-lg">
               <Upload className="mx-auto h-8 w-8 text-[#0B57D0]" />
               <p className="mt-2.5 text-[15px] font-medium text-[#001D35]">
-                Upuść pliki, aby wybrać konto docelowe i przesłać na Dysk
+                {isInsideCollection && activeCollection
+                  ? `Upuść pliki lub foldery, aby przesłać je bezpośrednio do „${activeCollection.name}”`
+                  : 'Upuść pliki lub foldery, aby wybrać konto docelowe i przesłać na Dysk'}
               </p>
             </div>
           </div>
@@ -1601,13 +2430,71 @@ export function UnifiedDriveView({
 
         {/* Workspace Top Header (Breadcrumbs + View Mode Pill + Filters + Nazwa Sort) */}
         <div className="px-3 pt-3 pb-2 sm:px-5 sm:pt-4">
+          {/* Quick cross-drive drop bar while dragging internal files/photos */}
+          {draggingItemIds.size > 0 && validAccounts.length > 1 && (
+            <div className="mb-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-[#C2E7FF] bg-[#EDF2FA] px-3 py-2 text-xs">
+              <span className="font-medium text-[#001D35]">
+                Przenieś ({draggingItemIds.size}) na dysk:
+              </span>
+              {validAccounts.map((acc) => {
+                const isTarget = dragTargetAccountId === acc.id;
+                return (
+                  <div
+                    key={acc.id}
+                    onDragOver={(e) => {
+                      if (!isInternalDragActive(e)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'move';
+                      if (dragTargetAccountId !== acc.id) {
+                        setDragTargetAccountId(acc.id);
+                      }
+                    }}
+                    onDragLeave={(e) => {
+                      e.stopPropagation();
+                      if (dragTargetAccountId === acc.id) {
+                        setDragTargetAccountId(null);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (!isInternalDragActive(e)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      handleDropInternalOntoAccount(acc);
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 transition-colors ${
+                      isTarget
+                        ? 'border-[#0B57D0] bg-[#0B57D0] text-white shadow-sm'
+                        : 'border-[#747775] bg-white text-[#1F1F1F]'
+                    }`}
+                  >
+                    <HardDrive className="h-3.5 w-3.5 shrink-0" />
+                    <span className="max-w-[180px] truncate font-medium">
+                      {acc.email || acc.name}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {/* Row 1: Breadcrumb Title + [ ≡ | ✓ ⊞ ] + (i) */}
           <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3">
             <nav className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto no-scrollbar sm:gap-1.5">
-              {breadcrumbs.length > 0 && (
+              {(breadcrumbs.length > 0 || isInsideCollection) && (
                 <button
                   type="button"
-                  onClick={onNavigateUp}
+                  onClick={() => {
+                    if (isInsideCollection) {
+                      if (collectionSubfolderStack.length > 0) {
+                        setCollectionSubfolderStack((prev) => prev.slice(0, -1));
+                      } else {
+                        onSelectCollection?.(null);
+                      }
+                      return;
+                    }
+                    onNavigateUp();
+                  }}
                   aria-label="Wróć wyżej"
                   className="mr-0.5 rounded-full p-1.5 text-[#444746] hover:bg-[#F0F4F9] shrink-0 sm:mr-1"
                 >
@@ -1618,46 +2505,121 @@ export function UnifiedDriveView({
               <button
                 type="button"
                 onClick={() => {
+                  if (isInsideCollection) {
+                    setCollectionSubfolderStack([]);
+                    onSelectCollection?.(null);
+                    return;
+                  }
                   if (breadcrumbs.length > 0) {
                     onChangeNav('drive');
                   }
                   onNavigateBreadcrumb(-1);
                 }}
                 className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[18px] sm:text-[22px] leading-tight whitespace-nowrap transition-colors ${
-                  breadcrumbs.length === 0
+                  breadcrumbs.length === 0 && !isInsideCollection
                     ? 'font-normal text-[#1F1F1F] hover:bg-[#F0F4F9]'
                     : 'font-normal text-[#444746] hover:bg-[#F0F4F9] hover:text-[#1F1F1F]'
                 }`}
               >
                 <span>{rootTitle}</span>
-                {breadcrumbs.length === 0 && (
+                {breadcrumbs.length === 0 && !isInsideCollection && (
                   <ChevronDown className="h-4 w-4 text-[#444746]" />
                 )}
               </button>
 
-              {breadcrumbs.map((crumb, idx) => {
-                const isLast = idx === breadcrumbs.length - 1;
-                return (
-                  <div key={`${crumb.id}-${idx}`} className="flex items-center gap-1 shrink-0">
+              {isInsideCollection && activeCollection && (
+                <>
+                  <div className="flex items-center gap-1 shrink-0">
                     <ChevronRight className="h-4 w-4 sm:h-5 sm:w-5 text-[#444746]" />
                     <button
                       type="button"
-                      onClick={() => onNavigateBreadcrumb(idx)}
-                      className={`inline-flex items-center gap-1 max-w-[160px] sm:max-w-[240px] truncate rounded-lg px-2 py-1 text-[18px] sm:text-[22px] leading-tight transition-colors ${
-                        isLast
+                      onClick={() => setCollectionSubfolderStack([])}
+                      className={`inline-flex items-center gap-1.5 max-w-[180px] sm:max-w-[260px] truncate rounded-lg px-2 py-1 text-[18px] sm:text-[22px] leading-tight transition-colors ${
+                        resolvedCollectionStack.length === 0
                           ? 'font-normal text-[#1F1F1F] hover:bg-[#F0F4F9]'
                           : 'font-normal text-[#444746] hover:bg-[#F0F4F9]'
                       }`}
                     >
-                      <span className="truncate">{crumb.name}</span>
-                      {isLast && <ChevronDown className="h-4 w-4 shrink-0 text-[#444746]" />}
+                      <FolderHeart className="h-5 w-5 shrink-0 text-[#0B57D0]" />
+                      <span className="truncate">{activeCollection.name}</span>
                     </button>
-                    {isLast && (
-                      <Users className="ml-1 hidden h-4 w-4 text-[#444746] sm:inline-block" aria-hidden="true" />
-                    )}
                   </div>
-                );
-              })}
+                  {resolvedCollectionStack.map((sub, idx) => {
+                    const isLastSub = idx === resolvedCollectionStack.length - 1;
+                    return (
+                      <div key={`${sub.id}-${idx}`} className="flex items-center gap-1 shrink-0">
+                        <ChevronRight className="h-4 w-4 sm:h-5 sm:w-5 text-[#444746]" />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCollectionSubfolderStack((prev) => prev.slice(0, idx + 1))
+                          }
+                          className={`inline-flex items-center gap-1 max-w-[160px] sm:max-w-[240px] truncate rounded-lg px-2 py-1 text-[18px] sm:text-[22px] leading-tight transition-colors ${
+                            isLastSub
+                              ? 'font-normal text-[#1F1F1F] hover:bg-[#F0F4F9]'
+                              : 'font-normal text-[#444746] hover:bg-[#F0F4F9]'
+                          }`}
+                        >
+                          <span className="truncate">{sub.name}</span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </>
+              )}
+
+              {!isInsideCollection &&
+                breadcrumbs.map((crumb, idx) => {
+                  const isLast = idx === breadcrumbs.length - 1;
+                  const isCrumbDropTarget = dragTargetBreadcrumbIdx === idx;
+                  return (
+                    <div key={`${crumb.id}-${idx}`} className="flex items-center gap-1 shrink-0">
+                      <ChevronRight className="h-4 w-4 sm:h-5 sm:w-5 text-[#444746]" />
+                      <button
+                        type="button"
+                        onClick={() => onNavigateBreadcrumb(idx)}
+                        onDragOver={(e) => {
+                          if (isLast || !isInternalDragActive(e)) return;
+                          if (!canDropInternalIntoFolder(crumb.id)) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (dragTargetBreadcrumbIdx !== idx) {
+                            setDragTargetBreadcrumbIdx(idx);
+                          }
+                        }}
+                        onDragLeave={(e) => {
+                          e.stopPropagation();
+                          if (dragTargetBreadcrumbIdx === idx) {
+                            setDragTargetBreadcrumbIdx(null);
+                          }
+                        }}
+                        onDrop={(e) => {
+                          if (isLast || !isInternalDragActive(e)) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          handleDropInternalOntoFolder(crumb.id, crumb.name, crumb.accountId);
+                        }}
+                        className={`inline-flex items-center gap-1 max-w-[160px] sm:max-w-[240px] truncate rounded-lg px-2 py-1 text-[18px] sm:text-[22px] leading-tight transition-colors ${
+                          isCrumbDropTarget
+                            ? 'bg-[#D3E3FD] font-medium text-[#001D35] ring-2 ring-[#0B57D0]'
+                            : isLast
+                            ? 'font-normal text-[#1F1F1F] hover:bg-[#F0F4F9]'
+                            : 'font-normal text-[#444746] hover:bg-[#F0F4F9]'
+                        }`}
+                      >
+                        <span className="truncate">{crumb.name}</span>
+                        {isLast && <ChevronDown className="h-4 w-4 shrink-0 text-[#444746]" />}
+                      </button>
+                      {isLast && (
+                        <Users
+                          className="ml-1 hidden h-4 w-4 text-[#444746] sm:inline-block"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </div>
+                  );
+                })}
             </nav>
 
             <div className="flex items-center gap-2 shrink-0">
@@ -1711,16 +2673,32 @@ export function UnifiedDriveView({
           </div>
 
           {/* Row 2: Selection Action Pill Bar (when selected) OR Filter Pills */}
-          {activeNav !== 'trash' && activeNav !== 'storage' && (
+          {activeNav !== 'trash' && activeNav !== 'storage' && !isCollectionListRoot && (
             selectedItems.length > 0 ? (
-              <div
-                onClick={(e) => e.stopPropagation()}
-                className={`relative mt-3 flex h-10 w-full items-center gap-1 rounded-full bg-[#F0F4F9] px-2 no-scrollbar ${
-                  selectionMenuOpen || selectionTransferMenu
-                    ? 'overflow-visible'
-                    : 'overflow-x-auto sm:overflow-visible'
-                }`}
-              >
+              <div ref={selectionSentinelRef} className="mt-3 min-h-[40px]">
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  style={
+                    stickySelectionDock.docked
+                      ? {
+                          position: 'fixed',
+                          top: stickySelectionDock.top,
+                          left: stickySelectionDock.left,
+                          width: stickySelectionDock.width,
+                          zIndex: 40,
+                        }
+                      : undefined
+                  }
+                  className={`flex h-10 w-full items-center gap-1 rounded-full px-2 no-scrollbar transition-shadow ${
+                    stickySelectionDock.docked
+                      ? 'border border-[#C2E7FF] bg-[#EDF2FA]/95 shadow-[0_6px_20px_rgba(11,87,208,0.18)] backdrop-blur-md'
+                      : 'relative bg-[#F0F4F9]'
+                  } ${
+                    selectionMenuOpen || selectionTransferMenu
+                      ? 'overflow-visible'
+                      : 'overflow-x-auto sm:overflow-visible'
+                  }`}
+                >
                 <button
                   type="button"
                   onClick={() => {
@@ -1770,7 +2748,7 @@ export function UnifiedDriveView({
                     <UserPlus className="h-[17px] w-[17px]" />
                   </button>
                   {selectionTransferMenu === 'copy' && (
-                    <div className="absolute left-0 top-full z-40 mt-1.5 w-64 rounded-xl border border-[#E1E3E1] bg-white py-1.5 text-[13px] text-[#1F1F1F] shadow-xl">
+                    <div className="absolute left-0 top-full z-50 mt-1.5 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-[#E1E3E1] bg-white py-1.5 text-[13px] text-[#1F1F1F] shadow-xl">
                       <p className="px-3.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#5F6368]">
                         Skopiuj na konto
                       </p>
@@ -1799,17 +2777,39 @@ export function UnifiedDriveView({
                   )}
                 </div>
 
-                {/* Pobierz */}
+                {/* Pobierz (plik lub .zip dla wielu / folderów) */}
                 <button
                   type="button"
-                  disabled={selectedItems.every((f) => isFolder(f.mimeType, f.shortcutDetails))}
                   onClick={handleDownloadSelected}
-                  title="Pobierz"
+                  title={
+                    selectedItems.length > 1 ||
+                    selectedItems.some((f) => isFolder(f.mimeType, f.shortcutDetails))
+                      ? 'Pobierz jako archiwum .zip'
+                      : 'Pobierz'
+                  }
                   aria-label="Pobierz"
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10 disabled:opacity-40"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-black/10"
                 >
-                  <Download className="h-[17px] w-[17px]" />
+                  {selectedItems.length > 1 ||
+                  selectedItems.some((f) => isFolder(f.mimeType, f.shortcutDetails)) ? (
+                    <Archive className="h-[17px] w-[17px]" />
+                  ) : (
+                    <Download className="h-[17px] w-[17px]" />
+                  )}
                 </button>
+
+                {/* Dodaj do folderu z kodem */}
+                {onAddItemsToSharedCollection && (
+                  <button
+                    type="button"
+                    onClick={() => onAddItemsToSharedCollection(selectedItems)}
+                    title="Dodaj do folderu z kodem"
+                    aria-label="Dodaj do folderu z kodem"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#0B57D0] transition-colors hover:bg-[#D3E3FD]"
+                  >
+                    <FolderHeart className="h-[17px] w-[17px]" />
+                  </button>
+                )}
 
                 {/* Przenieś na inne konto */}
                 <div className="relative shrink-0">
@@ -1828,7 +2828,7 @@ export function UnifiedDriveView({
                     <FolderInput className="h-[17px] w-[17px]" />
                   </button>
                   {selectionTransferMenu === 'move' && (
-                    <div className="absolute left-0 top-full z-40 mt-1.5 w-64 rounded-xl border border-[#E1E3E1] bg-white py-1.5 text-[13px] text-[#1F1F1F] shadow-xl">
+                    <div className="absolute right-0 sm:left-0 sm:right-auto top-full z-50 mt-1.5 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-[#E1E3E1] bg-white py-1.5 text-[13px] text-[#1F1F1F] shadow-xl">
                       <p className="px-3.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#5F6368]">
                         Przenieś na konto
                       </p>
@@ -1992,17 +2992,38 @@ export function UnifiedDriveView({
                           </button>
                         </>
                       )}
-                      {selectedItems.some((f) => !isFolder(f.mimeType, f.shortcutDetails)) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectionMenuOpen(false);
+                          handleDownloadSelected();
+                        }}
+                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+                      >
+                        {selectedItems.length > 1 ||
+                        selectedItems.some((f) => isFolder(f.mimeType, f.shortcutDetails)) ? (
+                          <>
+                            <Archive className="h-4 w-4 text-[#0B57D0]" />
+                            <span>Pobierz jako .zip</span>
+                          </>
+                        ) : (
+                          <>
+                            <Download className="h-4 w-4 text-[#444746]" />
+                            <span>Pobierz</span>
+                          </>
+                        )}
+                      </button>
+                      {onAddItemsToSharedCollection && (
                         <button
                           type="button"
                           onClick={() => {
                             setSelectionMenuOpen(false);
-                            handleDownloadSelected();
+                            onAddItemsToSharedCollection(selectedItems);
                           }}
                           className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
                         >
-                          <Download className="h-4 w-4 text-[#444746]" />
-                          <span>Pobierz</span>
+                          <FolderHeart className="h-4 w-4 text-[#0B57D0]" />
+                          <span>Dodaj do folderu z kodem</span>
                         </button>
                       )}
                       <button
@@ -2030,6 +3051,7 @@ export function UnifiedDriveView({
                     </div>
                   )}
                 </div>
+              </div>
               </div>
             ) : (
               <div className="mt-3 flex h-10 w-full items-center gap-2 overflow-x-auto no-scrollbar">
@@ -2109,9 +3131,104 @@ export function UnifiedDriveView({
             )
           )}
 
+          {isInsideCollection && activeCollection && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[#C2E7FF] bg-[#F8FAFD] px-3.5 py-2.5">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#444746]">
+                  <span className="inline-flex items-center gap-1 font-semibold text-[#1F1F1F]">
+                    <KeyRound className="h-3.5 w-3.5 text-[#0B57D0]" />
+                    Kod:
+                    <span className="font-mono text-[13px] tracking-wider text-[#0B57D0] tabular-nums">
+                      {activeCollection.code}
+                    </span>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">{activeCollection.items.length} elementów</span>
+                  {activeCollection.description && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="truncate">{activeCollection.description}</span>
+                    </>
+                  )}
+                </div>
+                <p className="mt-0.5 truncate font-mono text-[11px] text-[#5F6368]">
+                  {buildPublicSharedUrl(activeCollection.code)}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(activeCollection.code);
+                    onCopyText?.(activeCollection.code, 'Skopiowano kod dostępu');
+                  }}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
+                >
+                  <Copy className="h-3.5 w-3.5 text-[#444746]" />
+                  <span>Kopiuj kod</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const url = buildPublicSharedUrl(activeCollection.code);
+                    void navigator.clipboard?.writeText(url);
+                    onCopyText?.(url, 'Skopiowano link do strony /shared');
+                  }}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
+                >
+                  <Link2 className="h-3.5 w-3.5 text-[#0B57D0]" />
+                  <span>Kopiuj link /shared</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    directUploadCollectionRef.current = activeCollection.id;
+                    triggerFilePicker();
+                  }}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
+                >
+                  <Upload className="h-3.5 w-3.5 text-[#444746]" />
+                  <span>Prześlij tutaj</span>
+                </button>
+                {activeCollection.items.length > 0 && onDownloadZipItems && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onDownloadZipItems(
+                        activeCollection.items.map((it) => ({
+                          id: it.id,
+                          name: it.name,
+                          mimeType: it.mimeType,
+                          sourceAccountId: it.sourceAccountId,
+                          shortcutDetails: it.shortcutDetails,
+                        })),
+                        activeCollection.name
+                      )
+                    }
+                    className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#0B57D0] px-3.5 text-xs font-medium text-white hover:bg-[#0842A0]"
+                  >
+                    <Archive className="h-3.5 w-3.5" />
+                    <span>Pobierz całość (.zip)</span>
+                  </button>
+                )}
+                {onEditSharedCollection && (
+                  <button
+                    type="button"
+                    onClick={() => onEditSharedCollection(activeCollection)}
+                    aria-label="Edytuj kod i nazwę"
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#C4C7C5] bg-white text-[#444746] hover:bg-[#F0F4F9]"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Row 3: Sort indicator "Nazwa ↑" */}
           {activeNav !== 'trash' &&
             activeNav !== 'storage' &&
+            !isCollectionListRoot &&
             viewMode === 'grid' &&
             filteredFiles.length > 0 && (
               <div className="mt-3 flex items-center gap-2">
@@ -2163,7 +3280,180 @@ export function UnifiedDriveView({
             }
           }}
         >
-          {!serviceConfigured || (validAccounts.length === 0 && !isSharedRoot && !isStarredRoot) ? (
+          {isCollectionListRoot ? (
+            <div className="space-y-4 py-2">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E1E3E1] bg-[#F8FAFD] p-4">
+                <div className="min-w-0">
+                  <h2 className="text-[15px] font-semibold text-[#1F1F1F]">
+                    Udostępnianie bez konta przez stronę /shared
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[#5F6368]">
+                    Grupuj zdjęcia, pliki i foldery z dowolnych dysków w jeden folder z kodem. Goście wpisują kod pod{' '}
+                    <span className="font-mono font-medium text-[#0B57D0]">
+                      {buildPublicSharedUrl()}
+                    </span>{' '}
+                    i pobierają wszystko w archiwum ZIP.
+                  </p>
+                </div>
+                {onCreateSharedCollection && (
+                  <button
+                    type="button"
+                    onClick={() => onCreateSharedCollection()}
+                    className="inline-flex h-9 shrink-0 items-center gap-2 rounded-full bg-[#0B57D0] px-4 text-xs font-medium text-white hover:bg-[#0842A0]"
+                  >
+                    <FolderPlus className="h-4 w-4" />
+                    <span>Nowy folder z kodem</span>
+                  </button>
+                )}
+              </div>
+
+              {sharedCollections.length === 0 ? (
+                <div className="flex min-h-[260px] flex-col items-center justify-center rounded-2xl border border-dashed border-[#C4C7C5] bg-white p-6 text-center">
+                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#EDF2FA] text-[#0B57D0]">
+                    <FolderHeart className="h-6 w-6" />
+                  </div>
+                  <p className="mt-3 text-[15px] font-medium text-[#1F1F1F]">
+                    Brak utworzonych folderów z kodem
+                  </p>
+                  <p className="mt-1 max-w-md text-xs text-[#5F6368]">
+                    Kliknij „Nowy folder z kodem”, a następnie zaznacz zdjęcia lub foldery na Dysku i dodaj je lub przeciągnij do folderu.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {sharedCollections.map((col) => {
+                    const totalBytes = col.items.reduce(
+                      (acc, item) => acc + (Number(item.size) || 0),
+                      0
+                    );
+                    const publicUrl = buildPublicSharedUrl(col.code);
+                    return (
+                      <div
+                        key={col.id}
+                        className="flex flex-col justify-between rounded-2xl border border-[#E1E3E1] bg-white p-4 transition-colors hover:border-[#C2E7FF] hover:bg-[#F8FAFD]"
+                      >
+                        <div>
+                          <div className="flex items-start justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => onSelectCollection?.(col.id)}
+                              className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                            >
+                              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#EDF2FA] text-[#0B57D0]">
+                                <FolderHeart className="h-5 w-5" />
+                              </div>
+                              <div className="min-w-0">
+                                <p className="truncate text-[14px] font-semibold text-[#1F1F1F]">
+                                  {col.name}
+                                </p>
+                                <p className="text-[11px] text-[#5F6368] tabular-nums">
+                                  {col.items.length} elem.
+                                  {totalBytes > 0 ? ` · ${formatBytes(totalBytes)}` : ''}
+                                </p>
+                              </div>
+                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {onEditSharedCollection && (
+                                <button
+                                  type="button"
+                                  onClick={() => onEditSharedCollection(col)}
+                                  aria-label="Edytuj folder z kodem"
+                                  className="rounded-full p-1.5 text-[#444746] hover:bg-[#E9EEF6]"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                              {onDeleteSharedCollection && (
+                                <button
+                                  type="button"
+                                  onClick={() => onDeleteSharedCollection(col)}
+                                  aria-label="Usuń folder z kodem"
+                                  className="rounded-full p-1.5 text-[#444746] hover:bg-[#FCE8E6] hover:text-[#D93025]"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {col.description && (
+                            <p className="mt-2 line-clamp-2 text-xs text-[#444746]">
+                              {col.description}
+                            </p>
+                          )}
+
+                          <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-[#E1E3E1] bg-[#F8FAFD] px-3 py-2">
+                            <span className="inline-flex items-center gap-1.5 text-xs text-[#444746]">
+                              <KeyRound className="h-3.5 w-3.5 text-[#0B57D0]" />
+                              <span className="font-mono font-semibold tracking-wider text-[#1F1F1F] tabular-nums">
+                                {col.code}
+                              </span>
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void navigator.clipboard?.writeText(col.code);
+                                  onCopyText?.(col.code, 'Skopiowano kod dostępu');
+                                }}
+                                title="Kopiuj kod"
+                                className="rounded-lg px-2 py-1 text-[11px] font-medium text-[#0B57D0] hover:bg-[#EDF2FA]"
+                              >
+                                Kod
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void navigator.clipboard?.writeText(publicUrl);
+                                  onCopyText?.(publicUrl, 'Skopiowano link /shared');
+                                }}
+                                title="Kopiuj link /shared"
+                                className="rounded-lg px-2 py-1 text-[11px] font-medium text-[#0B57D0] hover:bg-[#EDF2FA]"
+                              >
+                                Link
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="mt-3 flex items-center justify-between gap-2 border-t border-[#E1E3E1] pt-3">
+                          <button
+                            type="button"
+                            onClick={() => onSelectCollection?.(col.id)}
+                            className="inline-flex items-center gap-1.5 rounded-full bg-[#EDF2FA] px-3.5 py-1.5 text-xs font-medium text-[#0B57D0] hover:bg-[#D3E3FD]"
+                          >
+                            <FolderOpen className="h-3.5 w-3.5" />
+                            <span>Otwórz</span>
+                          </button>
+                          {col.items.length > 0 && onDownloadZipItems && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onDownloadZipItems(
+                                  col.items.map((it) => ({
+                                    id: it.id,
+                                    name: it.name,
+                                    mimeType: it.mimeType,
+                                    sourceAccountId: it.sourceAccountId,
+                                    shortcutDetails: it.shortcutDetails,
+                                  })),
+                                  col.name
+                                )
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3 py-1.5 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
+                            >
+                              <Archive className="h-3.5 w-3.5 text-[#444746]" />
+                              <span>ZIP</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : !serviceConfigured || (validAccounts.length === 0 && !isSharedRoot && !isStarredRoot && !isInsideCollection) ? (
             <div className="flex h-full min-h-[360px] flex-col items-center justify-center p-6 text-center">
               <div className="flex h-14 w-14 items-center justify-center rounded-full bg-[#F0F4F9]">
                 <HardDrive className="h-7 w-7 text-[#0B57D0]" />
@@ -2181,7 +3471,7 @@ export function UnifiedDriveView({
                 Skonfiguruj konta
               </button>
             </div>
-          ) : needsDriveOAuth && !isSharedRoot && !isStarredRoot && !(isDriveRoot && validAccounts.length > 0 && !searchQuery.trim()) ? (
+          ) : needsDriveOAuth && !isSharedRoot && !isStarredRoot && !isInsideCollection && !(isDriveRoot && validAccounts.length > 0 && !searchQuery.trim()) ? (
             <div className="flex h-full min-h-[360px] flex-col items-center justify-center p-6 text-center">
               <div className="flex h-14 w-14 items-center justify-center rounded-full bg-[#E8F0FE]">
                 <Cloud className="h-7 w-7 text-[#0B57D0]" />
@@ -2241,10 +3531,12 @@ export function UnifiedDriveView({
                     info?.limitBytes ?? Math.round((acc.quotaLimitGb || 15) * GIB);
                   const usedBytes =
                     info?.usedBytes ?? Math.round((acc.extraUsedGb || 0) * GIB);
-                  const freeBytes = Math.max(0, limitBytes - usedBytes);
+                  const bufferBytes =
+                    info?.bufferBytes ?? Math.round((acc.bufferGb || 0) * GIB);
+                  const freeBytes = Math.max(0, limitBytes - usedBytes - bufferBytes);
                   const pct =
                     limitBytes > 0
-                      ? Math.min(100, Math.round((usedBytes / limitBytes) * 100))
+                      ? Math.min(100, Math.round(((usedBytes + bufferBytes) / limitBytes) * 100))
                       : 0;
                   return (
                     <div
@@ -2276,13 +3568,14 @@ export function UnifiedDriveView({
                       </div>
                       <p className="mt-2 text-[12px] text-[#444746]">
                         Wykorzystano {formatBytes(usedBytes)} z {formatBytes(limitBytes)}
+                        {bufferBytes > 0 ? ` · Bufor: ${formatBytes(bufferBytes)}` : ''}
                       </p>
                     </div>
                   );
                 })}
               </div>
             </div>
-          ) : error && !isStarredRoot && !isSharedRoot && !(isDriveRoot && validAccounts.length > 0 && !searchQuery.trim()) ? (
+          ) : error && !isStarredRoot && !isSharedRoot && !isInsideCollection && !(isDriveRoot && validAccounts.length > 0 && !searchQuery.trim()) ? (
             <div className="flex h-full min-h-[320px] flex-col items-center justify-center p-4 text-center">
               {isDriveApiDisabledError(error) ? (
                 <DriveApiHelpBanner
@@ -2303,7 +3596,7 @@ export function UnifiedDriveView({
                 </>
               )}
             </div>
-          ) : loading && !isStarredRoot && !isSharedRoot && !(isDriveRoot && validAccounts.length > 0 && !searchQuery.trim()) ? (
+          ) : loading && !isStarredRoot && !isSharedRoot && !isInsideCollection && !(isDriveRoot && validAccounts.length > 0 && !searchQuery.trim()) ? (
             <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
               {Array.from({ length: 8 }).map((_, i) => (
                 <div
@@ -2324,6 +3617,27 @@ export function UnifiedDriveView({
                     Gdy ktoś udostępni Ci plik lub folder na Twój adres e-mail przez menu ⋮ →
                     Udostępnij, pojawi się w tym miejscu.
                   </p>
+                </>
+              ) : isInsideCollection && activeCollection ? (
+                <>
+                  <FolderHeart className="h-10 w-10 text-[#0B57D0]" />
+                  <p className="mt-3 text-[15px] font-medium text-[#1F1F1F]">
+                    Ten folder z kodem jest pusty
+                  </p>
+                  <p className="mt-1 max-w-md text-[13px] text-[#5F6368]">
+                    Przeciągnij tutaj zdjęcia lub foldery z komputera, albo zaznacz pliki na Dysku i kliknij „Dodaj do folderu z kodem”.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      directUploadCollectionRef.current = activeCollection.id;
+                      triggerFilePicker();
+                    }}
+                    className="mt-4 inline-flex items-center gap-2 rounded-full bg-[#0B57D0] px-5 py-2 text-[13px] font-medium text-white hover:bg-[#0842A0]"
+                  >
+                    <Upload className="h-4 w-4" />
+                    Prześlij zdjęcia lub pliki tutaj
+                  </button>
                 </>
               ) : isStarredRoot ? (
                 <>
@@ -2357,12 +3671,23 @@ export function UnifiedDriveView({
                   {folderItems.map((folder) => {
                     const isDragTarget = dragTargetFolder?.id === folder.id;
                     const accId = folder.sourceAccountId || currentCrumb?.accountId || '';
+                    const effectiveFolderId = getEffectiveDriveId(folder);
                     const isSelected = selectedIds.has(folder.id);
                     const isStarred = starredIds.has(folder.id);
+                    const isBeingDragged = draggingItemIds.has(folder.id);
 
                     return (
                       <div
                         key={folder.id}
+                        draggable={!isDriveRoot}
+                        onDragStart={(e) => {
+                          if (isDriveRoot) {
+                            e.preventDefault();
+                            return;
+                          }
+                          startInternalDrag(e, folder);
+                        }}
+                        onDragEnd={endInternalDrag}
                         onMouseDown={(e) => {
                           if (e.shiftKey) e.preventDefault();
                         }}
@@ -2371,6 +3696,21 @@ export function UnifiedDriveView({
                         onDragOver={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
+                          if (isInternalDragActive(e)) {
+                            if (!canDropInternalIntoFolder(effectiveFolderId)) {
+                              e.dataTransfer.dropEffect = 'none';
+                              return;
+                            }
+                            e.dataTransfer.dropEffect = 'move';
+                            if (dragTargetFolder?.id !== folder.id) {
+                              setDragTargetFolder({
+                                id: folder.id,
+                                name: folder.name,
+                                accountId: accId,
+                              });
+                            }
+                            return;
+                          }
                           setIsDraggingOver(true);
                           if (dragTargetFolder?.id !== folder.id) {
                             setDragTargetFolder({
@@ -2380,25 +3720,32 @@ export function UnifiedDriveView({
                             });
                           }
                         }}
+                        onDragLeave={(e) => {
+                          e.stopPropagation();
+                          if (dragTargetFolder?.id === folder.id) {
+                            setDragTargetFolder(null);
+                          }
+                        }}
                         onDrop={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
+                          if (isInternalDragActive(e)) {
+                            handleDropInternalOntoFolder(effectiveFolderId, folder.name, accId);
+                            return;
+                          }
                           dragCounterRef.current = 0;
                           setIsDraggingOver(false);
                           setDragTargetFolder(null);
-                          const dropped = e.dataTransfer?.files
-                            ? Array.from(e.dataTransfer.files)
-                            : [];
-                          if (dropped.length > 0) {
-                            onRequestUpload(dropped, {
-                              id: folder.id,
-                              name: folder.name,
-                              accountId: accId,
-                            });
-                          }
+                          processExternalDrop(e.dataTransfer, {
+                            id: effectiveFolderId,
+                            name: folder.name,
+                            accountId: accId,
+                          });
                         }}
                         className={`group relative flex cursor-pointer select-none items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 transition-colors ${
-                          isDragTarget
+                          isBeingDragged
+                            ? 'opacity-50 ring-1 ring-[#0B57D0]'
+                            : isDragTarget
                             ? 'bg-[#D3E3FD] ring-2 ring-[#0B57D0]'
                             : isSelected
                             ? 'bg-[#C2E7FF] ring-2 ring-[#0B57D0]'
@@ -2495,18 +3842,24 @@ export function UnifiedDriveView({
                     const accId = item.sourceAccountId || currentCrumb?.accountId || '';
                     const isSelected = selectedIds.has(item.id);
                     const isStarred = starredIds.has(item.id);
+                    const isBeingDragged = draggingItemIds.has(item.id);
 
                     return (
                       <div
                         key={item.id}
+                        draggable
+                        onDragStart={(e) => startInternalDrag(e, item)}
+                        onDragEnd={endInternalDrag}
                         onMouseDown={(e) => {
                           if (e.shiftKey) e.preventDefault();
                         }}
                         onClick={(e) => handleSelectItem(e, item)}
                         onDoubleClick={(e) => handleOpenItem(e, item)}
-                        title={`${item.name} (kliknij 2×, aby otworzyć)`}
+                        title={`${item.name} (przeciągnij do folderu lub na dysk, kliknij 2×, aby otworzyć)`}
                         className={`group relative flex cursor-pointer select-none flex-col rounded-xl p-2.5 transition-colors ${
-                          isSelected
+                          isBeingDragged
+                            ? 'opacity-50 ring-1 ring-[#0B57D0]'
+                            : isSelected
                             ? 'bg-[#C2E7FF] ring-2 ring-[#0B57D0]'
                             : 'bg-[#F0F4F9] hover:bg-[#E1E5EA]'
                         }`}
@@ -2635,19 +3988,98 @@ export function UnifiedDriveView({
                     item.shortcutDetails
                   );
                   const accId = item.sourceAccountId || currentCrumb?.accountId || '';
+                  const effectiveFolderId = folder ? getEffectiveDriveId(item) : '';
                   const isSelected = selectedIds.has(item.id);
                   const isStarred = starredIds.has(item.id);
+                  const isBeingDragged = draggingItemIds.has(item.id);
+                  const isRowDropTarget = folder && dragTargetFolder?.id === item.id;
 
                   return (
                     <tr
                       key={item.id}
+                      draggable={!(folder && isDriveRoot)}
+                      onDragStart={(e) => {
+                        if (folder && isDriveRoot) {
+                          e.preventDefault();
+                          return;
+                        }
+                        startInternalDrag(e, item);
+                      }}
+                      onDragEnd={endInternalDrag}
+                      onDragOver={
+                        folder
+                          ? (e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              if (isInternalDragActive(e)) {
+                                if (!canDropInternalIntoFolder(effectiveFolderId)) {
+                                  e.dataTransfer.dropEffect = 'none';
+                                  return;
+                                }
+                                e.dataTransfer.dropEffect = 'move';
+                                if (dragTargetFolder?.id !== item.id) {
+                                  setDragTargetFolder({
+                                    id: item.id,
+                                    name: item.name,
+                                    accountId: accId,
+                                  });
+                                }
+                                return;
+                              }
+                              setIsDraggingOver(true);
+                              if (dragTargetFolder?.id !== item.id) {
+                                setDragTargetFolder({
+                                  id: item.id,
+                                  name: item.name,
+                                  accountId: accId,
+                                });
+                              }
+                            }
+                          : undefined
+                      }
+                      onDragLeave={
+                        folder
+                          ? (e) => {
+                              e.stopPropagation();
+                              if (dragTargetFolder?.id === item.id) {
+                                setDragTargetFolder(null);
+                              }
+                            }
+                          : undefined
+                      }
+                      onDrop={
+                        folder
+                          ? (e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              if (isInternalDragActive(e)) {
+                                handleDropInternalOntoFolder(effectiveFolderId, item.name, accId);
+                                return;
+                              }
+                              dragCounterRef.current = 0;
+                              setIsDraggingOver(false);
+                              setDragTargetFolder(null);
+                              processExternalDrop(e.dataTransfer, {
+                                id: effectiveFolderId,
+                                name: item.name,
+                                accountId: accId,
+                              });
+                            }
+                          : undefined
+                      }
                       onMouseDown={(e) => {
                         if (e.shiftKey) e.preventDefault();
                       }}
                       onClick={(e) => handleSelectItem(e, item)}
                       onDoubleClick={(e) => handleOpenItem(e, item)}
                       className={`h-11 cursor-pointer select-none transition-colors ${
-                        isSelected ? 'bg-[#C2E7FF] text-[#001D35]' : 'hover:bg-[#F0F4F9]'
+                        isBeingDragged
+                          ? 'opacity-50'
+                          : isRowDropTarget
+                          ? 'bg-[#D3E3FD] ring-2 ring-inset ring-[#0B57D0]'
+                          : isSelected
+                          ? 'bg-[#C2E7FF] text-[#001D35]'
+                          : 'hover:bg-[#F0F4F9]'
                       }`}
                     >
                       <td className="py-1.5 pl-3 pr-2">
@@ -2843,7 +4275,7 @@ export function UnifiedDriveView({
           onClick={(e) => e.stopPropagation()}
         >
           {fabMenuOpen && (
-            <div className="mb-2 w-48 rounded-2xl border border-[#E1E3E1] bg-white py-2 text-[14px] text-[#1F1F1F] shadow-2xl">
+            <div className="mb-2 w-52 rounded-2xl border border-[#E1E3E1] bg-white py-2 text-[14px] text-[#1F1F1F] shadow-2xl">
               <button
                 type="button"
                 onClick={() => triggerFilePicker()}
@@ -2851,6 +4283,14 @@ export function UnifiedDriveView({
               >
                 <Upload className="h-4 w-4 text-[#444746]" />
                 <span>Prześlij plik</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => triggerFolderPicker()}
+                className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-[#F0F4F9]"
+              >
+                <FolderInput className="h-4 w-4 text-[#444746]" />
+                <span>Prześlij folder</span>
               </button>
               <button
                 type="button"
@@ -2867,6 +4307,19 @@ export function UnifiedDriveView({
                 <FolderPlus className="h-4 w-4 text-[#444746]" />
                 <span>Nowy folder</span>
               </button>
+              {onCreateSharedCollection && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFabMenuOpen(false);
+                    onCreateSharedCollection();
+                  }}
+                  className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-[#EDF2FA]"
+                >
+                  <FolderHeart className="h-4 w-4 text-[#0B57D0]" />
+                  <span className="font-medium text-[#0B57D0]">Folder z kodem</span>
+                </button>
+              )}
             </div>
           )}
           <button
@@ -2880,38 +4333,77 @@ export function UnifiedDriveView({
         </div>
       )}
 
-      {openCardMenu && (
+      {openCardMenu && (() => {
+        const effectiveMenuFolderId = getEffectiveDriveId(openCardMenu.item);
+        const menuIsFolder = isFolder(openCardMenu.item.mimeType, openCardMenu.item.shortcutDetails);
+        return (
         <ItemContextMenu
           item={openCardMenu.item}
           anchorRect={openCardMenu.anchorRect}
           validAccounts={validAccounts}
           storageMap={storageMap}
           savedInfo={
-            isFolder(openCardMenu.item.mimeType, openCardMenu.item.shortcutDetails)
-              ? savedFolderMap.get(openCardMenu.item.id)
+            menuIsFolder
+              ? savedFolderMap.get(effectiveMenuFolderId) || savedFolderMap.get(openCardMenu.item.id)
               : undefined
           }
+          folderStats={menuIsFolder ? folderStatsCache[effectiveMenuFolderId] || null : null}
+          folderStatsLoading={menuIsFolder && folderStatsLoadingId === effectiveMenuFolderId}
           isStarred={starredIds.has(openCardMenu.item.id)}
           isCalculating={calculatingFolderId === openCardMenu.item.id}
           currentCrumbId={currentCrumb?.id || ''}
           onClose={() => setOpenCardMenu(null)}
           onOpenItem={() => {
             const target = openCardMenu.item;
-            if (isFolder(target.mimeType, target.shortcutDetails)) onNavigateFolder(target);
-            else if (isPreviewable(target.mimeType, target.name, target.shortcutDetails))
+            if (isFolder(target.mimeType, target.shortcutDetails)) {
+              if (isInsideCollection && activeCollection) {
+                const list = currentCollectionFolder
+                  ? currentCollectionFolder.children || []
+                  : activeCollection.items;
+                const matched = list.find((c) => c.id === target.id);
+                if (matched) {
+                  setCollectionSubfolderStack((prev) => [...prev, matched]);
+                  return;
+                }
+              }
+              onNavigateFolder(target);
+            } else {
               onPreviewItem(target, filteredFiles);
-            else {
-              void downloadAuthorizedFile(
-                `/api/drive/preview/${encodeURIComponent(target.id)}?download=1`,
-                target.name
-              );
             }
           }}
           onToggleStar={onToggleStar ? () => onToggleStar(openCardMenu.item) : undefined}
+          onDownloadAsZip={
+            menuIsFolder && onDownloadZipItems
+              ? () => onDownloadZipItems([openCardMenu.item], openCardMenu.item.name)
+              : undefined
+          }
+          onAddToSharedCollection={
+            onAddItemsToSharedCollection
+              ? () => onAddItemsToSharedCollection([openCardMenu.item])
+              : undefined
+          }
+          onRemoveFromCollection={
+            isInsideCollection &&
+            activeCollection &&
+            !currentCollectionFolder &&
+            onRemoveItemFromSharedCollection
+              ? () => onRemoveItemFromSharedCollection(activeCollection.id, openCardMenu.item.id)
+              : undefined
+          }
           onTriggerUploadToFolder={
             isFolder(openCardMenu.item.mimeType, openCardMenu.item.shortcutDetails)
               ? () =>
                   triggerFilePicker({
+                    id: openCardMenu.item.shortcutDetails?.targetId || openCardMenu.item.id,
+                    name: openCardMenu.item.name,
+                    accountId: openCardMenu.accId,
+                  })
+              : undefined
+          }
+          onTriggerFolderUploadToFolder={
+            isFolder(openCardMenu.item.mimeType, openCardMenu.item.shortcutDetails)
+              ? () =>
+                  triggerFolderPicker({
                     id: openCardMenu.item.shortcutDetails?.targetId || openCardMenu.item.id,
                     name: openCardMenu.item.name,
                     accountId: openCardMenu.accId,
@@ -2937,15 +4429,13 @@ export function UnifiedDriveView({
           onCopyLink={() => {
             if (onCopyLink) onCopyLink([openCardMenu.item]);
           }}
-          onTransferItems={
-            !isFolder(openCardMenu.item.mimeType, openCardMenu.item.shortcutDetails)
-              ? (targetAccountId, mode) =>
-                  onTransferItems?.([openCardMenu.item], targetAccountId, mode)
-              : undefined
+          onTransferItems={(targetAccountId, mode) =>
+            onTransferItems?.([openCardMenu.item], targetAccountId, mode)
           }
           onDeleteItem={() => onDeleteItem(openCardMenu.item)}
         />
-      )}
+        );
+      })()}
 
       {limitsModalOpen && (
         <StorageLimitsModal

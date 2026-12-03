@@ -8,7 +8,6 @@ import {
   formatDate,
   getFileIconMeta,
   isFolder,
-  isPreviewable,
 } from '../utils/formatters';
 import { DriveApiHelpBanner, isDriveApiDisabledError } from './DriveApiHelpBanner';
 
@@ -197,7 +196,7 @@ export function GlobalSearchPanel({
             const ownerEmail =
               file.owners?.[0]?.emailAddress || file.owners?.[0]?.displayName || 'Udostępniony';
             const folder = isFolder(file.mimeType);
-            const previewOk = !folder && isPreviewable(file.mimeType, file.name);
+            const previewOk = !folder;
 
             return (
               <div

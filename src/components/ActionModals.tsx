@@ -23,11 +23,34 @@ import {
   isFolder,
 } from '../utils/formatters';
 
+const GIB_BYTES = 1024 * 1024 * 1024;
+
+function formatFreeGbLabel(freeBytes?: number): string {
+  if (typeof freeBytes !== 'number' || !Number.isFinite(freeBytes) || freeBytes < 0) {
+    return '—';
+  }
+  const gb = freeBytes / GIB_BYTES;
+  if (gb >= 0.1) {
+    return `${gb.toFixed(2)} GB`;
+  }
+  return `${formatBytes(freeBytes)} (${gb.toFixed(2)} GB)`;
+}
+
+export interface FolderAccountOption {
+  id: string;
+  name: string;
+  email?: string;
+  freeBytes?: number;
+  limitBytes?: number;
+}
+
 interface TextPromptModalProps {
   mode: 'create-folder' | 'rename';
   accountLabel: string;
+  accountEmail?: string;
+  accountFreeBytes?: number;
   targetFile?: DriveFile;
-  accountOptions?: { id: string; name: string }[];
+  accountOptions?: FolderAccountOption[];
   initialAccountId?: string;
   busy: boolean;
   onConfirm: (name: string, selectedAccountId?: string) => Promise<void>;
@@ -37,6 +60,8 @@ interface TextPromptModalProps {
 export function TextPromptModal({
   mode,
   accountLabel,
+  accountEmail,
+  accountFreeBytes,
   targetFile,
   accountOptions,
   initialAccountId,
@@ -73,6 +98,15 @@ export function TextPromptModal({
 
   const showAccountSelect =
     mode === 'create-folder' && Array.isArray(accountOptions) && accountOptions.length > 1;
+  const activeOption =
+    accountOptions?.find((opt) => opt.id === selectedAccountId) || accountOptions?.[0];
+  const displayEmail =
+    activeOption?.email?.trim() ||
+    accountEmail?.trim() ||
+    activeOption?.name ||
+    accountLabel;
+  const displayFreeBytes =
+    typeof activeOption?.freeBytes === 'number' ? activeOption.freeBytes : accountFreeBytes;
 
   return (
     <div
@@ -88,11 +122,19 @@ export function TextPromptModal({
             ) : (
               <Pencil className="h-5 w-5 shrink-0 text-[#0B57D0]" />
             )}
-            <h3 className="truncate text-[15px] font-semibold text-[#1F1F1F]">
-              {mode === 'create-folder'
-                ? `Nowy folder (${accountLabel})`
-                : `Zmiana nazwy (${accountLabel})`}
-            </h3>
+            <div className="min-w-0">
+              <h3 className="truncate text-[15px] font-semibold text-[#1F1F1F]">
+                {mode === 'create-folder' ? 'Nowy folder' : `Zmiana nazwy (${accountLabel})`}
+              </h3>
+              {mode === 'create-folder' && (
+                <p className="truncate text-[11px] text-[#5F6368]">
+                  {displayEmail}
+                  {typeof displayFreeBytes === 'number'
+                    ? ` · wolne: ${formatFreeGbLabel(displayFreeBytes)}`
+                    : ''}
+                </p>
+              )}
+            </div>
           </div>
           <button
             type="button"
@@ -106,13 +148,13 @@ export function TextPromptModal({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4 p-5">
-          {showAccountSelect && (
+          {mode === 'create-folder' && showAccountSelect && accountOptions && (
             <div>
               <label
                 className="block text-xs font-medium text-[#444746]"
                 htmlFor="drive-folder-account"
               >
-                Konto docelowe
+                Konto docelowe (e-mail i wolne GB)
               </label>
               <select
                 id="drive-folder-account"
@@ -120,12 +162,37 @@ export function TextPromptModal({
                 onChange={(e) => setSelectedAccountId(e.target.value)}
                 className="mt-1.5 w-full rounded-lg border border-[#C4C7C5] bg-white px-3 py-2 text-[16px] sm:text-xs text-[#1F1F1F] focus:border-[#0B57D0] focus:outline-none"
               >
-                {accountOptions.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.name}
-                  </option>
-                ))}
+                {accountOptions.map((opt) => {
+                  const mailOrName = opt.email?.trim() || opt.name;
+                  const freeLabel =
+                    typeof opt.freeBytes === 'number'
+                      ? ` — wolne: ${formatFreeGbLabel(opt.freeBytes)}`
+                      : '';
+                  return (
+                    <option key={opt.id} value={opt.id}>
+                      {mailOrName}
+                      {freeLabel}
+                    </option>
+                  );
+                })}
               </select>
+            </div>
+          )}
+
+          {mode === 'create-folder' && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[#E1E3E1] bg-[#F8FAFD] px-3.5 py-2.5 text-xs">
+              <div className="min-w-0">
+                <span className="block text-[11px] text-[#5F6368]">Konto Google Drive</span>
+                <span className="block truncate font-medium text-[#1F1F1F]">{displayEmail}</span>
+              </div>
+              {typeof displayFreeBytes === 'number' && (
+                <div className="shrink-0 text-right">
+                  <span className="block text-[11px] text-[#5F6368]">Pozostało</span>
+                  <span className="font-mono text-xs font-semibold tabular-nums text-[#188038]">
+                    {formatFreeGbLabel(displayFreeBytes)}
+                  </span>
+                </div>
+              )}
             </div>
           )}
 
@@ -278,11 +345,19 @@ interface ShareModalProps {
   file: DriveFile;
   busy: boolean;
   onConfirm: (recipientEmail: string, role: 'reader' | 'writer') => Promise<void>;
+  onShareAnyoneLink?: (role: 'reader' | 'writer') => Promise<void>;
   onCopyLink: () => void;
   onClose: () => void;
 }
 
-export function ShareModal({ file, busy, onConfirm, onCopyLink, onClose }: ShareModalProps) {
+export function ShareModal({
+  file,
+  busy,
+  onConfirm,
+  onShareAnyoneLink,
+  onCopyLink,
+  onClose,
+}: ShareModalProps) {
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<'reader' | 'writer'>('reader');
   const [error, setError] = useState<string | null>(null);
@@ -348,8 +423,8 @@ export function ShareModal({ file, busy, onConfirm, onCopyLink, onClose }: Share
               className="mt-1.5 w-full rounded-lg border border-[#C4C7C5] bg-white px-3 py-2 text-[16px] sm:text-sm text-[#1F1F1F] placeholder-[#747775] focus:border-[#0B57D0] focus:outline-none"
             />
             <p className="mt-1.5 text-[11px] text-[#5F6368]">
-              Udostępniony element pojawi się automatycznie w zakładce „Udostępnione mnie” u tej
-              osoby.
+              Nada uprawnienia na Dysku Google i doda element do zakładki „Udostępnione mnie” u
+              odbiorcy.
             </p>
           </div>
 
@@ -367,6 +442,28 @@ export function ShareModal({ file, busy, onConfirm, onCopyLink, onClose }: Share
               <option value="writer">Edytor (pełny dostęp)</option>
             </select>
           </div>
+
+          {onShareAnyoneLink && (
+            <div className="rounded-xl border border-[#E1E3E1] bg-[#F8FAFD] p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-[#1F1F1F]">Udostępnianie linkiem</p>
+                  <p className="text-[11px] text-[#5F6368]">
+                    Każda osoba posiadająca link otworzy element na Dysku Google.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void onShareAnyoneLink(role)}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[#0B57D0] bg-white px-3 py-1.5 text-[11px] font-medium text-[#0B57D0] hover:bg-[#E8F0FE] disabled:opacity-50"
+                >
+                  <Link2 className="h-3.5 w-3.5" />
+                  Włącz i kopiuj link
+                </button>
+              </div>
+            </div>
+          )}
 
           {error && <p className="text-xs text-[#D93025]">{error}</p>}
 
