@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, LogOut, Plus, X } from 'lucide-react';
-import type { AuthUserSummary } from '../firebase';
+import {
+  getAllConnectedDriveOAuthTokens,
+  subscribeDriveOAuthTokens,
+  type AuthUserSummary,
+} from '../firebase';
 import type { AccountStorageInfo, DriveAccountConfig } from '../types/drive';
 
 const GIB = 1024 * 1024 * 1024;
@@ -125,36 +129,50 @@ export function AccountMenuPopover({
   const displayName =
     authUser.displayName?.trim() || authUser.email?.split('@')[0] || 'Użytkownik';
 
+  const [oauthVersion, setOAuthVersion] = useState(0);
+
+  useEffect(() => {
+    return subscribeDriveOAuthTokens(() => {
+      setOAuthVersion((v) => v + 1);
+    });
+  }, []);
+
   const secondaryAccounts = useMemo(() => {
     const primaryEmail = (authUser.email || '').trim().toLowerCase();
     const seenEmails = new Set<string>();
     const list: {
       id: string;
+      linkedAccountId: string | null;
       label: string;
       email: string;
       initial: string;
       color: string;
     }[] = [];
 
-    for (const acc of accounts) {
-      if (!acc.folderId?.trim()) continue;
-      const emailLower = (acc.email || '').trim().toLowerCase();
+    const palette = ['#A53816', '#0B57D0', '#137333', '#8430CE', '#B06000'];
+    const oauthTokens = getAllConnectedDriveOAuthTokens();
+    for (const tok of oauthTokens) {
+      const email = (tok.email || '').trim();
+      const emailLower = email.toLowerCase();
       if (!emailLower || emailLower === primaryEmail || seenEmails.has(emailLower)) {
         continue;
       }
       seenEmails.add(emailLower);
-      const palette = ['#A53816', '#0B57D0', '#137333', '#8430CE', '#B06000'];
-      const label = acc.name?.trim() || acc.email?.split('@')[0] || 'Konto Google';
+      const matchedConfig = accounts.find(
+        (acc) => acc.folderId?.trim() && acc.email.trim().toLowerCase() === emailLower
+      );
+      const label = tok.displayName?.trim() || email.split('@')[0] || 'Konto Google';
       list.push({
-        id: acc.id,
+        id: `oauth:${emailLower}`,
+        linkedAccountId: matchedConfig?.id || null,
         label,
-        email: acc.email || '',
+        email,
         initial: label.charAt(0).toUpperCase() || 'K',
         color: palette[list.length % palette.length],
       });
     }
     return list;
-  }, [accounts, authUser.email]);
+  }, [accounts, authUser.email, oauthVersion]);
 
   const storageTotals = useMemo(() => {
     let used = 0;
@@ -265,7 +283,11 @@ export function AccountMenuPopover({
                     type="button"
                     onClick={() => {
                       setOpen(false);
-                      onSelectAccount(acc.id);
+                      if (acc.linkedAccountId) {
+                        onSelectAccount(acc.linkedAccountId);
+                      } else {
+                        onOpenSetup();
+                      }
                     }}
                     className="flex w-full items-center gap-3.5 bg-white px-4 py-3 text-left transition-colors hover:bg-[#F8FAFD]"
                   >

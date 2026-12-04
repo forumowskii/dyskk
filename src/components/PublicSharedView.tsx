@@ -9,9 +9,9 @@ import {
   FolderOpen,
   KeyRound,
   Loader2,
+  LogOut,
   Minus,
   Plus,
-  RefreshCw,
   X,
 } from 'lucide-react';
 import { AppLogo } from './AppLogo';
@@ -25,6 +25,7 @@ import {
 import type { PublicSharedCollection, SharedCollectionItem } from '../types/drive';
 import {
   formatBytes,
+  formatDualDriveZipName,
   getEffectiveMimeType,
   getFileIconMeta,
   getSafeGoogleThumbnailUrl,
@@ -35,6 +36,7 @@ import {
   isPreviewablePdf,
 } from '../utils/formatters';
 import { convertHeicBlobToJpeg, isRawHeicBlob } from '../utils/heicDecoder';
+import { GoogleDriveAudioPlayer } from './GoogleDriveAudioPlayer';
 
 function extractCodeFromLocation(): string {
   if (typeof window === 'undefined') return '';
@@ -393,6 +395,7 @@ function PublicPreviewLightbox({
   onClose: () => void;
 }) {
   const [zoom, setZoom] = useState(1);
+  const [audioStreamError, setAudioStreamError] = useState(false);
   const effMime = getEffectiveMimeType(item.mimeType, item.shortcutDetails);
   const isImg = isPreviewableImage(effMime, item.name);
   const isAudio = !isImg && isAudioFile(effMime, item.name);
@@ -414,7 +417,7 @@ function PublicPreviewLightbox({
       ? resolveApiUrl(`/api/public/shared/${encodeURIComponent(normCode)}/thumb/${encodeURIComponent(item.id)}?size=2048`)
       : getSafeGoogleThumbnailUrl(item.thumbnailLink, 2048);
 
-  const shouldFetchBlob = isImg || isAudio;
+  const shouldFetchBlob = isImg;
   const { objectUrl, loading, error } = usePublicMediaBlob(
     shouldFetchBlob ? fileUrl || thumbFallbackUrl : null,
     {
@@ -427,12 +430,18 @@ function PublicPreviewLightbox({
 
   useEffect(() => {
     setZoom(1);
+    setAudioStreamError(false);
   }, [item.id]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onClose();
+      } else if (
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+        (e.target as HTMLElement | null)?.closest?.('[data-audio-scrubber="true"]')
+      ) {
+        return;
       } else if (e.key === 'ArrowLeft' && hasPrev) {
         onPrev();
       } else if (e.key === 'ArrowRight' && hasNext) {
@@ -554,9 +563,7 @@ function PublicPreviewLightbox({
             />
           )
         ) : isAudio ? (
-          loading ? (
-            <Loader2 className="h-8 w-8 animate-spin text-white/80" />
-          ) : error || !objectUrl ? (
+          audioStreamError || !fileUrl ? (
             <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-white/15 bg-white/5 p-6 text-center">
               <FileIcon className="h-12 w-12 text-white/75" />
               <p className="text-sm font-medium">Nie można odtworzyć pliku audio</p>
@@ -570,11 +577,12 @@ function PublicPreviewLightbox({
               </button>
             </div>
           ) : (
-            <div className="w-full max-w-md rounded-2xl border border-white/15 bg-white/10 p-6 text-center">
-              <FileIcon className="mx-auto h-12 w-12 text-emerald-400" />
-              <p className="mt-3 truncate text-sm font-medium">{item.name}</p>
-              <audio controls autoPlay src={objectUrl} className="mt-4 w-full" />
-            </div>
+            <GoogleDriveAudioPlayer
+              src={fileUrl}
+              fileName={item.name}
+              loading={false}
+              onError={() => setAudioStreamError(true)}
+            />
           )
         ) : isPdf && fileUrl ? (
           <iframe
@@ -640,6 +648,7 @@ export function PublicSharedView() {
         try {
           const res = await fetch(resolveApiUrl(`/api/public/shared/${encodeURIComponent(norm)}`), {
             headers: { Accept: 'application/json' },
+            cache: 'no-store',
           });
           const text = await res.text();
           if (text && text.trim().startsWith('{')) {
@@ -726,9 +735,11 @@ export function PublicSharedView() {
     setZipBusy(true);
     setZipError(null);
     try {
+      const zipBaseName = formatDualDriveZipName();
       const params = new URLSearchParams();
       if (opts?.folderId) params.set('folderId', opts.folderId);
       if (opts?.ids && opts.ids.length > 0) params.set('ids', opts.ids.join(','));
+      params.set('zipName', zipBaseName);
       const qs = params.toString();
       const url = resolveApiUrl(
         `/api/public/shared/${encodeURIComponent(unlockedCode)}/zip${qs ? `?${qs}` : ''}`
@@ -746,10 +757,7 @@ export function PublicSharedView() {
       }
 
       const blob = await res.blob();
-      const baseName = (opts?.label || collection.name || 'udostepniony-folder')
-        .replace(/[\\/:*?"<>|]+/g, '_')
-        .trim();
-      const zipFileName = baseName.toLowerCase().endsWith('.zip') ? baseName : `${baseName}.zip`;
+      const zipFileName = `${zipBaseName}.zip`;
       const blobUrl = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = blobUrl;
@@ -886,17 +894,6 @@ export function PublicSharedView() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => void unlockByCode(unlockedCode, false)}
-              disabled={loading}
-              title="Odśwież zawartość"
-              aria-label="Odśwież zawartość"
-              className="flex h-10 w-10 items-center justify-center rounded-full border border-[#C4C7C5] bg-white text-[#444746] hover:bg-[#F0F4F9] disabled:opacity-50"
-            >
-              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-            </button>
-
-            <button
-              type="button"
               disabled={zipBusy || collection.items.length === 0}
               onClick={() =>
                 void triggerZipDownload(
@@ -930,8 +927,8 @@ export function PublicSharedView() {
               }}
               className="inline-flex h-10 items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3.5 text-xs font-medium text-[#444746] hover:bg-[#F0F4F9]"
             >
-              <KeyRound className="h-3.5 w-3.5" />
-              <span>Zmień kod</span>
+              <LogOut className="h-3.5 w-3.5" />
+              <span>Wyjdź</span>
             </button>
           </div>
         </div>

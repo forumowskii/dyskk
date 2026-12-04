@@ -19,11 +19,24 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const DRIVE_ID_REGEX = /^(root|[a-zA-Z0-9_-]{3,128})$/;
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'dysk-googl';
+const FIREBASE_RTDB_URL = (
+  process.env.FIREBASE_DATABASE_URL ||
+  'https://dysk-googl-default-rtdb.europe-west1.firebasedatabase.app'
+).replace(/\/$/, '');
 const FIREBASE_ISSUER = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
 const FIREBASE_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
 const SESSION_COOKIE_NAME = 'dualdrive_session';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function isHiddenCollectionStorageFolderServer(name?: string | null): boolean {
+  const clean = (name || '').trim().toLowerCase();
+  return (
+    clean === '.dualdrive-udostepnione' ||
+    clean === '.dualdrive-shared' ||
+    clean === '__dualdrive_shared__'
+  );
+}
 
 function resolveSessionSigningKey(): string {
   const fromEnv = process.env.SESSION_SECRET?.trim();
@@ -618,6 +631,15 @@ function sanitizeFilenameForHeader(name: string): string {
   return name.replace(/[\r\n"\\]/g, '_');
 }
 
+function formatServerDualDriveZipName(date: Date = new Date()): string {
+  const dd = String(date.getDate()).padStart(2, '0');
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const yyyy = String(date.getFullYear());
+  const hh = String(date.getHours()).padStart(2, '0');
+  const min = String(date.getMinutes()).padStart(2, '0');
+  return `Dualdrive_${dd}.${mm}.${yyyy}${hh}:${min}`;
+}
+
 async function getFirebasePublicCerts(): Promise<Record<string, string>> {
   const now = Date.now();
   if (cachedFirebaseCerts && now < cachedCertsExpiresAt) {
@@ -1134,8 +1156,14 @@ async function startServer() {
         return firstAttempt;
       });
 
-      const listed = listRes.data.files || [];
-      cacheFileMetaList(listed);
+      const listed = (listRes.data.files || []).filter((f) => {
+        if (isHiddenCollectionStorageFolderServer(f.name)) {
+          if (f.id) hiddenStorageFolderIds.add(f.id);
+          return false;
+        }
+        return true;
+      });
+      cacheFileMetaList(listRes.data.files || []);
 
       res.json({
         files: listed,
@@ -1170,8 +1198,17 @@ async function startServer() {
         })
       );
 
-      const listed = listRes.data.files || [];
-      cacheFileMetaList(listed);
+      const rawListed = listRes.data.files || [];
+      cacheFileMetaList(rawListed);
+      const listed = rawListed.filter((f) => {
+        if (isHiddenCollectionStorageFolderServer(f.name)) {
+          if (f.id) hiddenStorageFolderIds.add(f.id);
+          return false;
+        }
+        if (f.id && serverIsolatedItemIds.has(f.id)) return false;
+        if (f.parents?.some((p) => hiddenStorageFolderIds.has(p))) return false;
+        return true;
+      });
       res.json({ files: listed });
     } catch (err) {
       const parsed = extractDriveErrorMessage(err);
@@ -1588,7 +1625,14 @@ async function startServer() {
       const merged = results
         .flat()
         .filter((item) => {
-          if (!item.id || seen.has(item.id)) return false;
+          if (!item.id) return false;
+          if (isHiddenCollectionStorageFolderServer(item.name)) {
+            hiddenStorageFolderIds.add(item.id);
+            return false;
+          }
+          if (serverIsolatedItemIds.has(item.id)) return false;
+          if (item.parents?.some((p) => hiddenStorageFolderIds.has(p))) return false;
+          if (seen.has(item.id)) return false;
           seen.add(item.id);
           return true;
         })
@@ -1864,6 +1908,83 @@ async function startServer() {
           return;
         }
       }
+      res.status(parsed.status).json({ error: parsed.message });
+    }
+  });
+
+  // Resolve real Drive parent path segments relative to configured root folder ID(s)
+  app.get('/api/drive/folder-path/:folderId', requireDrive, async (req: Request, res: Response) => {
+    const folderId = (req.params.folderId || '').trim();
+    if (!isValidDriveId(folderId) || folderId === 'root') {
+      res.status(400).json({ error: 'Nieprawidłowe ID folderu.' });
+      return;
+    }
+
+    const rawRootIds = typeof req.query.rootIds === 'string' ? req.query.rootIds : '';
+    const stopRootIds = new Set(
+      rawRootIds
+        .split(',')
+        .map((id) => id.trim())
+        .filter((id) => isValidDriveId(id) && id !== 'root')
+    );
+
+    const candidates = getDriveCandidatesForReq(req);
+    try {
+      const { result } = await runDriveReadWithFallback(candidates, async ({ drive }) => {
+        const readNode = async (id: string) => {
+          const metaRes = await drive.files.get({
+            fileId: id,
+            fields: 'id, name, parents',
+            supportsAllDrives: true,
+          });
+          cacheFileMetaList([metaRes.data]);
+          return {
+            id: metaRes.data.id || id,
+            name: metaRes.data.name || 'Folder',
+            parents: metaRes.data.parents || [],
+          };
+        };
+
+        const targetNode = await readNode(folderId);
+        const chain: Array<{ id: string; name: string }> = [];
+        const visited = new Set<string>([targetNode.id]);
+        let cursorParentId = targetNode.parents[0] || '';
+        let depth = 0;
+
+        while (cursorParentId && depth < 16 && !visited.has(cursorParentId)) {
+          if (stopRootIds.has(cursorParentId) || cursorParentId === 'root') {
+            break;
+          }
+          visited.add(cursorParentId);
+          try {
+            const parentNode = await readNode(cursorParentId);
+            if (!parentNode.parents || parentNode.parents.length === 0) {
+              // If user configured a shared subfolder or 'My Drive' root wasn't in stopRootIds,
+              // stop when reaching Google Drive's top-level root ("My Drive" / "Mój dysk").
+              break;
+            }
+            chain.unshift({ id: parentNode.id, name: parentNode.name });
+            cursorParentId = parentNode.parents[0] || '';
+          } catch {
+            break;
+          }
+          depth += 1;
+        }
+
+        const parentSegments = chain.map((c) => c.name);
+        const displayPath = `/${[...parentSegments, targetNode.name].filter(Boolean).join('/')}`;
+        return {
+          folderId: targetNode.id,
+          folderName: targetNode.name,
+          parentSegments,
+          ancestors: chain,
+          displayPath,
+        };
+      });
+
+      res.json(result);
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
       res.status(parsed.status).json({ error: parsed.message });
     }
   });
@@ -2348,6 +2469,8 @@ async function startServer() {
       typeof req.body?.sourceParentId === 'string' ? req.body.sourceParentId.trim() : '';
     const mode = req.body?.mode === 'move' ? 'move' : 'copy';
     const sameAccountHint = Boolean(req.body?.sameAccount);
+    const mergeExisting = Boolean(req.body?.mergeExisting);
+    const permanentDeleteSource = Boolean(req.body?.permanentDeleteSource);
     const sourceOAuthToken = sanitizeOAuthToken(req.body?.sourceOAuthToken);
 
     if (!isValidDriveId(fileId) || fileId === 'root') {
@@ -2372,10 +2495,24 @@ async function startServer() {
       itemId: string,
       preferredParentId: string | undefined,
       primaryDrive: drive_v3.Drive
-    ): Promise<'trashed' | 'unlinked' | 'copy_only_permission_denied'> => {
+    ): Promise<'deleted' | 'trashed' | 'unlinked' | 'copy_only_permission_denied'> => {
       const candidateDrives: drive_v3.Drive[] = [primaryDrive];
       if (targetDrive && !candidateDrives.includes(targetDrive)) candidateDrives.push(targetDrive);
       if (serviceDrive && !candidateDrives.includes(serviceDrive)) candidateDrives.push(serviceDrive);
+
+      if (permanentDeleteSource) {
+        for (const d of candidateDrives) {
+          try {
+            await d.files.delete({
+              fileId: itemId,
+              supportsAllDrives: true,
+            });
+            return 'deleted';
+          } catch {
+            // Fall back to trashing / unlinking if permanent delete is disallowed
+          }
+        }
+      }
 
       for (const d of candidateDrives) {
         try {
@@ -2458,6 +2595,27 @@ async function startServer() {
       return createdRes.data;
     };
 
+    const findExistingTargetSubfolder = async (
+      folderName: string,
+      destParentId: string
+    ): Promise<drive_v3.Schema$File | null> => {
+      if (!mergeExisting) return null;
+      try {
+        const listRes = await listDriveFilesPage(
+          targetDrive,
+          `'${destParentId}' in parents and mimeType = '${FOLDER_MIME}' and trashed = false and name = '${escapeDriveQueryString(
+            folderName
+          )}'`,
+          'files(id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren))',
+          undefined,
+          5
+        );
+        return listRes.data.files?.[0] || null;
+      } catch {
+        return null;
+      }
+    };
+
     const transferFolderRecursive = async (
       srcFolderId: string,
       srcFolderName: string,
@@ -2469,17 +2627,21 @@ async function startServer() {
         throw new Error('Przekroczono maksymalną głębokość zagnieżdżenia folderów (12).');
       }
 
-      const newFolderRes = await targetDrive.files.create({
-        requestBody: {
-          name: srcFolderName,
-          mimeType: FOLDER_MIME,
-          parents: [destParentId],
-        },
-        fields:
-          'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren)',
-        supportsAllDrives: true,
-      });
-      const createdFolder = newFolderRes.data;
+      const existingFolder = await findExistingTargetSubfolder(srcFolderName, destParentId);
+      const createdFolder =
+        existingFolder ||
+        (
+          await targetDrive.files.create({
+            requestBody: {
+              name: srcFolderName,
+              mimeType: FOLDER_MIME,
+              parents: [destParentId],
+            },
+            fields:
+              'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren)',
+            supportsAllDrives: true,
+          })
+        ).data;
       const newFolderId = createdFolder.id;
       if (!newFolderId) {
         throw new Error('Nie udało się utworzyć folderu docelowego.');
@@ -2487,6 +2649,14 @@ async function startServer() {
 
       let pageToken: string | undefined;
       let hadPartialError = false;
+      const folderChildren: Array<{ id: string; name: string }> = [];
+      const fileChildren: Array<{
+        id: string;
+        name: string;
+        mimeType: string;
+        parents?: string[] | null;
+      }> = [];
+
       do {
         const listRes = await listDriveFilesPage(
           readDrive,
@@ -2498,28 +2668,48 @@ async function startServer() {
         for (const child of listRes.data.files || []) {
           if (!child.id || !child.name || !child.mimeType) continue;
           if (child.mimeType === FOLDER_MIME) {
-            const sub = await transferFolderRecursive(
-              child.id,
-              child.name,
-              newFolderId,
-              readDrive,
-              depth + 1
-            );
-            if (sub.hadPartialError) hadPartialError = true;
+            folderChildren.push({ id: child.id, name: child.name });
           } else {
-            try {
-              await transferSingleFileStream(
-                { id: child.id, name: child.name, mimeType: child.mimeType, parents: child.parents },
-                newFolderId,
-                readDrive
-              );
-            } catch {
-              hadPartialError = true;
-            }
+            fileChildren.push({
+              id: child.id,
+              name: child.name,
+              mimeType: child.mimeType,
+              parents: child.parents,
+            });
           }
         }
         pageToken = listRes.data.nextPageToken || undefined;
       } while (pageToken);
+
+      if (fileChildren.length > 0) {
+        let cursor = 0;
+        const workerCount = Math.min(4, fileChildren.length);
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (cursor < fileChildren.length) {
+              const idx = cursor;
+              cursor += 1;
+              const fileChild = fileChildren[idx];
+              try {
+                await transferSingleFileStream(fileChild, newFolderId, readDrive);
+              } catch {
+                hadPartialError = true;
+              }
+            }
+          })
+        );
+      }
+
+      for (const subFolder of folderChildren) {
+        const sub = await transferFolderRecursive(
+          subFolder.id,
+          subFolder.name,
+          newFolderId,
+          readDrive,
+          depth + 1
+        );
+        if (sub.hadPartialError) hadPartialError = true;
+      }
 
       return { createdFolder, hadPartialError };
     };
@@ -2598,8 +2788,12 @@ async function startServer() {
           targetParentId,
           readDrive
         );
-        let moveStatus: 'copied' | 'trashed' | 'unlinked' | 'copy_only_permission_denied' =
-          'copied';
+        let moveStatus:
+          | 'copied'
+          | 'deleted'
+          | 'trashed'
+          | 'unlinked'
+          | 'copy_only_permission_denied' = 'copied';
         if (mode === 'move') {
           moveStatus = hadPartialError
             ? 'copy_only_permission_denied'
@@ -2619,7 +2813,12 @@ async function startServer() {
         readDrive
       );
 
-      let moveStatus: 'copied' | 'trashed' | 'unlinked' | 'copy_only_permission_denied' = 'copied';
+      let moveStatus:
+        | 'copied'
+        | 'deleted'
+        | 'trashed'
+        | 'unlinked'
+        | 'copy_only_permission_denied' = 'copied';
       if (mode === 'move') {
         moveStatus = await trashOrUnlinkSource(fileId, effectiveSourceParent, readDrive);
       }
@@ -2904,6 +3103,7 @@ async function startServer() {
     thumbnailLink?: string;
     webViewLink?: string;
     sourceAccountId?: string;
+    isolated?: boolean;
     shortcutDetails?: {
       targetId?: string;
       targetMimeType?: string;
@@ -2927,6 +3127,8 @@ async function startServer() {
   const SHARE_DATA_FILE = path.join(SHARE_DATA_DIR, 'shared-collections.json');
   const sharedCollectionsById = new Map<string, ServerSharedCollection>();
   const sharedCodeToId = new Map<string, string>();
+  const serverIsolatedItemIds = new Set<string>();
+  const hiddenStorageFolderIds = new Set<string>();
   const ownerOAuthTokenMemory = new Map<
     string,
     { defaultToken: string | null; byAccountId: Record<string, string>; updatedAt: number }
@@ -2936,14 +3138,27 @@ async function startServer() {
     return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
   }
 
+  function formatShareCodeServer(raw: string): string {
+    const clean = normalizeShareCodeServer(raw);
+    if (clean.length === 8) {
+      return `${clean.slice(0, 4)}-${clean.slice(4)}`;
+    }
+    return clean;
+  }
+
   function isValidShareCodeServer(normalized: string): boolean {
     return /^[A-Z0-9]{4,24}$/.test(normalized);
   }
 
   function sanitizeServerSharedItems(raw: unknown, depth = 0): ServerSharedItem[] {
-    if (!Array.isArray(raw) || depth > 10) return [];
+    const rawList = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === 'object'
+      ? Object.values(raw as Record<string, unknown>)
+      : null;
+    if (!rawList || depth > 10) return [];
     const result: ServerSharedItem[] = [];
-    for (const entry of raw) {
+    for (const entry of rawList) {
       if (!entry || typeof entry !== 'object') continue;
       const obj = entry as Record<string, unknown>;
       const id = typeof obj.id === 'string' ? obj.id.trim() : '';
@@ -2967,7 +3182,7 @@ async function startServer() {
           ? shortcutRaw.targetMimeType
           : undefined;
 
-      const children = Array.isArray(obj.children)
+      const children = obj.children
         ? sanitizeServerSharedItems(obj.children, depth + 1)
         : undefined;
 
@@ -2988,6 +3203,7 @@ async function startServer() {
         ...(typeof obj.sourceAccountId === 'string' && obj.sourceAccountId
           ? { sourceAccountId: obj.sourceAccountId.slice(0, 128) }
           : {}),
+        ...(obj.isolated === true ? { isolated: true } : {}),
         ...(shortcutTargetId || shortcutTargetMimeType
           ? {
               shortcutDetails: {
@@ -3005,13 +3221,30 @@ async function startServer() {
     return result;
   }
 
+  function registerIsolatedItemsRecursive(items: ServerSharedItem[], forceAll = false) {
+    for (const item of items) {
+      const isIsolated = forceAll || item.isolated === true;
+      if (isIsolated && item.id) {
+        serverIsolatedItemIds.add(item.id);
+        if (item.shortcutDetails?.targetId) {
+          serverIsolatedItemIds.add(item.shortcutDetails.targetId);
+        }
+      }
+      if (Array.isArray(item.children) && item.children.length > 0) {
+        registerIsolatedItemsRecursive(item.children, isIsolated);
+      }
+    }
+  }
+
   function rebuildShareCodeIndex() {
     sharedCodeToId.clear();
+    serverIsolatedItemIds.clear();
     for (const [id, col] of sharedCollectionsById.entries()) {
       const norm = normalizeShareCodeServer(col.code);
       if (isValidShareCodeServer(norm)) {
         sharedCodeToId.set(norm, id);
       }
+      registerIsolatedItemsRecursive(col.items);
     }
   }
 
@@ -3316,8 +3549,15 @@ async function startServer() {
   async function fetchPublicGoogleDriveMediaStream(
     fileId: string,
     mimeType: string,
-    signal?: AbortSignal
-  ): Promise<{ stream: Readable; contentType: string; contentLength: string | null }> {
+    signal?: AbortSignal,
+    rangeHeader?: string
+  ): Promise<{
+    stream: Readable;
+    contentType: string;
+    contentLength: string | null;
+    contentRange: string | null;
+    status: number;
+  }> {
     const cleanId = encodeURIComponent(fileId);
     let url = `https://drive.usercontent.google.com/download?id=${cleanId}&export=download&confirm=t`;
     if (mimeType === 'application/vnd.google-apps.document') {
@@ -3330,7 +3570,8 @@ async function startServer() {
       url = `https://docs.google.com/drawings/d/${cleanId}/export/png`;
     }
 
-    let resp = await fetch(url, { redirect: 'follow', signal });
+    const reqHeaders = rangeHeader ? { Range: rangeHeader } : undefined;
+    let resp = await fetch(url, { redirect: 'follow', headers: reqHeaders, signal });
     const cType = (resp.headers.get('content-type') || '').toLowerCase();
 
     if (resp.ok && cType.includes('text/html') && !mimeType.startsWith('text/html')) {
@@ -3346,7 +3587,7 @@ async function startServer() {
       if (hidden.at) {
         retryUrl.searchParams.set('at', hidden.at);
       }
-      resp = await fetch(retryUrl.toString(), { redirect: 'follow', signal });
+      resp = await fetch(retryUrl.toString(), { redirect: 'follow', headers: reqHeaders, signal });
       const retryType = (resp.headers.get('content-type') || '').toLowerCase();
       if (!resp.ok || retryType.includes('text/html') || !resp.body) {
         throw new Error('Plik nie jest publicznie dostępny w Google Drive.');
@@ -3354,7 +3595,7 @@ async function startServer() {
     } else if (!resp.ok || !resp.body) {
       const fallbackResp = await fetch(
         `https://drive.google.com/uc?export=download&id=${cleanId}&confirm=t`,
-        { redirect: 'follow', signal }
+        { redirect: 'follow', headers: reqHeaders, signal }
       );
       const fbType = (fallbackResp.headers.get('content-type') || '').toLowerCase();
       if (!fallbackResp.ok || !fallbackResp.body || (fbType.includes('text/html') && !mimeType.startsWith('text/html'))) {
@@ -3367,6 +3608,8 @@ async function startServer() {
       stream: Readable.fromWeb(resp.body as unknown as import('stream/web').ReadableStream),
       contentType: resp.headers.get('content-type') || mimeType || 'application/octet-stream',
       contentLength: resp.headers.get('content-length'),
+      contentRange: resp.headers.get('content-range'),
+      status: resp.status,
     };
   }
 
@@ -3404,8 +3647,16 @@ async function startServer() {
   async function openSharedItemStream(
     item: ServerSharedItem,
     collection: ServerSharedCollection,
-    signal?: AbortSignal
-  ): Promise<{ stream: Readable; contentType: string; contentLength: string | null; exportExt?: string }> {
+    signal?: AbortSignal,
+    rangeHeader?: string
+  ): Promise<{
+    stream: Readable;
+    contentType: string;
+    contentLength: string | null;
+    contentRange?: string | null;
+    status?: number;
+    exportExt?: string;
+  }> {
     const targetId =
       item.mimeType === SHORTCUT_MIME &&
       item.shortcutDetails?.targetId &&
@@ -3419,7 +3670,7 @@ async function startServer() {
 
     // 1) Try public unauthenticated Google Drive download first if not Google Workspace native doc
     try {
-      const pub = await fetchPublicGoogleDriveMediaStream(targetId, effMime, signal);
+      const pub = await fetchPublicGoogleDriveMediaStream(targetId, effMime, signal, rangeHeader);
       const exportExt =
         effMime === 'application/vnd.google-apps.document' ||
         effMime === 'application/vnd.google-apps.presentation'
@@ -3459,7 +3710,10 @@ async function startServer() {
               targetId
             )}?alt=media&supportsAllDrives=true`,
             {
-              headers: { Authorization: `Bearer ${token}` },
+              headers: {
+                Authorization: `Bearer ${token}`,
+                ...(rangeHeader ? { Range: rangeHeader } : {}),
+              },
               signal,
             }
           );
@@ -3470,6 +3724,8 @@ async function startServer() {
               ),
               contentType: upstream.headers.get('content-type') || effMime || 'application/octet-stream',
               contentLength: upstream.headers.get('content-length'),
+              contentRange: upstream.headers.get('content-range'),
+              status: upstream.status,
             };
           }
         }
@@ -3521,7 +3777,7 @@ async function startServer() {
     const requestedZipName =
       typeof req.body?.zipName === 'string' && req.body.zipName.trim()
         ? req.body.zipName.trim().slice(0, 120)
-        : 'paczka-plikow.zip';
+        : formatServerDualDriveZipName();
     const zipFileName = requestedZipName.toLowerCase().endsWith('.zip')
       ? requestedZipName
       : `${requestedZipName}.zip`;
@@ -3702,6 +3958,20 @@ async function startServer() {
     }
   });
 
+  // Read owner's Shared Collections from server store (boot hydration fallback)
+  app.get('/api/shared-collections/mine', requireAuth, (req: Request, res: Response) => {
+    const authUser = (req as Request & { authUser?: AuthenticatedUser }).authUser;
+    if (!authUser?.uid) {
+      res.status(401).json({ error: 'Wymagane zalogowanie.' });
+      return;
+    }
+    const mine = Array.from(sharedCollectionsById.values())
+      .filter((col) => col.ownerUid === authUser.uid)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ collections: mine });
+  });
+
   // Sync owner's Shared Collections to server store (authenticated)
   app.post('/api/shared-collections/sync', requireAuth, (req: Request, res: Response) => {
     const authUser = (req as Request & { authUser?: AuthenticatedUser }).authUser;
@@ -3711,6 +3981,7 @@ async function startServer() {
     }
 
     const rawCollections = Array.isArray(req.body?.collections) ? req.body.collections : [];
+    const forceEmpty = req.body?.forceEmpty === true;
     const accountTokensRaw =
       req.body?.accountTokens && typeof req.body.accountTokens === 'object'
         ? (req.body.accountTokens as Record<string, unknown>)
@@ -3732,6 +4003,15 @@ async function startServer() {
       });
     }
 
+    // Protect persisted collections against accidental empty initial sync before RTDB finishes hydrating
+    if (rawCollections.length === 0 && !forceEmpty) {
+      const existingCount = Array.from(sharedCollectionsById.values()).filter(
+        (c) => c.ownerUid === authUser.uid
+      ).length;
+      res.json({ ok: true, count: existingCount, preserved: true });
+      return;
+    }
+
     // Remove previous collections owned by this user, replace with current snapshot
     for (const [id, existing] of sharedCollectionsById.entries()) {
       if (existing.ownerUid === authUser.uid) {
@@ -3751,7 +4031,7 @@ async function startServer() {
 
       const col: ServerSharedCollection = {
         id,
-        code: rawCode,
+        code: formatShareCodeServer(rawCode),
         name: name.slice(0, 180),
         ...(typeof obj.description === 'string' && obj.description.trim()
           ? { description: obj.description.trim().slice(0, 500) }
@@ -3776,13 +4056,67 @@ async function startServer() {
     res.json({ ok: true, count: syncedCount });
   });
 
-  // Public unauthenticated API for /shared/:code
-  function resolvePublicCollectionFromReq(codeParam: string): ServerSharedCollection | null {
+  // Public unauthenticated API for /shared/:code (with Firebase RTDB publicShares fallback)
+  async function resolvePublicCollectionAsync(
+    codeParam: string
+  ): Promise<ServerSharedCollection | null> {
     const norm = normalizeShareCodeServer(codeParam);
     if (!isValidShareCodeServer(norm)) return null;
     const colId = sharedCodeToId.get(norm);
-    if (!colId) return null;
-    return sharedCollectionsById.get(colId) || null;
+    if (colId) {
+      const memHit = sharedCollectionsById.get(colId);
+      if (memHit) return memHit;
+    }
+
+    // Fallback: look up public index in Firebase Realtime Database so codes work across server restarts
+    try {
+      const rtdbResp = await fetch(
+        `${FIREBASE_RTDB_URL}/dualdrive/publicShares/${encodeURIComponent(norm)}.json`
+      );
+      if (rtdbResp.ok) {
+        const raw = (await rtdbResp.json()) as Record<string, unknown> | null;
+        if (raw && typeof raw === 'object') {
+          const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : norm;
+          const name =
+            typeof raw.name === 'string' && raw.name.trim()
+              ? raw.name.trim().slice(0, 180)
+              : 'Udostępniony folder';
+          const code =
+            typeof raw.code === 'string' && raw.code.trim()
+              ? formatShareCodeServer(raw.code)
+              : formatShareCodeServer(norm);
+          const hydrated: ServerSharedCollection = {
+            id,
+            code,
+            name,
+            ...(typeof raw.description === 'string' && raw.description.trim()
+              ? { description: raw.description.trim().slice(0, 500) }
+              : {}),
+            ownerUid:
+              typeof raw.ownerUid === 'string' && raw.ownerUid.trim()
+                ? raw.ownerUid.trim()
+                : 'rtdb',
+            createdAt:
+              typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt)
+                ? raw.createdAt
+                : Date.now(),
+            updatedAt:
+              typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)
+                ? raw.updatedAt
+                : Date.now(),
+            items: sanitizeServerSharedItems(raw.items),
+          };
+          sharedCollectionsById.set(hydrated.id, hydrated);
+          rebuildShareCodeIndex();
+          persistSharedCollectionsToDisk();
+          return hydrated;
+        }
+      }
+    } catch {
+      // Non-fatal RTDB fallback failure
+    }
+
+    return null;
   }
 
   function findItemInCollection(
@@ -3802,7 +4136,8 @@ async function startServer() {
   }
 
   app.get('/api/public/shared/:code', async (req: Request, res: Response) => {
-    const col = resolvePublicCollectionFromReq(req.params.code || '');
+    const col = await resolvePublicCollectionAsync(req.params.code || '');
+    res.setHeader('Cache-Control', 'no-store');
     if (!col) {
       res.status(404).json({ error: 'Nie znaleziono udostępnionego folderu dla podanego kodu.' });
       return;
@@ -3811,7 +4146,7 @@ async function startServer() {
   });
 
   app.get('/api/public/shared/:code/thumb/:fileId', async (req: Request, res: Response) => {
-    const col = resolvePublicCollectionFromReq(req.params.code || '');
+    const col = await resolvePublicCollectionAsync(req.params.code || '');
     const fileId = req.params.fileId;
     if (!col || !isValidDriveId(fileId) || fileId === 'root') {
       res.status(404).end();
@@ -3916,9 +4251,10 @@ async function startServer() {
   });
 
   app.get('/api/public/shared/:code/file/:fileId', async (req: Request, res: Response) => {
-    const col = resolvePublicCollectionFromReq(req.params.code || '');
+    const col = await resolvePublicCollectionAsync(req.params.code || '');
     const fileId = req.params.fileId;
     const forceDownload = req.query.download === '1';
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
 
     if (!col || !isValidDriveId(fileId) || fileId === 'root') {
       res.status(404).json({ error: 'Nie znaleziono pliku w tym udostępnieniu.' });
@@ -3939,7 +4275,12 @@ async function startServer() {
     });
 
     try {
-      const opened = await openSharedItemStream(allowedItem, col, upstreamAbort.signal);
+      const opened = await openSharedItemStream(
+        allowedItem,
+        col,
+        upstreamAbort.signal,
+        forceDownload ? undefined : rangeHeader
+      );
       const outName =
         opened.exportExt && !allowedItem.name.toLowerCase().endsWith(opened.exportExt)
           ? `${allowedItem.name}${opened.exportExt}`
@@ -3948,6 +4289,11 @@ async function startServer() {
       const headerMime = safeInline ? opened.contentType : 'application/octet-stream';
       const disposition = safeInline ? 'inline' : 'attachment';
 
+      if (opened.status === 206 && opened.contentRange) {
+        res.status(206);
+        res.setHeader('Content-Range', opened.contentRange);
+      }
+      res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Type', headerMime);
       res.setHeader(
         'Content-Disposition',
@@ -3976,7 +4322,7 @@ async function startServer() {
   });
 
   app.get('/api/public/shared/:code/zip', async (req: Request, res: Response) => {
-    const col = resolvePublicCollectionFromReq(req.params.code || '');
+    const col = await resolvePublicCollectionAsync(req.params.code || '');
     if (!col) {
       res.status(404).json({ error: 'Nie znaleziono udostępnionego folderu.' });
       return;
@@ -3985,12 +4331,14 @@ async function startServer() {
     const folderIdParam =
       typeof req.query.folderId === 'string' ? req.query.folderId.trim() : '';
     const idsParam = typeof req.query.ids === 'string' ? req.query.ids.trim() : '';
+    const requestedZipParam =
+      typeof req.query.zipName === 'string' ? req.query.zipName.trim().slice(0, 120) : '';
     const requestedIds = idsParam
       ? new Set(idsParam.split(',').map((s) => s.trim()).filter(isValidDriveId))
       : null;
 
     let rootItems: ServerSharedItem[] = col.items;
-    let zipBaseName = col.name || 'udostepniony-folder';
+    let zipBaseName = requestedZipParam || formatServerDualDriveZipName();
 
     if (folderIdParam) {
       if (!isValidDriveId(folderIdParam)) {
@@ -4003,7 +4351,6 @@ async function startServer() {
         return;
       }
       rootItems = Array.isArray(targetFolder.children) ? targetFolder.children : [];
-      zipBaseName = targetFolder.name || zipBaseName;
     } else if (requestedIds && requestedIds.size > 0) {
       const picked: ServerSharedItem[] = [];
       for (const id of requestedIds) {
@@ -4011,9 +4358,6 @@ async function startServer() {
         if (hit) picked.push(hit);
       }
       rootItems = picked;
-      if (picked.length === 1) {
-        zipBaseName = picked[0].name || zipBaseName;
-      }
     }
 
     const entries: Array<{ archivePath: string; openStream: () => Promise<Readable> }> = [];
@@ -4094,7 +4438,12 @@ async function startServer() {
         return;
       }
 
-      const zipFileName = `${sanitizeZipSegment(zipBaseName)}.zip`;
+      const cleanZipBase =
+        zipBaseName.replace(/[\x00-\x1f\x7f<>/"\\|?*]+/g, '_').replace(/^\.+/, '').trim() ||
+        formatServerDualDriveZipName();
+      const zipFileName = cleanZipBase.toLowerCase().endsWith('.zip')
+        ? cleanZipBase
+        : `${cleanZipBase}.zip`;
       await pipeZipEntriesToResponse(res, zipFileName, entries, req);
     } catch (err) {
       if (!res.headersSent) {

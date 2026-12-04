@@ -35,6 +35,7 @@ import {
   isPreviewablePdf,
 } from '../utils/formatters';
 import { prewarmHeicDecoder } from '../utils/heicDecoder';
+import { GoogleDriveAudioPlayer } from './GoogleDriveAudioPlayer';
 
 const AUTO_LOAD_ORIGINAL_MAX_BYTES = 15 * 1024 * 1024; // 15 MB
 
@@ -303,6 +304,11 @@ export function PreviewModal({
         } else {
           onClose();
         }
+      } else if (
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+        (e.target as HTMLElement | null)?.closest?.('[data-audio-scrubber="true"]')
+      ) {
+        return;
       } else if (e.key === 'ArrowLeft' && hasPrev) {
         onPrev();
       } else if (e.key === 'ArrowRight' && hasNext) {
@@ -401,11 +407,12 @@ export function PreviewModal({
         : fastError && fullError && (!cachedStage0 || stage0ImgFailed) && (!directGoogleThumbUrl || directThumbFailed)
       : fullError;
 
-  const showInitialSpinner = isUnsupportedPreview
-    ? false
-    : isImg
-      ? !fastLoaded && !fullLoaded && !hasPreviewError
-      : !fullLoaded && !fullError;
+  const showInitialSpinner =
+    isUnsupportedPreview || isAudio
+      ? false
+      : isImg
+        ? !fastLoaded && !fullLoaded && !hasPreviewError
+        : !fullLoaded && !fullError;
 
   return (
     <div
@@ -774,44 +781,14 @@ export function PreviewModal({
               {downloading ? 'Pobieranie...' : 'Pobierz'}
             </button>
           </div>
-        ) : isAudio && fullMedia.objectUrl ? (
-          <div className="mx-4 w-full max-w-lg rounded-2xl border border-white/10 bg-[#1E1F22] p-6 sm:p-8 text-center shadow-2xl">
-            <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-full border border-[#00897B]/40 bg-[#00897B]/15">
-              <FileTypeIcon className="h-9 w-9 text-[#4DB6AC]" />
-            </div>
-            <h4 className="mt-4 truncate text-base font-semibold text-slate-100" title={file.name}>
-              {file.name}
-            </h4>
-            <p className="mt-1 text-xs text-slate-400">
-              {fileTypeLabel} · {formatBytes(file.size)} · {formatDate(file.modifiedTime)}
-            </p>
-            <audio
-              key={file.id}
-              src={fullMedia.objectUrl}
-              controls
-              preload="metadata"
-              onError={() => setAudioPlaybackFailed(true)}
-              className="mt-6 w-full rounded-xl"
-            />
-            {downloadError && (
-              <p className="mt-2.5 text-xs text-[#F28B82]">{downloadError}</p>
-            )}
-            <div className="mt-5 flex justify-center">
-              <button
-                type="button"
-                disabled={downloading}
-                onClick={() => void handleTriggerDownload()}
-                className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-4 py-2 text-xs font-medium text-slate-200 transition-colors hover:bg-white/15 disabled:opacity-60"
-              >
-                {downloading ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Download className="h-3.5 w-3.5" />
-                )}
-                {downloading ? 'Pobieranie...' : 'Pobierz audio'}
-              </button>
-            </div>
-          </div>
+        ) : isAudio ? (
+          <GoogleDriveAudioPlayer
+            src={fullMedia.objectUrl}
+            fileName={file.name}
+            loading={!fullMedia.objectUrl && !fullError}
+            loadProgress={fullMedia.progress}
+            onError={() => setAudioPlaybackFailed(true)}
+          />
         ) : isImg && activeImageSrc ? (
           <div
             onMouseDown={(e) => {

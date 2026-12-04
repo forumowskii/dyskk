@@ -1390,6 +1390,8 @@ export async function handleBrowserDriveApi(
         typeof bodyObj.targetParentId === 'string' ? bodyObj.targetParentId.trim() : '';
       const mode = bodyObj.mode === 'move' ? 'move' : 'copy';
       const sameAccountHint = Boolean(bodyObj.sameAccount);
+      const mergeExisting = Boolean(bodyObj.mergeExisting);
+      const permanentDeleteSource = Boolean(bodyObj.permanentDeleteSource);
       const sourceOAuthBody =
         typeof bodyObj.sourceOAuthToken === 'string' ? bodyObj.sourceOAuthToken.trim() : '';
 
@@ -1455,7 +1457,19 @@ export async function handleBrowserDriveApi(
       const trashOrUnlinkBrowser = async (
         itemId: string,
         parentToUnlink: string
-      ): Promise<'trashed' | 'unlinked' | 'copy_only_permission_denied'> => {
+      ): Promise<'deleted' | 'trashed' | 'unlinked' | 'copy_only_permission_denied'> => {
+        if (permanentDeleteSource) {
+          try {
+            await driveFetchJson(
+              `/files/${encodeURIComponent(itemId)}?supportsAllDrives=true`,
+              sourceToken,
+              { method: 'DELETE' }
+            );
+            return 'deleted';
+          } catch {
+            // Fall back to trash
+          }
+        }
         try {
           await driveFetchJson(
             `/files/${encodeURIComponent(itemId)}?supportsAllDrives=true`,
@@ -1527,6 +1541,31 @@ export async function handleBrowserDriveApi(
         return uploaded;
       };
 
+      const findExistingBrowserSubfolder = async (
+        folderName: string,
+        destParentId: string
+      ): Promise<DriveFile | null> => {
+        if (!mergeExisting) return null;
+        try {
+          const params = new URLSearchParams({
+            q: `'${destParentId}' in parents and mimeType = '${FOLDER_MIME}' and trashed = false and name = '${escapeDriveQuery(
+              folderName
+            )}'`,
+            fields: 'files(id,name,mimeType,modifiedTime,parents)',
+            pageSize: '5',
+            supportsAllDrives: 'true',
+            includeItemsFromAllDrives: 'true',
+          });
+          const res = await driveFetchJson<{ files?: DriveFile[] }>(
+            `/files?${params.toString()}`,
+            targetToken
+          );
+          return res.files?.[0] || null;
+        } catch {
+          return null;
+        }
+      };
+
       const transferBrowserFolderRecursive = async (
         srcFolderId: string,
         srcFolderName: string,
@@ -1536,19 +1575,22 @@ export async function handleBrowserDriveApi(
         if (depth > 12) {
           throw new Error('Przekroczono maksymalną głębokość zagnieżdżenia folderów (12).');
         }
-        const createdFolder = await driveFetchJson<DriveFile>(
-          '/files?supportsAllDrives=true&fields=id,name,mimeType,modifiedTime,parents',
-          targetToken,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              name: srcFolderName,
-              mimeType: FOLDER_MIME,
-              parents: [destParentId],
-            }),
-          }
-        );
+        const existingTarget = await findExistingBrowserSubfolder(srcFolderName, destParentId);
+        const createdFolder =
+          existingTarget ||
+          (await driveFetchJson<DriveFile>(
+            '/files?supportsAllDrives=true&fields=id,name,mimeType,modifiedTime,parents',
+            targetToken,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                name: srcFolderName,
+                mimeType: FOLDER_MIME,
+                parents: [destParentId],
+              }),
+            }
+          ));
 
         let nextPageToken: string | undefined;
         let hadPartialError = false;
@@ -1612,6 +1654,71 @@ export async function handleBrowserDriveApi(
 
       const moveStatus = await trashOrUnlinkBrowser(fileId, effectiveSourceParent);
       return jsonResponse({ file: uploaded, moveStatus }, 201);
+    }
+
+    // 12b. Resolve relative folder path segments from configured root
+    const pathMatch = pathname.match(/^\/api\/drive\/folder-path\/([^/]+)$/);
+    if (method === 'GET' && pathMatch) {
+      const folderId = decodeURIComponent(pathMatch[1]).trim();
+      const rawRoots = parsedUrl.searchParams.get('rootIds') || '';
+      const stopRootIds = new Set(
+        rawRoots
+          .split(',')
+          .map((id) => id.trim())
+          .filter((id) => id && id !== 'root')
+      );
+      const tokens = getCandidateTokens(ctx, explicitToken, folderId);
+      if (tokens.length === 0) {
+        return oauthRequiredResponse('Połącz konto Google Drive, aby odczytać ścieżkę folderu.');
+      }
+
+      const { result } = await runWithTokenFallback(tokens, async (token) => {
+        const readNode = async (id: string) => {
+          const meta = await driveFetchJson<{ id: string; name?: string; parents?: string[] }>(
+            `/files/${encodeURIComponent(id)}?fields=id,name,parents&supportsAllDrives=true`,
+            token
+          );
+          cacheFilesMeta([meta as DriveFile], token);
+          return {
+            id: meta.id || id,
+            name: meta.name || 'Folder',
+            parents: meta.parents || [],
+          };
+        };
+
+        const targetNode = await readNode(folderId);
+        const chain: Array<{ id: string; name: string }> = [];
+        const visited = new Set<string>([targetNode.id]);
+        let cursorParentId = targetNode.parents[0] || '';
+        let depth = 0;
+        while (cursorParentId && depth < 16 && !visited.has(cursorParentId)) {
+          if (stopRootIds.has(cursorParentId) || cursorParentId === 'root') {
+            break;
+          }
+          visited.add(cursorParentId);
+          try {
+            const parentNode = await readNode(cursorParentId);
+            if (!parentNode.parents || parentNode.parents.length === 0) {
+              break;
+            }
+            chain.unshift({ id: parentNode.id, name: parentNode.name });
+            cursorParentId = parentNode.parents[0] || '';
+          } catch {
+            break;
+          }
+          depth += 1;
+        }
+        const parentSegments = chain.map((c) => c.name);
+        return {
+          folderId: targetNode.id,
+          folderName: targetNode.name,
+          parentSegments,
+          ancestors: chain,
+          displayPath: `/${[...parentSegments, targetNode.name].filter(Boolean).join('/')}`,
+        };
+      });
+
+      return jsonResponse(result);
     }
 
     // 13. Folder Tree Crawl for Shared Collection snapshots

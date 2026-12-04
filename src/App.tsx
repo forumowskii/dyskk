@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Menu,
   RefreshCw,
@@ -29,17 +29,26 @@ import {
   SharedCollectionFormModal,
 } from './components/SharedCollectionModal';
 import { TransferToastBar } from './components/TransferToastBar';
-import { UnifiedDriveView, type UnifiedNavTab } from './components/UnifiedDriveView';
+import {
+  UnifiedDriveView,
+  type UnifiedBreadcrumb,
+  type UnifiedNavTab,
+} from './components/UnifiedDriveView';
 import {
   UploadConflictModal,
   suggestUniqueUploadName,
   type UploadConflictItem,
   type UploadConflictResolution,
 } from './components/UploadConflictModal';
-import { UploadTargetModal } from './components/UploadTargetModal';
+import {
+  UploadTargetModal,
+  type SplitUploadAssignment,
+  type UploadTargetDecision,
+} from './components/UploadTargetModal';
 import {
   authorizedFetch,
   connectDriveAccountOAuth,
+  fetchMySharedCollectionsFromServer,
   formatShareCode,
   getCachedAuthUser,
   getConfiguredApiBaseUrl,
@@ -54,6 +63,7 @@ import {
   readJsonSafe,
   removeFolderFromRtdb,
   removeSharedCollectionFromRtdb,
+  removeSplitFolderGroupFromRtdb,
   removeStarredFromRtdb,
   resolveApiUrl,
   saveAccountsToRtdb,
@@ -69,18 +79,19 @@ import {
   subscribeFoldersFromRtdb,
   subscribeSharedCollectionsFromRtdb,
   subscribeSharedWithMeFromRtdb,
+  subscribeSplitFoldersFromRtdb,
   subscribeStarredFromRtdb,
   subscribeUserAccessStatus,
   syncSharedCollectionsToServer,
   translateAuthError,
   upsertFolderInRtdb,
+  upsertSplitFolderGroupInRtdb,
 } from './firebase';
 import { downloadItemsAsZip } from './utils/authorizedMedia';
 import { uploadFileDirectlyToGoogleDrive } from './utils/driveBrowserApi';
 import type { AuthUserSummary, UserAccessEvaluation } from './firebase';
 import type {
   AccountStorageInfo,
-  BreadcrumbItem,
   DriveAccountConfig,
   DriveFile,
   FirebaseAccessRequest,
@@ -89,26 +100,27 @@ import type {
   ServiceStatus,
   SharedCollection,
   SharedCollectionItem,
+  SplitFolderGroup,
+  SplitFolderMember,
   ToastMessage,
   TransferProgressItem,
   ViewMode,
 } from './types/drive';
 import {
   extractFolderIdFromInput,
+  FOLDER_MIME,
   formatBytes,
+  formatDualDriveZipName,
   getEffectiveDriveId,
+  HIDDEN_COLLECTION_STORAGE_FOLDER,
   isFolder,
+  isHiddenCollectionStorageFolder,
 } from './utils/formatters';
 import {
   getUploadBatchSummaryLabel,
   normalizeToUploadBatch,
   type ExtractedUploadBatch,
 } from './utils/folderUpload';
-
-interface UnifiedBreadcrumb extends BreadcrumbItem {
-  accountId: string;
-  accountName: string;
-}
 
 const ACCOUNTS_STORAGE_KEY = 'dualdrive_accounts_v2';
 const VIEW_MODE_KEY = 'dualdrive_view_mode';
@@ -196,6 +208,41 @@ function AuthenticatedApp() {
   const [sharedCollections, setSharedCollections] = useState<SharedCollection[]>([]);
   const sharedCollectionsRef = useRef<SharedCollection[]>([]);
   sharedCollectionsRef.current = sharedCollections;
+  const [sharedCollectionsHydrated, setSharedCollectionsHydrated] = useState(false);
+  const hiddenCollectionRootIdsRef = useRef<Map<string, string>>(new Map());
+  const hiddenCollectionStorageFolderCacheRef = useRef<Map<string, string>>(new Map());
+  const isolatedCollectionItemIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const rootFolderId of hiddenCollectionRootIdsRef.current.values()) {
+      if (rootFolderId) ids.add(rootFolderId);
+    }
+    for (const colFolderId of hiddenCollectionStorageFolderCacheRef.current.values()) {
+      if (colFolderId) ids.add(colFolderId);
+    }
+    const collect = (items: SharedCollectionItem[], force = false) => {
+      for (const item of items) {
+        const isIsolated = force || item.isolated === true;
+        if (isIsolated && item.id) {
+          ids.add(item.id);
+          if (item.shortcutDetails?.targetId) {
+            ids.add(item.shortcutDetails.targetId);
+          }
+        }
+        if (Array.isArray(item.children) && item.children.length > 0) {
+          collect(item.children, isIsolated);
+        }
+      }
+    };
+    for (const col of sharedCollections) {
+      collect(col.items);
+    }
+    return ids;
+  }, [sharedCollections]);
+  const isolatedCollectionItemIdsRef = useRef<Set<string>>(isolatedCollectionItemIds);
+  isolatedCollectionItemIdsRef.current = isolatedCollectionItemIds;
+  const [splitFolders, setSplitFolders] = useState<SplitFolderGroup[]>([]);
+  const splitFoldersRef = useRef<SplitFolderGroup[]>([]);
+  splitFoldersRef.current = splitFolders;
   const [activeCollectionId, setActiveCollectionId] = useState<string | null>(null);
   const [collectionFormModal, setCollectionFormModal] = useState<{
     mode: 'create' | 'edit';
@@ -233,7 +280,10 @@ function AuthenticatedApp() {
       folderName: string;
       accountId: string;
       accountName: string;
+      splitTargets?: SplitFolderMember[];
     } | null;
+    folderPathSegments?: string[];
+    folderPathLabel?: string;
     defaultAccountId?: string;
     targetCollectionId?: string;
   } | null>(null);
@@ -271,6 +321,15 @@ function AuthenticatedApp() {
   const [previewPool, setPreviewPool] = useState<DriveFile[] | null>(null);
   const [shareTarget, setShareTarget] = useState<DriveFile | null>(null);
   const [infoTarget, setInfoTarget] = useState<DriveFile | null>(null);
+  const [infoFolderPathState, setInfoFolderPathState] = useState<{
+    folderId: string;
+    loading: boolean;
+    parentSegments: string[];
+    ancestors: Array<{ id: string; name: string }>;
+    displayPath: string;
+  } | null>(null);
+  const [infoTransferBusy, setInfoTransferBusy] = useState(false);
+  const [infoTransferError, setInfoTransferError] = useState<string | null>(null);
 
   const [promptModal, setPromptModal] = useState<{
     mode: 'create-folder' | 'rename';
@@ -372,6 +431,8 @@ function AuthenticatedApp() {
         setSharedFiles([]);
         setStarredFiles([]);
         setSharedCollections([]);
+        setSharedCollectionsHydrated(false);
+        setSplitFolders([]);
         setActiveCollectionId(null);
         setAccessRequests([]);
         setApprovedUids(new Set());
@@ -429,6 +490,8 @@ function AuthenticatedApp() {
       setSharedFiles([]);
       setStarredFiles([]);
       setSharedCollections([]);
+      setSharedCollectionsHydrated(false);
+      setSplitFolders([]);
       setActiveCollectionId(null);
       setUnifiedBreadcrumbs([]);
       setUnifiedFiles([]);
@@ -524,16 +587,58 @@ function AuthenticatedApp() {
       setStarredFiles(items);
     });
 
-    const unsubCollections = subscribeSharedCollectionsFromRtdb(rtdbUrl, authUserUid, (cols) => {
-      setSharedCollections(cols);
+    let unmounted = false;
+    const unsubCollections = subscribeSharedCollectionsFromRtdb(
+      rtdbUrl,
+      authUserUid,
+      (cols) => {
+        if (unmounted) return;
+        if (cols.length > 0) {
+          setSharedCollections(cols);
+          setSharedCollectionsHydrated(true);
+        } else {
+          // If RTDB is empty, recover any collections preserved on server store once on boot
+          void fetchMySharedCollectionsFromServer()
+            .then((serverCols) => {
+              if (unmounted) return;
+              if (serverCols.length > 0) {
+                setSharedCollections(serverCols);
+              } else {
+                setSharedCollections([]);
+              }
+            })
+            .finally(() => {
+              if (!unmounted) setSharedCollectionsHydrated(true);
+            });
+        }
+      },
+      () => {
+        if (unmounted) return;
+        void fetchMySharedCollectionsFromServer()
+          .then((serverCols) => {
+            if (unmounted) return;
+            if (serverCols.length > 0) {
+              setSharedCollections(serverCols);
+            }
+          })
+          .finally(() => {
+            if (!unmounted) setSharedCollectionsHydrated(true);
+          });
+      }
+    );
+
+    const unsubSplitFolders = subscribeSplitFoldersFromRtdb(rtdbUrl, authUserUid, (groups) => {
+      setSplitFolders(groups);
     });
 
     return () => {
+      unmounted = true;
       unsubAccounts();
       unsubFolders();
       unsubShared();
       unsubStarred();
       unsubCollections();
+      unsubSplitFolders();
     };
   }, [authUserUid, authUserEmail, sessionReady, isAccessApproved, rtdbUrl]);
 
@@ -685,73 +790,194 @@ function AuthenticatedApp() {
     try {
       if (crumbs.length > 0) {
         const activeCrumb = crumbs[crumbs.length - 1];
-        const activeAccountToken = resolveAccountInfo(activeCrumb.accountId).token;
-        const allFiles: DriveFile[] = [];
-        let pageToken: string | null = null;
-        let pageCount = 0;
-
-        do {
-          if (reqSeq !== unifiedFetchSeqRef.current) return;
-          const params = new URLSearchParams();
-          params.set('folderId', activeCrumb.id);
-          if (query) {
-            params.set('search', query);
-            params.set('scope', 'folder');
+        const splitGroupMap = new Map<string, SplitFolderGroup>();
+        for (const grp of splitFoldersRef.current) {
+          for (const m of grp.members || []) {
+            if (m.folderId) splitGroupMap.set(m.folderId, grp);
           }
-          if (pageToken) {
-            params.set('pageToken', pageToken);
-          }
+        }
 
-          const res = await authorizedFetch(`/api/drive/files?${params.toString()}`, {
-            driveOAuthToken: activeAccountToken,
-          });
-          const data = await readJsonSafe<{
-            files?: DriveFile[];
-            nextPageToken?: string | null;
-            error?: string;
-            code?: string;
-          }>(res, 'Nie udało się wczytać folderu.');
-          if (reqSeq !== unifiedFetchSeqRef.current) return;
-          if (!res.ok) {
-            if (data.code === 'DRIVE_OAUTH_REQUIRED') {
-              setUnifiedNeedsOAuth(true);
-              setUnifiedFiles([]);
-              setUnifiedLoading(false);
-              return;
+        const matchedGroup =
+          splitGroupMap.get(activeCrumb.id) ||
+          (activeCrumb.extraTargets || [])
+            .map((t) => splitGroupMap.get(t.folderId))
+            .find((g): g is SplitFolderGroup => Boolean(g));
+
+        const targets: SplitFolderMember[] = [];
+        const seenTargetFolders = new Set<string>();
+        const pushTarget = (m: SplitFolderMember) => {
+          if (!m.folderId || seenTargetFolders.has(m.folderId)) return;
+          seenTargetFolders.add(m.folderId);
+          targets.push(m);
+        };
+
+        pushTarget({
+          accountId: activeCrumb.accountId,
+          folderId: activeCrumb.id,
+          accountName: activeCrumb.accountName,
+        });
+        for (const m of activeCrumb.extraTargets || []) pushTarget(m);
+        for (const m of matchedGroup?.members || []) pushTarget(m);
+
+        const fetchTargetFiles = async (target: SplitFolderMember): Promise<{
+          files: DriveFile[];
+          needsOAuth?: boolean;
+          error?: string;
+        }> => {
+          const targetAccInfo = resolveAccountInfo(target.accountId || activeCrumb.accountId);
+          const collected: DriveFile[] = [];
+          let pageToken: string | null = null;
+          let pageCount = 0;
+
+          do {
+            if (reqSeq !== unifiedFetchSeqRef.current) return { files: [] };
+            const params = new URLSearchParams();
+            params.set('folderId', target.folderId);
+            if (query) {
+              params.set('search', query);
+              params.set('scope', 'folder');
             }
-            throw new Error(data.error || 'Nie udało się wczytać folderu.');
-          }
-          const tagged = (data.files || []).map((f) => ({
-            ...f,
-            sourceAccountId: activeCrumb.accountId,
-            sourceAccountName: activeCrumb.accountName,
-          }));
-          allFiles.push(...tagged);
-          pageToken = data.nextPageToken || null;
-          pageCount += 1;
+            if (pageToken) {
+              params.set('pageToken', pageToken);
+            }
 
-          if (pageToken) {
-            const seenSoFar = new Set<string>();
-            setUnifiedFiles(
-              allFiles.filter((f) => {
-                if (!f.id || seenSoFar.has(f.id)) return false;
-                seenSoFar.add(f.id);
-                return true;
-              })
-            );
-            setUnifiedLoading(false);
-          }
-        } while (pageToken && pageCount < 100);
+            const res = await authorizedFetch(`/api/drive/files?${params.toString()}`, {
+              driveOAuthToken: targetAccInfo.token,
+            });
+            const data = await readJsonSafe<{
+              files?: DriveFile[];
+              nextPageToken?: string | null;
+              error?: string;
+              code?: string;
+            }>(res, 'Nie udało się wczytać folderu.');
+            if (reqSeq !== unifiedFetchSeqRef.current) return { files: [] };
+            if (!res.ok) {
+              if (data.code === 'DRIVE_OAUTH_REQUIRED') {
+                return { files: collected, needsOAuth: true, error: data.error };
+              }
+              return { files: collected, error: data.error || 'Nie udało się wczytać folderu.' };
+            }
+            const tagged = (data.files || []).map((f) => ({
+              ...f,
+              sourceAccountId: target.accountId || targetAccInfo.account?.id || activeCrumb.accountId,
+              sourceAccountName: target.accountName || targetAccInfo.accountName || activeCrumb.accountName,
+              sourceAccountEmail: target.accountEmail || targetAccInfo.accountEmail,
+            }));
+            collected.push(...tagged);
+            pageToken = data.nextPageToken || null;
+            pageCount += 1;
 
+            if (pageToken && targets.length === 1) {
+              const seenSoFar = new Set<string>();
+              setUnifiedFiles(
+                collected.filter((f) => {
+                  if (!f.id || seenSoFar.has(f.id)) return false;
+                  seenSoFar.add(f.id);
+                  return true;
+                })
+              );
+              setUnifiedLoading(false);
+            }
+          } while (pageToken && pageCount < 100);
+
+          return { files: collected };
+        };
+
+        const targetResults = await Promise.all(targets.map(fetchTargetFiles));
         if (reqSeq !== unifiedFetchSeqRef.current) return;
-        const seen = new Set<string>();
-        setUnifiedFiles(
-          allFiles.filter((f) => {
-            if (!f.id || seen.has(f.id)) return false;
-            seen.add(f.id);
-            return true;
-          })
-        );
+
+        const allFilesRaw = targetResults.flatMap((r) => r.files);
+        if (allFilesRaw.length === 0) {
+          const needsOAuthResult = targetResults.find((r) => r.needsOAuth);
+          if (needsOAuthResult) {
+            setUnifiedNeedsOAuth(true);
+            setUnifiedFiles([]);
+            setUnifiedLoading(false);
+            return;
+          }
+          const errResult = targetResults.find((r) => r.error);
+          if (errResult?.error) {
+            throw new Error(errResult.error);
+          }
+        }
+
+        // Deduplicate files and merge subfolders sharing a SplitFolderGroup or matching name within a split parent
+        const mergedFolderMap = new Map<string, DriveFile>();
+        const seenFileIds = new Set<string>();
+        const finalFiles: DriveFile[] = [];
+
+        for (const item of allFilesRaw) {
+          if (!item.id) continue;
+          const folderItem = isFolder(item.mimeType, item.shortcutDetails);
+          if (!folderItem) {
+            if (seenFileIds.has(item.id)) continue;
+            seenFileIds.add(item.id);
+            finalFiles.push(item);
+            continue;
+          }
+
+          const effId = getEffectiveDriveId(item);
+          const grp = splitGroupMap.get(effId);
+          const shouldMergeByName = targets.length > 1;
+          const mergeKey = grp
+            ? `grp:${grp.id}`
+            : shouldMergeByName
+            ? `name:${(item.name || '').trim().toLowerCase()}`
+            : `id:${item.id}`;
+
+          const existing = mergedFolderMap.get(mergeKey);
+          const itemMember: SplitFolderMember = {
+            accountId: item.sourceAccountId || '',
+            folderId: effId,
+            accountName: item.sourceAccountName,
+            accountEmail: item.sourceAccountEmail,
+          };
+
+          if (existing) {
+            const nextTargets = [...(existing.splitTargets || [])];
+            if (!nextTargets.some((t) => t.folderId === effId)) {
+              nextTargets.push(itemMember);
+            }
+            if (grp) {
+              for (const gm of grp.members) {
+                if (!nextTargets.some((t) => t.folderId === gm.folderId)) {
+                  nextTargets.push(gm);
+                }
+              }
+            }
+            existing.splitTargets = nextTargets;
+          } else {
+            const initialTargets: SplitFolderMember[] = [];
+            const seenT = new Set<string>();
+            const pushT = (t: SplitFolderMember) => {
+              if (!t.folderId || seenT.has(t.folderId)) return;
+              seenT.add(t.folderId);
+              initialTargets.push(t);
+            };
+            pushT(itemMember);
+            if (grp) {
+              for (const gm of grp.members) pushT(gm);
+            }
+            const nextFolder: DriveFile = {
+              ...item,
+              ...(initialTargets.length > 1 ? { splitTargets: initialTargets } : {}),
+            };
+            mergedFolderMap.set(mergeKey, nextFolder);
+            finalFiles.push(nextFolder);
+          }
+        }
+
+        const isVisibleDriveItem = (item: DriveFile) => {
+          if (isHiddenCollectionStorageFolder(item.name)) {
+            if (item.id) isolatedCollectionItemIdsRef.current.add(item.id);
+            return false;
+          }
+          if (isolatedCollectionItemIdsRef.current.has(item.id)) return false;
+          if (item.parents?.some((p) => isolatedCollectionItemIdsRef.current.has(p))) return false;
+          return true;
+        };
+
+        setUnifiedFiles(finalFiles.filter(isVisibleDriveItem));
       } else {
         const res = await authorizedFetch('/api/drive/files-merged', {
           method: 'POST',
@@ -785,7 +1011,68 @@ function AuthenticatedApp() {
           }
           throw new Error(data.error || 'Nie udało się połączyć plików z kont.');
         }
-        setUnifiedFiles(data.files || []);
+        const rootSplitGroupMap = new Map<string, SplitFolderGroup>();
+        for (const grp of splitFoldersRef.current) {
+          for (const m of grp.members || []) {
+            if (m.folderId) rootSplitGroupMap.set(m.folderId, grp);
+          }
+        }
+        const rootMergedFolders = new Map<string, DriveFile>();
+        const rootFilesOut: DriveFile[] = [];
+        for (const item of data.files || []) {
+          if (!item.id) continue;
+          if (isHiddenCollectionStorageFolder(item.name)) {
+            isolatedCollectionItemIdsRef.current.add(item.id);
+            continue;
+          }
+          if (isolatedCollectionItemIdsRef.current.has(item.id)) continue;
+          if (item.parents?.some((p) => isolatedCollectionItemIdsRef.current.has(p))) continue;
+
+          if (isFolder(item.mimeType, item.shortcutDetails)) {
+            const effId = getEffectiveDriveId(item);
+            const grp = rootSplitGroupMap.get(effId);
+            if (grp) {
+              const existing = rootMergedFolders.get(grp.id);
+              const memberEntry: SplitFolderMember = {
+                accountId: item.sourceAccountId || '',
+                folderId: effId,
+                accountName: item.sourceAccountName,
+                accountEmail: item.sourceAccountEmail,
+              };
+              if (existing) {
+                const nextTargets = [...(existing.splitTargets || [])];
+                if (!nextTargets.some((t) => t.folderId === effId)) {
+                  nextTargets.push(memberEntry);
+                }
+                for (const gm of grp.members) {
+                  if (!nextTargets.some((t) => t.folderId === gm.folderId)) {
+                    nextTargets.push(gm);
+                  }
+                }
+                existing.splitTargets = nextTargets;
+              } else {
+                const initialTargets: SplitFolderMember[] = [];
+                const seenT = new Set<string>();
+                const pushT = (t: SplitFolderMember) => {
+                  if (!t.folderId || seenT.has(t.folderId)) return;
+                  seenT.add(t.folderId);
+                  initialTargets.push(t);
+                };
+                pushT(memberEntry);
+                for (const gm of grp.members) pushT(gm);
+                const mergedFolder: DriveFile = {
+                  ...item,
+                  ...(initialTargets.length > 1 ? { splitTargets: initialTargets } : {}),
+                };
+                rootMergedFolders.set(grp.id, mergedFolder);
+                rootFilesOut.push(mergedFolder);
+              }
+              continue;
+            }
+          }
+          rootFilesOut.push(item);
+        }
+        setUnifiedFiles(rootFilesOut);
       }
       if (reqSeq === unifiedFetchSeqRef.current) {
         setUnifiedLoading(false);
@@ -798,7 +1085,13 @@ function AuthenticatedApp() {
     }
   }, []);
 
-  const unifiedCrumbKey = unifiedBreadcrumbs.map((b) => b.id).join('/');
+  const unifiedCrumbKey = unifiedBreadcrumbs
+    .map((b) =>
+      b.extraTargets && b.extraTargets.length > 1
+        ? `${b.id}[${b.extraTargets.map((t) => t.folderId).join(',')}]`
+        : b.id
+    )
+    .join('/');
 
   useEffect(() => {
     if (!status?.configured) return;
@@ -820,9 +1113,10 @@ function AuthenticatedApp() {
     });
   }, [authUserUid, sessionReady, isAccessApproved, fetchStatus, fetchUnifiedFiles, refreshAccountsStorage]);
 
-  // Keep backend public /shared store synced with user's collections and current tokens
+  // Keep backend public /shared store synced with user's collections and current tokens once hydrated
   useEffect(() => {
-    if (!authUserUid || !sessionReady || !isAccessApproved) return;
+    if (!authUserUid || !sessionReady || !isAccessApproved || !sharedCollectionsHydrated) return;
+    if (sharedCollections.length === 0) return;
     const tokenMap: Record<string, string> = {};
     for (const acc of accounts) {
       const tok =
@@ -833,7 +1127,15 @@ function AuthenticatedApp() {
       }
     }
     void syncSharedCollectionsToServer(sharedCollections, tokenMap);
-  }, [authUserUid, sessionReady, isAccessApproved, sharedCollections, accounts, driveTokensVersion]);
+  }, [
+    authUserUid,
+    sessionReady,
+    isAccessApproved,
+    sharedCollectionsHydrated,
+    sharedCollections,
+    accounts,
+    driveTokensVersion,
+  ]);
 
   const calculateAndSaveFolderToRtdb = useCallback(
     async (
@@ -1187,6 +1489,120 @@ function AuthenticatedApp() {
     };
   };
 
+  const resolveTargetsForFolder = (
+    folderId: string,
+    accountId?: string,
+    accountName?: string,
+    existingTargets?: SplitFolderMember[]
+  ): SplitFolderMember[] => {
+    const out: SplitFolderMember[] = [];
+    const seen = new Set<string>();
+    const pushMember = (m: SplitFolderMember) => {
+      if (!m.folderId || seen.has(m.folderId)) return;
+      seen.add(m.folderId);
+      const acc = accountsRef.current.find((a) => a.id === m.accountId);
+      out.push({
+        accountId: m.accountId || acc?.id || '',
+        folderId: m.folderId,
+        accountName: m.accountName || acc?.name,
+        accountEmail: m.accountEmail || acc?.email,
+      });
+    };
+
+    const matchIds = new Set<string>();
+    if (folderId) matchIds.add(folderId);
+    for (const t of existingTargets || []) {
+      if (t.folderId) matchIds.add(t.folderId);
+    }
+
+    for (const grp of splitFoldersRef.current) {
+      if (grp.members.some((m) => matchIds.has(m.folderId))) {
+        for (const m of grp.members) pushMember(m);
+      }
+    }
+    for (const t of existingTargets || []) {
+      pushMember(t);
+    }
+    if (folderId) {
+      pushMember({
+        accountId: accountId || '',
+        folderId,
+        accountName,
+      });
+    }
+    return out;
+  };
+
+  const linkSplitFolderTargets = async (
+    folderName: string,
+    pathLabel: string | undefined,
+    newMembers: SplitFolderMember[]
+  ) => {
+    if (!authUserUid || newMembers.length === 0) return;
+    const expanded: SplitFolderMember[] = [];
+    const seenIds = new Set<string>();
+    const pushM = (m: SplitFolderMember) => {
+      if (!m.folderId || seenIds.has(m.folderId)) return;
+      seenIds.add(m.folderId);
+      const acc = accountsRef.current.find((a) => a.id === m.accountId);
+      expanded.push({
+        accountId: m.accountId || acc?.id || '',
+        folderId: m.folderId,
+        ...(m.accountName || acc?.name ? { accountName: m.accountName || acc?.name } : {}),
+        ...(m.accountEmail || acc?.email ? { accountEmail: m.accountEmail || acc?.email } : {}),
+      });
+    };
+
+    const incomingIds = new Set(newMembers.map((m) => m.folderId).filter(Boolean));
+    const existingGroup = splitFoldersRef.current.find((grp) =>
+      grp.members.some((m) => incomingIds.has(m.folderId))
+    );
+    if (existingGroup) {
+      for (const m of existingGroup.members) pushM(m);
+    }
+    for (const m of newMembers) pushM(m);
+
+    if (expanded.length < 2) return;
+
+    const group: SplitFolderGroup = {
+      id:
+        existingGroup?.id ||
+        `split-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name: folderName.trim() || existingGroup?.name || 'Folder',
+      ...(pathLabel?.trim()
+        ? { pathLabel: pathLabel.trim() }
+        : existingGroup?.pathLabel
+        ? { pathLabel: existingGroup.pathLabel }
+        : {}),
+      members: expanded,
+      updatedAt: Date.now(),
+    };
+
+    setSplitFolders((prev) => {
+      const filtered = prev.filter((g) => g.id !== group.id);
+      return [group, ...filtered];
+    });
+
+    // Update active breadcrumbs if the current/parent breadcrumb belongs to this group
+    setUnifiedBreadcrumbs((prev) =>
+      prev.map((crumb) => {
+        if (
+          expanded.some((m) => m.folderId === crumb.id) ||
+          crumb.extraTargets?.some((t) => expanded.some((m) => m.folderId === t.folderId))
+        ) {
+          return { ...crumb, extraTargets: expanded };
+        }
+        return crumb;
+      })
+    );
+
+    try {
+      await upsertSplitFolderGroupInRtdb(authUserUid, group, rtdbUrl);
+    } catch {
+      // Best-effort sync; optimistic state preserves view in current session
+    }
+  };
+
   const uploadBatchDirectly = (
     batch: ExtractedUploadBatch,
     targetFolderId: string,
@@ -1195,6 +1611,7 @@ function AuthenticatedApp() {
     explicitTokenOverride?: string,
     options?: {
       onUploadedRootItems?: (createdFiles: DriveFile[]) => void;
+      onFolderIdMapReady?: (folderIdMap: Map<string, string>) => void;
     }
   ) => {
     if (batch.files.length === 0 && batch.emptyFolders.length === 0) return;
@@ -1403,6 +1820,10 @@ function AuthenticatedApp() {
             }
           }
         }
+      }
+
+      if (options?.onFolderIdMapReady) {
+        options.onFolderIdMapReady(folderIdMap);
       }
 
       const totalFiles = batch.files.length;
@@ -1896,7 +2317,7 @@ function AuthenticatedApp() {
     uploadBatchDirectly(batch, targetFolderId, targetLabel, accountId, driveOAuthToken, {
       onUploadedRootItems: targetCollectionId
         ? (created) => {
-            void appendItemsToSharedCollection(targetCollectionId, created);
+            void appendItemsToSharedCollection(targetCollectionId, created, { isolated: true });
           }
         : undefined,
     });
@@ -2024,15 +2445,236 @@ function AuthenticatedApp() {
     uploadBatchDirectly(resolvedBatch, targetFolderId, targetLabel, accountId, driveOAuthToken, {
       onUploadedRootItems: targetCollectionId
         ? (created) => {
-            void appendItemsToSharedCollection(targetCollectionId, created);
+            void appendItemsToSharedCollection(targetCollectionId, created, { isolated: true });
           }
         : undefined,
     });
   };
 
+  const isConfiguredAccountRootId = (folderId: string): boolean => {
+    if (!folderId) return false;
+    return accountsRef.current.some((a) => {
+      if (extractFolderIdFromInput(a.folderId) === folderId) return true;
+      return (a.additionalFolders || []).some(
+        (lf) => extractFolderIdFromInput(lf.folderId) === folderId
+      );
+    });
+  };
+
+  const computePathContext = (
+    directFolder?: {
+      id: string;
+      name: string;
+      accountId: string;
+      splitTargets?: SplitFolderMember[];
+    } | null
+  ) => {
+    const crumbs = unifiedBreadcrumbsRef.current;
+    const segs: string[] = [];
+    crumbs.forEach((c, idx) => {
+      if (idx === 0 && isConfiguredAccountRootId(c.id)) {
+        return;
+      }
+      segs.push(c.name);
+    });
+    if (directFolder?.id) {
+      const lastCrumb = crumbs[crumbs.length - 1];
+      if (!lastCrumb || lastCrumb.id !== directFolder.id) {
+        if (!isConfiguredAccountRootId(directFolder.id)) {
+          segs.push(directFolder.name);
+        }
+      }
+    }
+
+    const rootName =
+      unifiedNav === 'home'
+        ? 'Strona główna'
+        : unifiedNav === 'shared'
+        ? 'Udostępnione'
+        : unifiedNav === 'saved'
+        ? 'Oznaczone gwiazdką'
+        : 'Mój dysk';
+    const labelParts = [rootName, ...crumbs.map((c) => c.name)];
+    if (directFolder?.id) {
+      const lastCrumb = crumbs[crumbs.length - 1];
+      if (!lastCrumb || lastCrumb.id !== directFolder.id) {
+        labelParts.push(directFolder.name);
+      }
+    }
+
+    return {
+      segments: segs,
+      pathLabel: labelParts.join(' / '),
+    };
+  };
+
+  const ensureFolderPathWithAncestors = async (
+    accountId: string,
+    segments: string[],
+    driveOAuthToken: string
+  ): Promise<{ targetParentId: string; ancestors: Array<{ id: string; name: string }> }> => {
+    const acc = accountsRef.current.find((a) => a.id === accountId);
+    let currentParentId = extractFolderIdFromInput(acc?.folderId || '');
+    if (!currentParentId) {
+      throw new Error(
+        `Konto ${acc?.email || acc?.name || accountId} nie ma skonfigurowanego folderu.`
+      );
+    }
+
+    const ancestors: Array<{ id: string; name: string }> = [];
+    for (const rawSeg of segments) {
+      const seg = rawSeg.trim();
+      if (!seg) continue;
+      const children = await listTargetFolderChildren(currentParentId, driveOAuthToken);
+      const found = children.find(
+        (c) =>
+          isFolder(c.mimeType, c.shortcutDetails) &&
+          (c.name || '').trim().toLowerCase() === seg.toLowerCase()
+      );
+      if (found) {
+        currentParentId = getEffectiveDriveId(found);
+        ancestors.push({ id: currentParentId, name: found.name || seg });
+        continue;
+      }
+
+      const createRes = await authorizedFetch('/api/drive/folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        driveOAuthToken,
+        body: JSON.stringify({ name: seg, parentId: currentParentId }),
+      });
+      const createData = await readJsonSafe<{ file?: DriveFile; error?: string }>(
+        createRes,
+        `Nie udało się utworzyć folderu „${seg}”.`
+      );
+      if (!createRes.ok || !createData.file?.id) {
+        throw new Error(createData.error || `Nie udało się utworzyć folderu „${seg}”.`);
+      }
+      currentParentId = createData.file.id;
+      ancestors.push({ id: currentParentId, name: createData.file.name || seg });
+    }
+
+    return { targetParentId: currentParentId, ancestors };
+  };
+
+  const ensureFolderPathOnAccount = async (
+    accountId: string,
+    segments: string[],
+    driveOAuthToken: string,
+    existingTargets?: SplitFolderMember[]
+  ): Promise<string> => {
+    const matchedExisting = (existingTargets || []).find(
+      (t) => t.accountId === accountId && t.folderId
+    );
+    if (matchedExisting?.folderId) {
+      return matchedExisting.folderId;
+    }
+
+    const { targetParentId } = await ensureFolderPathWithAncestors(
+      accountId,
+      segments,
+      driveOAuthToken
+    );
+    return targetParentId;
+  };
+
+  const ensureHiddenCollectionFolderOnAccount = async (
+    accountId: string,
+    collectionId: string,
+    driveOAuthToken: string
+  ): Promise<string> => {
+    const cacheKey = `${accountId}:${collectionId}`;
+    const cached = hiddenCollectionStorageFolderCacheRef.current.get(cacheKey);
+    if (cached) return cached;
+
+    const acc = accountsRef.current.find((a) => a.id === accountId);
+    const rootFolderId = extractFolderIdFromInput(acc?.folderId || '');
+    if (!rootFolderId) {
+      throw new Error(`Konto ${acc?.email || acc?.name || accountId} nie ma skonfigurowanego folderu.`);
+    }
+
+    let hiddenRootId = hiddenCollectionRootIdsRef.current.get(accountId) || '';
+    if (!hiddenRootId) {
+      const rootChildren = await listTargetFolderChildren(rootFolderId, driveOAuthToken);
+      const existingRoot = rootChildren.find(
+        (c) =>
+          isFolder(c.mimeType, c.shortcutDetails) &&
+          isHiddenCollectionStorageFolder(c.name)
+      );
+      if (existingRoot) {
+        hiddenRootId = getEffectiveDriveId(existingRoot);
+      } else {
+        const res = await authorizedFetch('/api/drive/folder', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          driveOAuthToken,
+          body: JSON.stringify({
+            name: HIDDEN_COLLECTION_STORAGE_FOLDER,
+            parentId: rootFolderId,
+          }),
+        });
+        const data = await readJsonSafe<{ file?: DriveFile; error?: string }>(
+          res,
+          'Nie udało się utworzyć prywatnego folderu na udostępnienia z kodem.'
+        );
+        if (!res.ok || !data.file?.id) {
+          throw new Error(
+            data.error || 'Nie udało się utworzyć prywatnego folderu na udostępnienia z kodem.'
+          );
+        }
+        hiddenRootId = data.file.id;
+      }
+      hiddenCollectionRootIdsRef.current.set(accountId, hiddenRootId);
+      isolatedCollectionItemIdsRef.current.add(hiddenRootId);
+    }
+
+    const collection = sharedCollectionsRef.current.find((c) => c.id === collectionId);
+    const colLabelBase = (collection?.name || 'Udostepnienie').replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 64);
+    const colSubfolderName = collection?.code
+      ? `${colLabelBase} [${collection.code}]`
+      : `Folder-${collectionId.slice(0, 12)}`;
+
+    const hiddenChildren = await listTargetFolderChildren(hiddenRootId, driveOAuthToken);
+    const matchedSub = hiddenChildren.find(
+      (c) =>
+        isFolder(c.mimeType, c.shortcutDetails) &&
+        ((collection?.code && (c.name || '').includes(`[${collection.code}]`)) ||
+          (c.name || '').trim().toLowerCase() === colSubfolderName.toLowerCase())
+    );
+    let colFolderId = matchedSub ? getEffectiveDriveId(matchedSub) : '';
+    if (!colFolderId) {
+      const res = await authorizedFetch('/api/drive/folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        driveOAuthToken,
+        body: JSON.stringify({
+          name: colSubfolderName,
+          parentId: hiddenRootId,
+        }),
+      });
+      const data = await readJsonSafe<{ file?: DriveFile; error?: string }>(
+        res,
+        `Nie udało się utworzyć folderu „${colSubfolderName}”.`
+      );
+      if (!res.ok || !data.file?.id) {
+        throw new Error(data.error || `Nie udało się utworzyć folderu „${colSubfolderName}”.`);
+      }
+      colFolderId = data.file.id;
+    }
+
+    hiddenCollectionStorageFolderCacheRef.current.set(cacheKey, colFolderId);
+    isolatedCollectionItemIdsRef.current.add(colFolderId);
+    return colFolderId;
+  };
+
   const handleUnifiedRequestUpload = (
     input: FileList | File[] | ExtractedUploadBatch,
-    directFolder?: { id: string; name: string; accountId: string }
+    directFolder?: {
+      id: string;
+      name: string;
+      accountId: string;
+      splitTargets?: SplitFolderMember[];
+    }
   ) => {
     const batch = normalizeToUploadBatch(input);
     if (batch.files.length === 0 && batch.emptyFolders.length === 0) {
@@ -2040,7 +2682,8 @@ function AuthenticatedApp() {
       return;
     }
 
-    if (directFolder?.id) {
+    const validAccounts = accounts.filter((a) => a.folderId.trim().length > 0);
+    if (directFolder?.id && validAccounts.length <= 1) {
       const acc = accounts.find((a) => a.id === directFolder.accountId);
       const accLabel = acc?.email || acc?.name || '';
       const label = accLabel ? `${accLabel} / ${directFolder.name}` : directFolder.name;
@@ -2050,41 +2693,339 @@ function AuthenticatedApp() {
 
     setFolderPrepareState(null);
     const activeCrumb = unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1];
+    const pathCtx = computePathContext(directFolder);
+
+    const targetFolderInfo = directFolder?.id
+      ? {
+          folderId: directFolder.id,
+          folderName: directFolder.name,
+          accountId: directFolder.accountId,
+          accountName:
+            accounts.find((a) => a.id === directFolder.accountId)?.email ||
+            accounts.find((a) => a.id === directFolder.accountId)?.name ||
+            'Dysk',
+          splitTargets: resolveTargetsForFolder(
+            directFolder.id,
+            directFolder.accountId,
+            undefined,
+            directFolder.splitTargets
+          ),
+        }
+      : activeCrumb
+      ? {
+          folderId: activeCrumb.id,
+          folderName: activeCrumb.name,
+          accountId: activeCrumb.accountId,
+          accountName: activeCrumb.accountName,
+          splitTargets: resolveTargetsForFolder(
+            activeCrumb.id,
+            activeCrumb.accountId,
+            activeCrumb.accountName,
+            activeCrumb.extraTargets
+          ),
+        }
+      : null;
+
     setPendingUpload({
       batch,
       files: batch.files.map((e) => e.file),
-      currentFolderTarget: activeCrumb
-        ? {
-            folderId: activeCrumb.id,
-            folderName: activeCrumb.name,
-            accountId: activeCrumb.accountId,
-            accountName: activeCrumb.accountName,
-          }
-        : null,
+      currentFolderTarget: targetFolderInfo,
+      folderPathSegments: pathCtx.segments,
+      folderPathLabel: pathCtx.pathLabel,
       defaultAccountId:
-        unifiedAccountFilter !== 'all' ? unifiedAccountFilter : activeCrumb?.accountId,
+        unifiedAccountFilter !== 'all'
+          ? unifiedAccountFilter
+          : directFolder?.accountId || activeCrumb?.accountId,
     });
   };
 
-  const handleConfirmUploadTarget = (
-    targetFolderId: string,
-    targetLabel: string,
-    accountId: string
+  const executeSplitAssignments = async (
+    assignments: SplitUploadAssignment[],
+    opts: {
+      currentFolderTarget?: {
+        folderId: string;
+        folderName: string;
+        accountId: string;
+        accountName: string;
+        splitTargets?: SplitFolderMember[];
+      } | null;
+      folderPathSegments?: string[];
+      folderPathLabel?: string;
+      linkWithCurrentPath: boolean;
+      targetCollectionId?: string;
+    }
   ) => {
+    if (assignments.length === 0) return;
+
+    // 1. Ensure OAuth tokens exist for every assigned account before starting split
+    for (const assignment of assignments) {
+      const info = resolveAccountInfo(assignment.accountId);
+      if (!info.token) {
+        setOAuthConnectError(null);
+        setPendingOAuthAction({
+          accountId: info.account?.id || assignment.accountId,
+          accountName: info.accountName,
+          accountEmail: info.accountEmail,
+          actionSummary: `Wysyłanie Split (${getUploadBatchSummaryLabel(
+            assignment.batch
+          )}) na konto: ${info.accountEmail || info.accountName}`,
+          retry: () => {
+            void executeSplitAssignments(assignments, opts);
+          },
+        });
+        return;
+      }
+    }
+
+    const totalFilesCount = assignments.reduce((s, a) => s + a.batch.files.length, 0);
+    setFolderPrepareState({
+      active: true,
+      label: `Split (${totalFilesCount} plików)`,
+      message: `Przygotowanie folderów na ${assignments.length} kontach...`,
+    });
+
+    try {
+      const segments = opts.folderPathSegments || [];
+      const existingSplitTargets = opts.currentFolderTarget
+        ? resolveTargetsForFolder(
+            opts.currentFolderTarget.folderId,
+            opts.currentFolderTarget.accountId,
+            opts.currentFolderTarget.accountName,
+            opts.currentFolderTarget.splitTargets
+          )
+        : [];
+
+      const resolvedPlans: Array<{
+        accountId: string;
+        token: string;
+        label: string;
+        targetFolderId: string;
+        batch: ExtractedUploadBatch;
+      }> = [];
+
+      for (const assignment of assignments) {
+        const info = resolveAccountInfo(assignment.accountId);
+        const token = info.token;
+        if (!token || !info.account) {
+          throw new Error(`Brak autoryzacji dla konta ${info.accountEmail || info.accountName}.`);
+        }
+
+        let targetFolderId = extractFolderIdFromInput(info.account.folderId);
+        if (opts.targetCollectionId) {
+          targetFolderId = await ensureHiddenCollectionFolderOnAccount(
+            assignment.accountId,
+            opts.targetCollectionId,
+            token
+          );
+        } else if (opts.currentFolderTarget && opts.linkWithCurrentPath) {
+          if (
+            opts.currentFolderTarget.accountId === assignment.accountId &&
+            opts.currentFolderTarget.folderId
+          ) {
+            targetFolderId = opts.currentFolderTarget.folderId;
+          } else {
+            targetFolderId = await ensureFolderPathOnAccount(
+              assignment.accountId,
+              segments,
+              token,
+              existingSplitTargets
+            );
+          }
+        }
+
+        const accLabel = info.accountEmail || info.accountName;
+        const label =
+          opts.currentFolderTarget && opts.linkWithCurrentPath
+            ? `${accLabel} / ${opts.currentFolderTarget.folderName}`
+            : accLabel;
+
+        resolvedPlans.push({
+          accountId: assignment.accountId,
+          token,
+          label,
+          targetFolderId,
+          batch: assignment.batch,
+        });
+      }
+
+      // Link current folder across all accounts right away when splitting inside a folder
+      if (!opts.targetCollectionId && opts.currentFolderTarget && opts.linkWithCurrentPath) {
+        const membersToLink: SplitFolderMember[] = [
+          ...existingSplitTargets,
+          ...resolvedPlans.map((p) => {
+            const acc = accountsRef.current.find((a) => a.id === p.accountId);
+            return {
+              accountId: p.accountId,
+              folderId: p.targetFolderId,
+              accountName: acc?.name,
+              accountEmail: acc?.email,
+            };
+          }),
+        ];
+        await linkSplitFolderTargets(
+          opts.currentFolderTarget.folderName,
+          opts.folderPathLabel,
+          membersToLink
+        );
+      }
+
+      setFolderPrepareState(null);
+
+      // Shared map for linking newly uploaded subfolders (e.g. dropped "Wesele" across 2 accounts)
+      const sharedRelFolders = new Map<string, SplitFolderMember[]>();
+
+      for (const plan of resolvedPlans) {
+        const acc = accountsRef.current.find((a) => a.id === plan.accountId);
+        uploadBatchDirectly(
+          plan.batch,
+          plan.targetFolderId,
+          plan.label,
+          plan.accountId,
+          plan.token,
+          {
+            onUploadedRootItems: opts.targetCollectionId
+              ? (created) => {
+                  void appendItemsToSharedCollection(opts.targetCollectionId!, created, {
+                    isolated: true,
+                  });
+                }
+              : undefined,
+            onFolderIdMapReady:
+              !opts.targetCollectionId && opts.linkWithCurrentPath
+                ? (folderMap) => {
+                    for (const [relPath, createdId] of folderMap.entries()) {
+                      if (!relPath || !createdId) continue;
+                      const list = sharedRelFolders.get(relPath) || [];
+                      list.push({
+                        accountId: plan.accountId,
+                        folderId: createdId,
+                        accountName: acc?.name,
+                        accountEmail: acc?.email,
+                      });
+                      sharedRelFolders.set(relPath, list);
+                      if (list.length >= 2) {
+                        const folderName = relPath.split('/').pop() || relPath;
+                        const fullPath = opts.folderPathLabel
+                          ? `${opts.folderPathLabel} / ${relPath}`
+                          : relPath;
+                        void linkSplitFolderTargets(folderName, fullPath, list);
+                      }
+                    }
+                  }
+                : undefined,
+          }
+        );
+      }
+    } catch (err) {
+      setFolderPrepareState(null);
+      addToast({
+        type: 'error',
+        title: 'Błąd podziału wysyłania (Split)',
+        description: err instanceof Error ? err.message : 'Nie udało się przygotować folderów.',
+      });
+    }
+  };
+
+  const handleConfirmUploadTarget = (decision: UploadTargetDecision) => {
     if (!pendingUpload) return;
-    const { batch, targetCollectionId } = pendingUpload;
+    const {
+      batch,
+      currentFolderTarget,
+      folderPathSegments,
+      folderPathLabel,
+      targetCollectionId,
+    } = pendingUpload;
     setPendingUpload(null);
 
+    if (decision.mode === 'split') {
+      void executeSplitAssignments(decision.assignments, {
+        currentFolderTarget,
+        folderPathSegments,
+        folderPathLabel,
+        linkWithCurrentPath: decision.linkWithCurrentPath,
+        targetCollectionId,
+      });
+      return;
+    }
+
+    const { accountId, targetFolderId, targetLabel, useDirectCurrentFolder, linkWithCurrentPath } =
+      decision;
     const accInfo = resolveAccountInfo(accountId);
-    if (accInfo.token) {
+
+    const runSingleUpload = async (token: string) => {
+      let effectiveTargetId = targetFolderId;
+      if (targetCollectionId) {
+        try {
+          setFolderPrepareState({
+            active: true,
+            label: getUploadBatchSummaryLabel(batch),
+            message: 'Przygotowanie wydzielonego folderu dla udostępnienia z kodem...',
+          });
+          effectiveTargetId = await ensureHiddenCollectionFolderOnAccount(
+            accountId,
+            targetCollectionId,
+            token
+          );
+        } catch (err) {
+          setFolderPrepareState(null);
+          addToast({
+            type: 'error',
+            title: 'Nie udało się przygotować miejsca na udostępnienie',
+            description: err instanceof Error ? err.message : 'Błąd Google Drive.',
+          });
+          return;
+        }
+      } else if (!useDirectCurrentFolder && linkWithCurrentPath && currentFolderTarget) {
+        try {
+          setFolderPrepareState({
+            active: true,
+            label: currentFolderTarget.folderName,
+            message: 'Tworzenie pasującej ścieżki folderu...',
+          });
+          const existingTargets = resolveTargetsForFolder(
+            currentFolderTarget.folderId,
+            currentFolderTarget.accountId,
+            currentFolderTarget.accountName,
+            currentFolderTarget.splitTargets
+          );
+          effectiveTargetId = await ensureFolderPathOnAccount(
+            accountId,
+            folderPathSegments || [currentFolderTarget.folderName],
+            token,
+            existingTargets
+          );
+          await linkSplitFolderTargets(currentFolderTarget.folderName, folderPathLabel, [
+            ...existingTargets,
+            {
+              accountId,
+              folderId: effectiveTargetId,
+              accountName: accInfo.accountName,
+              accountEmail: accInfo.accountEmail,
+            },
+          ]);
+        } catch (err) {
+          setFolderPrepareState(null);
+          addToast({
+            type: 'error',
+            title: 'Nie udało się połączyć ścieżki folderu',
+            description: err instanceof Error ? err.message : 'Błąd Google Drive.',
+          });
+          return;
+        }
+      }
+
       void prepareUploadAndCheckConflicts(
         batch,
-        targetFolderId,
+        effectiveTargetId,
         targetLabel,
         accountId,
-        accInfo.token,
+        token,
         targetCollectionId
       );
+    };
+
+    if (accInfo.token) {
+      void runSingleUpload(accInfo.token);
       return;
     }
 
@@ -2096,14 +3037,7 @@ function AuthenticatedApp() {
       accountEmail: accInfo.accountEmail,
       actionSummary: `Wysyłanie (${getUploadBatchSummaryLabel(batch)}) do: ${targetLabel}`,
       retry: (newToken) => {
-        void prepareUploadAndCheckConflicts(
-          batch,
-          targetFolderId,
-          targetLabel,
-          accountId,
-          newToken,
-          targetCollectionId
-        );
+        void runSingleUpload(newToken);
       },
     });
   };
@@ -2115,12 +3049,26 @@ function AuthenticatedApp() {
       targetAccountId: string;
       targetLabel: string;
       mode: 'copy' | 'move';
+      preservePath?: boolean;
       explicitTokenOverride?: string;
     }
   ) => {
     const activeCrumb = unifiedBreadcrumbsRef.current[unifiedBreadcrumbsRef.current.length - 1];
     const items = itemsToTransfer.filter((item) => {
-      if (!item.id || item.id === opts.targetFolderId) return false;
+      if (!item.id) return false;
+      const effId = getEffectiveDriveId(item);
+      if (opts.preservePath) {
+        if (isConfiguredAccountRootId(effId)) return false;
+        if (
+          opts.mode === 'move' &&
+          item.sourceAccountId === opts.targetAccountId &&
+          (!item.splitTargets || item.splitTargets.length <= 1)
+        ) {
+          return false;
+        }
+        return true;
+      }
+      if (item.id === opts.targetFolderId || effId === opts.targetFolderId) return false;
       if (opts.mode === 'move' && item.parents?.includes(opts.targetFolderId)) return false;
       return true;
     });
@@ -2128,7 +3076,9 @@ function AuthenticatedApp() {
     if (items.length === 0) {
       addToast({
         type: 'info',
-        title: 'Elementy znajdują się już w wybranym folderze',
+        title: opts.preservePath
+          ? 'Elementy znajdują się już na wybranym koncie'
+          : 'Elementy znajdują się już w wybranym folderze',
       });
       return;
     }
@@ -2168,14 +3118,156 @@ function AuthenticatedApp() {
         targetLabel: opts.targetLabel,
         progress: items.length === 1 ? -1 : 0,
         status: 'active',
-        message:
-          items.length === 1
-            ? opts.mode === 'move'
-              ? `Przenoszenie do: ${opts.targetLabel}...`
-              : `Kopiowanie do: ${opts.targetLabel}...`
-            : `${opts.mode === 'move' ? 'Przenoszenie' : 'Kopiowanie'}: 0 / ${items.length}...`,
+        message: opts.preservePath
+          ? 'Przygotowywanie ścieżki na koncie docelowym...'
+          : items.length === 1
+          ? opts.mode === 'move'
+            ? `Przenoszenie do: ${opts.targetLabel}...`
+            : `Kopiowanie do: ${opts.targetLabel}...`
+          : `${opts.mode === 'move' ? 'Przenoszenie' : 'Kopiowanie'}: 0 / ${items.length}...`,
       },
     ]);
+
+    const resolvedParentPromiseCache = new Map<string, Promise<string>>();
+
+    const linkAncestorsForPreservedPath = async (
+      segments: string[],
+      sourceAncestors: Array<{ id: string; name: string }>,
+      targetAncestors: Array<{ id: string; name: string }>,
+      sourceAccountId: string
+    ) => {
+      if (
+        segments.length === 0 ||
+        !sourceAccountId ||
+        sourceAccountId === opts.targetAccountId ||
+        sourceAncestors.length !== segments.length ||
+        targetAncestors.length !== segments.length
+      ) {
+        return;
+      }
+      const sourceAcc = accountsRef.current.find((a) => a.id === sourceAccountId);
+      let runningPath = '';
+      for (let i = 0; i < segments.length; i += 1) {
+        const segName = segments[i];
+        runningPath = runningPath ? `${runningPath}/${segName}` : `/${segName}`;
+        const srcAnc = sourceAncestors[i];
+        const dstAnc = targetAncestors[i];
+        if (srcAnc?.id && dstAnc?.id && srcAnc.id !== dstAnc.id) {
+          await linkSplitFolderTargets(segName, runningPath, [
+            {
+              accountId: sourceAccountId,
+              folderId: srcAnc.id,
+              accountName: sourceAcc?.name,
+              accountEmail: sourceAcc?.email,
+            },
+            {
+              accountId: opts.targetAccountId,
+              folderId: dstAnc.id,
+              accountName: targetAccInfo.account?.name,
+              accountEmail: targetAccInfo.accountEmail,
+            },
+          ]);
+        }
+      }
+    };
+
+    const resolveTargetParentForItem = (
+      item: DriveFile,
+      sourceAccountId: string,
+      sourceParentId: string
+    ): Promise<string> => {
+      if (!opts.preservePath || !opts.targetAccountId) {
+        return Promise.resolve(opts.targetFolderId);
+      }
+
+      const itemIsFolder = isFolder(item.mimeType, item.shortcutDetails);
+
+      if (!itemIsFolder) {
+        if (!sourceParentId || isConfiguredAccountRootId(sourceParentId)) {
+          return Promise.resolve(opts.targetFolderId);
+        }
+
+        // Fast path: if file sits inside active breadcrumb and already has a linked target on targetAccountId
+        if (
+          activeCrumb &&
+          (activeCrumb.id === sourceParentId ||
+            activeCrumb.extraTargets?.some((t) => t.folderId === sourceParentId))
+        ) {
+          const matchedTarget = activeCrumb.extraTargets?.find(
+            (t) => t.accountId === opts.targetAccountId
+          )?.folderId;
+          if (matchedTarget) {
+            return Promise.resolve(matchedTarget);
+          }
+        }
+
+        const cacheKey = `file:${sourceAccountId}:${sourceParentId}`;
+        const existingPromise = resolvedParentPromiseCache.get(cacheKey);
+        if (existingPromise) return existingPromise;
+
+        const promise = (async () => {
+          const parentMeta = await resolveFolderPathDetails({
+            id: sourceParentId,
+            name: activeCrumb?.name || 'Folder',
+            mimeType: FOLDER_MIME,
+            sourceAccountId,
+          });
+          const fullSegments = [
+            ...parentMeta.parentSegments,
+            ...(parentMeta.folderName ? [parentMeta.folderName] : []),
+          ];
+          const fullSourceAncestors = [
+            ...parentMeta.ancestors,
+            ...(parentMeta.folderName ? [{ id: sourceParentId, name: parentMeta.folderName }] : []),
+          ];
+          if (fullSegments.length === 0) {
+            return opts.targetFolderId;
+          }
+          const ensured = await ensureFolderPathWithAncestors(
+            opts.targetAccountId,
+            fullSegments,
+            targetToken
+          );
+          await linkAncestorsForPreservedPath(
+            fullSegments,
+            fullSourceAncestors,
+            ensured.ancestors,
+            sourceAccountId
+          );
+          return ensured.targetParentId;
+        })();
+
+        resolvedParentPromiseCache.set(cacheKey, promise);
+        return promise;
+      }
+
+      const effFolderId = getEffectiveDriveId(item);
+      const cacheKey = `folder:${sourceAccountId}:${sourceParentId || effFolderId}`;
+      const existingPromise = resolvedParentPromiseCache.get(cacheKey);
+      if (existingPromise) return existingPromise;
+
+      const promise = (async () => {
+        const details = await resolveFolderPathDetails(item);
+        if (details.parentSegments.length === 0) {
+          return opts.targetFolderId;
+        }
+        const ensured = await ensureFolderPathWithAncestors(
+          opts.targetAccountId,
+          details.parentSegments,
+          targetToken
+        );
+        await linkAncestorsForPreservedPath(
+          details.parentSegments,
+          details.ancestors,
+          ensured.ancestors,
+          sourceAccountId
+        );
+        return ensured.targetParentId;
+      })();
+
+      resolvedParentPromiseCache.set(cacheKey, promise);
+      return promise;
+    };
 
     let completed = 0;
     let succeeded = 0;
@@ -2183,70 +3275,199 @@ function AuthenticatedApp() {
     let copyOnlyPermissionDenied = 0;
     let lastError = '';
     let oauthTriggered = false;
+    const touchedTargetFolderIds = new Set<string>([opts.targetFolderId]);
 
     const runSingleTransfer = async (item: DriveFile) => {
       if (oauthTriggered) return;
-      const sourceAccountId = item.sourceAccountId || activeCrumb?.accountId || '';
-      const sourceAccInfo = resolveAccountInfo(sourceAccountId);
-      const sourceToken = sourceAccInfo.explicitToken || sourceAccInfo.token || '';
-      const sourceParentId =
-        activeCrumb?.id ||
-        item.parents?.[0] ||
-        sourceAccInfo.account?.folderId ||
-        '';
-      const sameAccount =
-        Boolean(
-          sourceAccountId && opts.targetAccountId && sourceAccountId === opts.targetAccountId
-        ) || Boolean(sourceToken && targetToken && sourceToken === targetToken);
+      const itemIsFolder = isFolder(item.mimeType, item.shortcutDetails);
+      const effId = getEffectiveDriveId(item);
+      const defaultSourceAccountId = item.sourceAccountId || activeCrumb?.accountId || '';
 
       try {
-        const res = await authorizedFetch('/api/drive/transfer', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          driveOAuthToken: targetToken,
-          body: JSON.stringify({
-            fileId: item.id,
-            sourceParentId,
-            targetParentId: opts.targetFolderId,
-            mode: opts.mode,
-            sourceOAuthToken: sourceToken || undefined,
-            sameAccount,
-          }),
-        });
-
-        const data = await readJsonSafe<{
-          file?: DriveFile;
-          moveStatus?: 'copied' | 'trashed' | 'unlinked' | 'copy_only_permission_denied';
-          error?: string;
-          code?: string;
-        }>(res, 'Transfer nie powiódł się.');
-
-        if (!res.ok) {
-          if (data.code === 'DRIVE_OAUTH_REQUIRED' && !oauthTriggered) {
-            oauthTriggered = true;
-            setTransfers((prev) => prev.filter((t) => t.id !== batchId));
-            setOAuthConnectError(null);
-            setPendingOAuthAction({
-              accountId: targetAccInfo.account?.id || opts.targetAccountId || '',
-              accountName: targetAccInfo.account?.name || opts.targetLabel,
-              accountEmail: targetAccInfo.accountEmail,
-              actionSummary: `Połącz konto Google, aby zapisać w: ${opts.targetLabel}`,
-              retry: (newToken) => {
-                void executeBatchTransfer(itemsToTransfer, {
-                  ...opts,
-                  explicitTokenOverride: newToken,
-                });
-              },
+        // If moving a split folder via "Przenieś na konto", consolidate every non-target split member
+        const memberUnits: Array<{
+          fileId: string;
+          sourceAccountId: string;
+          sourceParentId: string;
+        }> = [];
+        if (
+          opts.preservePath &&
+          opts.mode === 'move' &&
+          itemIsFolder &&
+          item.splitTargets &&
+          item.splitTargets.length > 0
+        ) {
+          const seenMemberIds = new Set<string>();
+          for (const m of item.splitTargets) {
+            if (!m.folderId || m.accountId === opts.targetAccountId || seenMemberIds.has(m.folderId)) {
+              continue;
+            }
+            seenMemberIds.add(m.folderId);
+            const matchedParent = activeCrumb?.extraTargets?.find(
+              (t) => t.accountId === m.accountId
+            )?.folderId;
+            memberUnits.push({
+              fileId: m.folderId,
+              sourceAccountId: m.accountId,
+              sourceParentId:
+                item.parents?.[0] ||
+                matchedParent ||
+                activeCrumb?.id ||
+                resolveAccountInfo(m.accountId).account?.folderId ||
+                '',
             });
-            return;
           }
-          throw new Error(data.error || 'Transfer nie powiódł się.');
+        }
+        if (memberUnits.length === 0) {
+          const matchedSplitParent = activeCrumb?.extraTargets?.find(
+            (t) => t.accountId === defaultSourceAccountId
+          )?.folderId;
+          const fallbackParentId =
+            item.parents?.[0] ||
+            matchedSplitParent ||
+            activeCrumb?.id ||
+            resolveAccountInfo(defaultSourceAccountId).account?.folderId ||
+            '';
+          memberUnits.push({
+            fileId: effId,
+            sourceAccountId: defaultSourceAccountId,
+            sourceParentId: fallbackParentId,
+          });
+        }
+
+        const primaryUnit = memberUnits[0];
+        const effectiveTargetParentId = await resolveTargetParentForItem(
+          item,
+          primaryUnit.sourceAccountId,
+          primaryUnit.sourceParentId
+        );
+        touchedTargetFolderIds.add(effectiveTargetParentId);
+
+        if (items.length === 1) {
+          setTransfers((prev) =>
+            prev.map((t) =>
+              t.id === batchId
+                ? {
+                    ...t,
+                    message:
+                      opts.mode === 'move'
+                        ? `Przenoszenie do: ${opts.targetLabel}...`
+                        : `Kopiowanie do: ${opts.targetLabel}...`,
+                  }
+                : t
+            )
+          );
+        }
+
+        let lastCreatedFolder: DriveFile | null = null;
+        const movedFolderIds: string[] = [];
+
+        for (const unit of memberUnits) {
+          if (oauthTriggered) return;
+          const sourceAccInfo = resolveAccountInfo(unit.sourceAccountId);
+          const sourceToken = sourceAccInfo.explicitToken || sourceAccInfo.token || '';
+          const sameAccount =
+            Boolean(
+              unit.sourceAccountId &&
+                opts.targetAccountId &&
+                unit.sourceAccountId === opts.targetAccountId
+            ) || Boolean(sourceToken && targetToken && sourceToken === targetToken);
+
+          const res = await authorizedFetch('/api/drive/transfer', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            driveOAuthToken: targetToken,
+            body: JSON.stringify({
+              fileId: unit.fileId,
+              sourceParentId: unit.sourceParentId,
+              targetParentId: effectiveTargetParentId,
+              mode: opts.mode,
+              mergeExisting: Boolean(opts.preservePath && itemIsFolder),
+              sourceOAuthToken: sourceToken || undefined,
+              sameAccount,
+            }),
+          });
+
+          const data = await readJsonSafe<{
+            file?: DriveFile;
+            moveStatus?: 'copied' | 'deleted' | 'trashed' | 'unlinked' | 'copy_only_permission_denied';
+            error?: string;
+            code?: string;
+          }>(res, 'Transfer nie powiódł się.');
+
+          if (!res.ok) {
+            if (data.code === 'DRIVE_OAUTH_REQUIRED' && !oauthTriggered) {
+              oauthTriggered = true;
+              setTransfers((prev) => prev.filter((t) => t.id !== batchId));
+              setOAuthConnectError(null);
+              setPendingOAuthAction({
+                accountId: targetAccInfo.account?.id || opts.targetAccountId || '',
+                accountName: targetAccInfo.account?.name || opts.targetLabel,
+                accountEmail: targetAccInfo.accountEmail,
+                actionSummary: `Połącz konto Google, aby zapisać w: ${opts.targetLabel}`,
+                retry: (newToken) => {
+                  void executeBatchTransfer(itemsToTransfer, {
+                    ...opts,
+                    explicitTokenOverride: newToken,
+                  });
+                },
+              });
+              return;
+            }
+            throw new Error(data.error || 'Transfer nie powiódł się.');
+          }
+
+          if (data.file) lastCreatedFolder = data.file;
+          if (opts.mode === 'move' && data.moveStatus === 'copy_only_permission_denied') {
+            copyOnlyPermissionDenied += 1;
+          } else if (opts.mode === 'move' && itemIsFolder) {
+            movedFolderIds.push(unit.fileId);
+          }
+        }
+
+        // Keep splitFolders & savedFolders synchronized if a folder moved accounts
+        if (opts.preservePath && opts.mode === 'move' && itemIsFolder && authUserUid && movedFolderIds.length > 0) {
+          const movedSet = new Set(movedFolderIds);
+          for (const grp of splitFoldersRef.current) {
+            if (!grp.members.some((m) => movedSet.has(m.folderId))) continue;
+            const remaining = grp.members.filter((m) => !movedSet.has(m.folderId));
+            if (lastCreatedFolder?.id && !remaining.some((m) => m.folderId === lastCreatedFolder!.id)) {
+              remaining.push({
+                accountId: opts.targetAccountId,
+                folderId: lastCreatedFolder.id,
+                accountName: targetAccInfo.account?.name,
+                accountEmail: targetAccInfo.accountEmail,
+              });
+            }
+            if (remaining.length < 2) {
+              setSplitFolders((prev) => prev.filter((g) => g.id !== grp.id));
+              void removeSplitFolderGroupFromRtdb(authUserUid, grp.id, rtdbUrl).catch(() => {});
+            } else {
+              const updatedGrp = { ...grp, members: remaining, updatedAt: Date.now() };
+              setSplitFolders((prev) => prev.map((g) => (g.id === grp.id ? updatedGrp : g)));
+              void upsertSplitFolderGroupInRtdb(authUserUid, updatedGrp, rtdbUrl).catch(() => {});
+            }
+          }
+
+          if (lastCreatedFolder?.id) {
+            const oldSaved = savedFoldersRef.current.find(
+              (f) => f.id === effId || movedFolderIds.includes(f.id)
+            );
+            if (oldSaved) {
+              void removeFolderFromRtdb(authUserUid, oldSaved.id, rtdbUrl).catch(() => {});
+              void calculateAndSaveFolderToRtdb(
+                lastCreatedFolder.id,
+                lastCreatedFolder.name || item.name,
+                effectiveTargetParentId,
+                oldSaved.pathLabel || `/${item.name}`,
+                opts.targetAccountId,
+                true
+              );
+            }
+          }
         }
 
         succeeded += 1;
-        if (opts.mode === 'move' && data.moveStatus === 'copy_only_permission_denied') {
-          copyOnlyPermissionDenied += 1;
-        }
       } catch (err) {
         failed += 1;
         lastError =
@@ -2316,7 +3537,7 @@ function AuthenticatedApp() {
       } else {
         addToast({
           type: 'success',
-          title: `${opts.mode === 'move' ? 'Przeniesiono' : 'Skopiowano'} do: ${opts.targetLabel}`,
+          title: `${opts.mode === 'move' ? 'Przeniesiono' : 'Skopiowano'} na konto: ${opts.targetLabel}`,
           description:
             items.length === 1 ? items[0].name : `Przetworzono ${succeeded} elementów`,
         });
@@ -2331,7 +3552,9 @@ function AuthenticatedApp() {
 
     void fetchUnifiedFiles();
     void refreshAccountsStorage();
-    void refreshSavedFolderStatsQuietly(opts.targetFolderId);
+    for (const folderId of touchedTargetFolderIds) {
+      void refreshSavedFolderStatsQuietly(folderId);
+    }
     if (opts.mode === 'move' && activeCrumb?.id) {
       void refreshSavedFolderStatsQuietly(activeCrumb.id);
     }
@@ -2356,6 +3579,7 @@ function AuthenticatedApp() {
       targetAccountId: targetAcc.id,
       targetLabel: targetAcc.email || targetAcc.name,
       mode,
+      preservePath: true,
     });
   };
 
@@ -2374,13 +3598,407 @@ function AuthenticatedApp() {
     });
   };
 
+  const resolveFolderPathDetails = useCallback(async (folderFile: DriveFile) => {
+    const effId = getEffectiveDriveId(folderFile);
+    const activeCrumb = unifiedBreadcrumbsRef.current[unifiedBreadcrumbsRef.current.length - 1];
+    const sourceAccId =
+      folderFile.sourceAccountId ||
+      folderFile.splitTargets?.[0]?.accountId ||
+      activeCrumb?.accountId ||
+      '';
+    const accInfo = resolveAccountInfo(sourceAccId);
+    const allRootIds = Array.from(
+      new Set(
+        accountsRef.current.flatMap((a) => [
+          extractFolderIdFromInput(a.folderId),
+          ...(a.additionalFolders || []).map((lf) => extractFolderIdFromInput(lf.folderId)),
+        ])
+      )
+    ).filter(Boolean);
+
+    // Fallback path computed from breadcrumbs if folder sits in current breadcrumb
+    const crumbs = unifiedBreadcrumbsRef.current;
+    const fallbackSegments: string[] = [];
+    const fallbackAncestors: Array<{ id: string; name: string }> = [];
+    if (
+      crumbs.length > 0 &&
+      (!folderFile.parents?.length ||
+        crumbs[crumbs.length - 1]?.id === folderFile.parents?.[0] ||
+        crumbs[crumbs.length - 1]?.extraTargets?.some((t) =>
+          folderFile.parents?.includes(t.folderId)
+        ))
+    ) {
+      crumbs.forEach((c, idx) => {
+        if (idx === 0 && isConfiguredAccountRootId(c.id)) return;
+        fallbackSegments.push(c.name);
+        fallbackAncestors.push({ id: c.id, name: c.name });
+      });
+    }
+
+    try {
+      const qs = allRootIds.length > 0 ? `?rootIds=${encodeURIComponent(allRootIds.join(','))}` : '';
+      const res = await authorizedFetch(`/api/drive/folder-path/${encodeURIComponent(effId)}${qs}`, {
+        driveOAuthToken: accInfo.token,
+      });
+      if (res.ok) {
+        const data = await readJsonSafe<{
+          folderName?: string;
+          parentSegments?: string[];
+          ancestors?: Array<{ id: string; name: string }>;
+          displayPath?: string;
+        }>(res, 'Nie udało się odczytać ścieżki.');
+        if (Array.isArray(data.parentSegments)) {
+          const resolvedName = data.folderName || folderFile.name;
+          return {
+            folderName: resolvedName,
+            parentSegments: data.parentSegments,
+            ancestors: Array.isArray(data.ancestors) ? data.ancestors : [],
+            displayPath:
+              data.displayPath ||
+              `/${[...data.parentSegments, resolvedName].filter(Boolean).join('/')}`,
+          };
+        }
+      }
+    } catch {
+      // Fall back cleanly to breadcrumb path
+    }
+
+    return {
+      folderName: folderFile.name,
+      parentSegments: fallbackSegments,
+      ancestors: fallbackAncestors,
+      displayPath: `/${[...fallbackSegments, folderFile.name].filter(Boolean).join('/')}`,
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!infoTarget || !isFolder(infoTarget.mimeType, infoTarget.shortcutDetails)) {
+      setInfoFolderPathState(null);
+      setInfoTransferBusy(false);
+      setInfoTransferError(null);
+      return;
+    }
+
+    const effId = getEffectiveDriveId(infoTarget);
+    setInfoTransferBusy(false);
+    setInfoTransferError(null);
+    if (isConfiguredAccountRootId(effId) || isolatedCollectionItemIdsRef.current.has(effId)) {
+      setInfoFolderPathState(null);
+      return;
+    }
+
+    let cancelled = false;
+    setInfoFolderPathState({
+      folderId: effId,
+      loading: true,
+      parentSegments: [],
+      ancestors: [],
+      displayPath: `/${infoTarget.name}`,
+    });
+
+    void resolveFolderPathDetails(infoTarget).then((details) => {
+      if (cancelled) return;
+      setInfoFolderPathState({
+        folderId: effId,
+        loading: false,
+        parentSegments: details.parentSegments,
+        ancestors: details.ancestors,
+        displayPath: details.displayPath,
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [infoTarget, resolveFolderPathDetails]);
+
+  const handleChangeFolderAccount = async (
+    folderFile: DriveFile,
+    targetAccountId: string,
+    opts: { permanentDeleteSource: boolean },
+    explicitTokenOverride?: string
+  ) => {
+    const targetAcc = accountsRef.current.find((a) => a.id === targetAccountId);
+    if (!targetAcc?.folderId) {
+      setInfoTransferError('Wybrane konto nie ma skonfigurowanego folderu głównego.');
+      return;
+    }
+
+    const targetAccInfo = resolveAccountInfo(targetAccountId);
+    const targetToken = explicitTokenOverride || targetAccInfo.token;
+    if (!targetToken) {
+      setOAuthConnectError(null);
+      setPendingOAuthAction({
+        accountId: targetAcc.id,
+        accountName: targetAcc.name,
+        accountEmail: targetAcc.email,
+        actionSummary: `Przeniesienie folderu „${folderFile.name}” na konto: ${
+          targetAcc.email || targetAcc.name
+        }`,
+        retry: (newToken) => {
+          void handleChangeFolderAccount(folderFile, targetAccountId, opts, newToken);
+        },
+      });
+      return;
+    }
+
+    const effId = getEffectiveDriveId(folderFile);
+    const activeCrumb = unifiedBreadcrumbsRef.current[unifiedBreadcrumbsRef.current.length - 1];
+    const sourceMembersRaw: Array<{ accountId: string; folderId: string }> = [];
+    const seenMemberIds = new Set<string>();
+    const pushSourceMember = (accId: string, fId: string) => {
+      if (!fId || seenMemberIds.has(fId)) return;
+      if (accId === targetAccountId) return;
+      seenMemberIds.add(fId);
+      sourceMembersRaw.push({ accountId: accId, folderId: fId });
+    };
+
+    if (folderFile.splitTargets && folderFile.splitTargets.length > 0) {
+      for (const m of folderFile.splitTargets) {
+        pushSourceMember(m.accountId, m.folderId);
+      }
+    }
+    if (seenMemberIds.size === 0) {
+      pushSourceMember(
+        folderFile.sourceAccountId || activeCrumb?.accountId || '',
+        effId
+      );
+    }
+
+    if (sourceMembersRaw.length === 0) {
+      setInfoTransferError('Ten folder znajduje się już na wybranym koncie.');
+      return;
+    }
+
+    setInfoTransferBusy(true);
+    setInfoTransferError(null);
+    const migrationId = `mig-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const targetLabel = targetAcc.email?.trim() || targetAcc.name;
+    setTransfers((prev) => [
+      ...prev,
+      {
+        id: migrationId,
+        fileName: folderFile.name,
+        mode: 'move',
+        targetLabel,
+        progress: -1,
+        status: 'active',
+        message: `Przygotowywanie ścieżki na koncie ${targetLabel}...`,
+      },
+    ]);
+
+    try {
+      const pathDetails =
+        infoFolderPathState &&
+        infoFolderPathState.folderId === effId &&
+        !infoFolderPathState.loading
+          ? infoFolderPathState
+          : await resolveFolderPathDetails(folderFile);
+
+      const { targetParentId, ancestors: targetAncestors } =
+        await ensureFolderPathWithAncestors(
+          targetAccountId,
+          pathDetails.parentSegments,
+          targetToken
+        );
+
+      // Keep shared parent segments unified across accounts if source ancestors exist
+      const primarySourceAccId = sourceMembersRaw[0]?.accountId || '';
+      const primarySourceAcc = accountsRef.current.find((a) => a.id === primarySourceAccId);
+      if (
+        pathDetails.parentSegments.length > 0 &&
+        pathDetails.ancestors.length === pathDetails.parentSegments.length &&
+        targetAncestors.length === pathDetails.parentSegments.length &&
+        primarySourceAccId &&
+        primarySourceAccId !== targetAccountId
+      ) {
+        let runningPath = '';
+        for (let i = 0; i < pathDetails.parentSegments.length; i += 1) {
+          const segName = pathDetails.parentSegments[i];
+          runningPath = runningPath ? `${runningPath}/${segName}` : `/${segName}`;
+          const srcAnc = pathDetails.ancestors[i];
+          const dstAnc = targetAncestors[i];
+          if (srcAnc?.id && dstAnc?.id && srcAnc.id !== dstAnc.id) {
+            await linkSplitFolderTargets(segName, runningPath, [
+              {
+                accountId: primarySourceAccId,
+                folderId: srcAnc.id,
+                accountName: primarySourceAcc?.name,
+                accountEmail: primarySourceAcc?.email,
+              },
+              {
+                accountId: targetAccountId,
+                folderId: dstAnc.id,
+                accountName: targetAcc.name,
+                accountEmail: targetAcc.email,
+              },
+            ]);
+          }
+        }
+      }
+
+      setTransfers((prev) =>
+        prev.map((t) =>
+          t.id === migrationId
+            ? {
+                ...t,
+                message: `Przenoszenie zawartości (${pathDetails.displayPath})...`,
+              }
+            : t
+        )
+      );
+
+      let lastCreatedFolder: DriveFile | null = null;
+      let anyCopyOnlyFallback = false;
+      let anyDeletedPermanently = false;
+      const movedFolderIds: string[] = [];
+
+      for (let i = 0; i < sourceMembersRaw.length; i += 1) {
+        const member = sourceMembersRaw[i];
+        const sourceAccInfo = resolveAccountInfo(member.accountId);
+        const sourceToken = sourceAccInfo.explicitToken || sourceAccInfo.token || '';
+        const directParentId =
+          pathDetails.ancestors[pathDetails.ancestors.length - 1]?.id ||
+          folderFile.parents?.[0] ||
+          sourceAccInfo.account?.folderId ||
+          '';
+
+        const res = await authorizedFetch('/api/drive/transfer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          driveOAuthToken: targetToken,
+          body: JSON.stringify({
+            fileId: member.folderId,
+            sourceParentId: directParentId,
+            targetParentId,
+            mode: 'move',
+            mergeExisting: true,
+            permanentDeleteSource: opts.permanentDeleteSource,
+            sourceOAuthToken: sourceToken || undefined,
+            sameAccount: false,
+          }),
+        });
+
+        const data = await readJsonSafe<{
+          file?: DriveFile;
+          moveStatus?: 'copied' | 'deleted' | 'trashed' | 'unlinked' | 'copy_only_permission_denied';
+          error?: string;
+          code?: string;
+        }>(res, 'Nie udało się przenieść folderu na wybrane konto.');
+
+        if (!res.ok) {
+          if (data.code === 'DRIVE_OAUTH_REQUIRED') {
+            setTransfers((prev) => prev.filter((t) => t.id !== migrationId));
+            setInfoTransferBusy(false);
+            setOAuthConnectError(null);
+            setPendingOAuthAction({
+              accountId: targetAcc.id,
+              accountName: targetAcc.name,
+              accountEmail: targetAcc.email,
+              actionSummary: `Połącz konto Google, aby zapisać folder w: ${targetLabel}`,
+              retry: (newToken) => {
+                void handleChangeFolderAccount(folderFile, targetAccountId, opts, newToken);
+              },
+            });
+            return;
+          }
+          throw new Error(data.error || 'Nie udało się przenieść folderu na wybrane konto.');
+        }
+
+        if (data.file) lastCreatedFolder = data.file;
+        if (data.moveStatus === 'copy_only_permission_denied') {
+          anyCopyOnlyFallback = true;
+        } else {
+          movedFolderIds.push(member.folderId);
+          if (data.moveStatus === 'deleted') anyDeletedPermanently = true;
+        }
+      }
+
+      // Update / clean up splitFolders groups for the moved folder(s)
+      if (authUserUid && movedFolderIds.length > 0) {
+        const movedSet = new Set(movedFolderIds);
+        for (const grp of splitFoldersRef.current) {
+          if (!grp.members.some((m) => movedSet.has(m.folderId))) continue;
+          const remaining = grp.members.filter((m) => !movedSet.has(m.folderId));
+          if (lastCreatedFolder?.id && !remaining.some((m) => m.folderId === lastCreatedFolder!.id)) {
+            remaining.push({
+              accountId: targetAccountId,
+              folderId: lastCreatedFolder.id,
+              accountName: targetAcc.name,
+              accountEmail: targetAcc.email,
+            });
+          }
+          if (remaining.length < 2) {
+            setSplitFolders((prev) => prev.filter((g) => g.id !== grp.id));
+            void removeSplitFolderGroupFromRtdb(authUserUid, grp.id, rtdbUrl).catch(() => {});
+          } else {
+            const updatedGrp = { ...grp, members: remaining, updatedAt: Date.now() };
+            setSplitFolders((prev) => prev.map((g) => (g.id === grp.id ? updatedGrp : g)));
+            void upsertSplitFolderGroupInRtdb(authUserUid, updatedGrp, rtdbUrl).catch(() => {});
+          }
+        }
+      }
+
+      // Migrate savedFolder stats if the moved folder was starred/calculated
+      if (authUserUid && lastCreatedFolder?.id) {
+        const oldSaved = savedFoldersRef.current.find(
+          (f) => f.id === effId || movedFolderIds.includes(f.id)
+        );
+        if (oldSaved) {
+          void removeFolderFromRtdb(authUserUid, oldSaved.id, rtdbUrl).catch(() => {});
+          void calculateAndSaveFolderToRtdb(
+            lastCreatedFolder.id,
+            lastCreatedFolder.name || folderFile.name,
+            targetParentId,
+            pathDetails.displayPath,
+            targetAccountId,
+            true
+          );
+        }
+      }
+
+      setTransfers((prev) => prev.filter((t) => t.id !== migrationId));
+      setInfoTransferBusy(false);
+      setInfoTarget(null);
+
+      addToast({
+        type: anyCopyOnlyFallback ? 'info' : 'success',
+        title: anyCopyOnlyFallback
+          ? `Skopiowano folder na konto: ${targetLabel}`
+          : `Przeniesiono folder na konto: ${targetLabel}`,
+        description: anyCopyOnlyFallback
+          ? `Ścieżka ${pathDetails.displayPath} — oryginał pozostał na koncie źródłowym z powodu braku uprawnień do usunięcia.`
+          : anyDeletedPermanently
+          ? `Ścieżka ${pathDetails.displayPath} (źródło trwale usunięte)`
+          : `Ścieżka: ${pathDetails.displayPath}`,
+      });
+
+      void fetchUnifiedFiles();
+      void refreshAccountsStorage();
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Nie udało się zmienić konta przechowywania folderu.';
+      setTransfers((prev) =>
+        prev.map((t) => (t.id === migrationId ? { ...t, status: 'error', message: msg } : t))
+      );
+      setInfoTransferBusy(false);
+      setInfoTransferError(msg);
+    }
+  };
+
   const handleDuplicateItem = async (file: DriveFile, explicitTokenOverride?: string) => {
     const activeCrumb = unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1];
-    const targetAccountId = activeCrumb?.accountId || file.sourceAccountId || '';
+    const targetAccountId = file.sourceAccountId || activeCrumb?.accountId || '';
+    const matchedSplitParent = activeCrumb?.extraTargets?.find(
+      (t) => t.accountId === targetAccountId
+    )?.folderId;
     const parentId =
-      activeCrumb?.id ||
       file.parents?.[0] ||
-      accounts.find((a) => a.id === file.sourceAccountId)?.folderId ||
+      matchedSplitParent ||
+      activeCrumb?.id ||
+      accounts.find((a) => a.id === targetAccountId)?.folderId ||
       '';
     const accInfo = resolveAccountInfo(targetAccountId);
     const driveOAuthToken = explicitTokenOverride || accInfo.token;
@@ -2647,15 +4265,18 @@ function AuthenticatedApp() {
     const validAccounts = accounts.filter((a) => a.folderId.trim().length > 0);
     const acc =
       accounts.find((a) => a.id === chosenAccountId) ||
-      accounts.find((a) => a.id === currentUnifiedCrumb?.accountId) ||
-      accounts.find((a) => a.id === promptModal.targetFile?.sourceAccountId) ||
+      (promptModal.mode === 'rename'
+        ? accounts.find((a) => a.id === promptModal.targetFile?.sourceAccountId) ||
+          accounts.find((a) => a.id === currentUnifiedCrumb?.accountId)
+        : accounts.find((a) => a.id === currentUnifiedCrumb?.accountId) ||
+          accounts.find((a) => a.id === promptModal.targetFile?.sourceAccountId)) ||
       accounts.find((a) => a.id === unifiedAccountFilter) ||
       validAccounts[0] ||
       null;
     const accountLabel =
-      currentUnifiedCrumb?.accountName ||
-      acc?.name ||
-      promptModal.targetFile?.sourceAccountName ||
+      (promptModal.mode === 'rename'
+        ? promptModal.targetFile?.sourceAccountName || acc?.name || currentUnifiedCrumb?.accountName
+        : currentUnifiedCrumb?.accountName || acc?.name || promptModal.targetFile?.sourceAccountName) ||
       'Dysk';
     const driveOAuthToken = resolveAccountInfo(acc?.id).token;
 
@@ -2708,20 +4329,51 @@ function AuthenticatedApp() {
         });
         void fetchUnifiedFiles();
       } else if (promptModal.mode === 'rename' && promptModal.targetFile) {
-        const res = await authorizedFetch(
-          `/api/drive/files/${encodeURIComponent(promptModal.targetFile.id)}`,
-          {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            driveOAuthToken,
-            body: JSON.stringify({ name }),
+        const target = promptModal.targetFile;
+        const targetsToRename =
+          target.splitTargets && target.splitTargets.length > 1
+            ? target.splitTargets
+            : [{ accountId: acc?.id || target.sourceAccountId || '', folderId: target.id }];
+
+        let renamedCount = 0;
+        let lastRenameError = '';
+        for (const t of targetsToRename) {
+          const tok = resolveAccountInfo(t.accountId).token || driveOAuthToken;
+          const res = await authorizedFetch(
+            `/api/drive/files/${encodeURIComponent(t.folderId)}`,
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              driveOAuthToken: tok,
+              body: JSON.stringify({ name }),
+            }
+          );
+          const data = await readJsonSafe<{ error?: string }>(
+            res,
+            'Nie udało się zmienić nazwy.'
+          );
+          if (!res.ok) {
+            lastRenameError = data.error || 'Nie udało się zmienić nazwy.';
+          } else {
+            renamedCount += 1;
           }
-        );
-        const data = await readJsonSafe<{ error?: string }>(
-          res,
-          'Nie udało się zmienić nazwy.'
-        );
-        if (!res.ok) throw new Error(data.error || 'Nie udało się zmienić nazwy.');
+        }
+        if (renamedCount === 0) {
+          throw new Error(lastRenameError || 'Nie udało się zmienić nazwy.');
+        }
+
+        if (authUserUid && isFolder(target.mimeType, target.shortcutDetails)) {
+          const matchedGrp = splitFoldersRef.current.find((g) =>
+            g.members.some((m) => m.folderId === target.id || m.folderId === getEffectiveDriveId(target))
+          );
+          if (matchedGrp) {
+            void upsertSplitFolderGroupInRtdb(
+              authUserUid,
+              { ...matchedGrp, name, updatedAt: Date.now() },
+              rtdbUrl
+            ).catch(() => {});
+          }
+        }
 
         addToast({
           type: 'success',
@@ -2753,39 +4405,77 @@ function AuthenticatedApp() {
       let lastMethod: 'trashed' | 'unlinked' = 'trashed';
       let lastError = '';
 
+      const activeCrumb = unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1];
       for (const file of itemsToDelete) {
-        const currentParentId =
-          activeParentId ||
-          file.parents?.[0] ||
-          accounts.find((a) => a.id === file.sourceAccountId)?.folderId ||
-          '';
-        const driveOAuthToken = resolveAccountInfo(file.sourceAccountId).token;
+        const deleteTargets =
+          isFolder(file.mimeType, file.shortcutDetails) &&
+          file.splitTargets &&
+          file.splitTargets.length > 1
+            ? file.splitTargets.map((t) => ({
+                id: t.folderId,
+                accountId: t.accountId,
+                parentId: '',
+              }))
+            : [
+                {
+                  id: file.id,
+                  accountId: file.sourceAccountId || '',
+                  parentId:
+                    file.parents?.[0] ||
+                    activeCrumb?.extraTargets?.find((t) => t.accountId === file.sourceAccountId)
+                      ?.folderId ||
+                    activeParentId ||
+                    accounts.find((a) => a.id === file.sourceAccountId)?.folderId ||
+                    '',
+                },
+              ];
 
-        try {
-          const res = await authorizedFetch(
-            `/api/drive/files/${encodeURIComponent(file.id)}?parentId=${encodeURIComponent(
-              currentParentId
-            )}`,
-            { method: 'DELETE', driveOAuthToken }
-          );
-          const data = await readJsonSafe<{ method?: 'trashed' | 'unlinked'; error?: string }>(
-            res,
-            'Nie udało się usunąć elementu.'
-          );
-          if (!res.ok) {
-            lastError = data.error || 'Nie udało się usunąć elementu.';
-            continue;
+        for (const target of deleteTargets) {
+          const driveOAuthToken = resolveAccountInfo(target.accountId).token;
+          try {
+            const res = await authorizedFetch(
+              `/api/drive/files/${encodeURIComponent(target.id)}?parentId=${encodeURIComponent(
+                target.parentId
+              )}`,
+              { method: 'DELETE', driveOAuthToken }
+            );
+            const data = await readJsonSafe<{ method?: 'trashed' | 'unlinked'; error?: string }>(
+              res,
+              'Nie udało się usunąć elementu.'
+            );
+            if (!res.ok) {
+              lastError = data.error || 'Nie udało się usunąć elementu.';
+              continue;
+            }
+            removed += 1;
+            if (data.method) lastMethod = data.method;
+            if (authUserUid && savedFoldersRef.current.some((f) => f.id === target.id)) {
+              void removeFolderFromRtdb(authUserUid, target.id, rtdbUrl).catch(() => {});
+            }
+            if (authUserUid && starredFilesRef.current.some((f) => f.id === target.id)) {
+              void removeStarredFromRtdb(authUserUid, target.id, rtdbUrl).catch(() => {});
+            }
+            if (authUserUid) {
+              for (const grp of splitFoldersRef.current) {
+                if (grp.members.some((m) => m.folderId === target.id)) {
+                  const remaining = grp.members.filter((m) => m.folderId !== target.id);
+                  if (remaining.length < 2) {
+                    void removeSplitFolderGroupFromRtdb(authUserUid, grp.id, rtdbUrl).catch(
+                      () => {}
+                    );
+                  } else {
+                    void upsertSplitFolderGroupInRtdb(
+                      authUserUid,
+                      { ...grp, members: remaining, updatedAt: Date.now() },
+                      rtdbUrl
+                    ).catch(() => {});
+                  }
+                }
+              }
+            }
+          } catch (err) {
+            lastError = err instanceof Error ? err.message : 'Błąd żądania.';
           }
-          removed += 1;
-          if (data.method) lastMethod = data.method;
-          if (authUserUid && savedFoldersRef.current.some((f) => f.id === file.id)) {
-            void removeFolderFromRtdb(authUserUid, file.id, rtdbUrl).catch(() => {});
-          }
-          if (authUserUid && starredFilesRef.current.some((f) => f.id === file.id)) {
-            void removeStarredFromRtdb(authUserUid, file.id, rtdbUrl).catch(() => {});
-          }
-        } catch (err) {
-          lastError = err instanceof Error ? err.message : 'Błąd żądania.';
         }
       }
 
@@ -2904,10 +4594,20 @@ function AuthenticatedApp() {
   };
 
   const convertDriveFilesToCollectionItems = async (
-    itemsToConvert: DriveFile[]
+    itemsToConvert: DriveFile[],
+    markIsolated = false
   ): Promise<SharedCollectionItem[]> => {
     const out: SharedCollectionItem[] = [];
     const seen = new Set<string>();
+
+    const tagTreeIsolated = (nodes?: SharedCollectionItem[]): SharedCollectionItem[] | undefined => {
+      if (!nodes || nodes.length === 0) return nodes;
+      return nodes.map((n) => ({
+        ...n,
+        ...(markIsolated ? { isolated: true } : {}),
+        ...(n.children ? { children: tagTreeIsolated(n.children) } : {}),
+      }));
+    };
 
     for (const f of itemsToConvert) {
       const effId = getEffectiveDriveId(f);
@@ -2935,21 +4635,47 @@ function AuthenticatedApp() {
 
       let children: SharedCollectionItem[] | undefined;
       if (folder && !isBrowserOnlyDriveMode()) {
-        try {
-          const treeRes = await authorizedFetch(
-            `/api/drive/folder-tree/${encodeURIComponent(effId)}?accountId=${encodeURIComponent(
-              accId
-            )}`,
-            { driveOAuthToken: driveToken }
-          );
-          if (treeRes.ok) {
-            const treeData = (await treeRes.json()) as { items?: SharedCollectionItem[] };
-            if (Array.isArray(treeData.items) && treeData.items.length > 0) {
-              children = treeData.items;
-            }
+        const targetsToCrawl = resolveTargetsForFolder(
+          effId,
+          accId,
+          f.sourceAccountName,
+          f.splitTargets
+        );
+        const collectedChildren: SharedCollectionItem[] = [];
+        for (const t of targetsToCrawl) {
+          const tToken = resolveAccountInfo(t.accountId).token || driveToken;
+          if (tToken) {
+            void authorizedFetch('/api/drive/share', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              driveOAuthToken: tToken,
+              body: JSON.stringify({
+                fileId: t.folderId,
+                role: 'reader',
+                shareType: 'anyone',
+                sourceOAuthToken: tToken,
+              }),
+            }).catch(() => {});
           }
-        } catch {
-          // Non-fatal: ZIP & /shared route also crawl folder on demand
+          try {
+            const treeRes = await authorizedFetch(
+              `/api/drive/folder-tree/${encodeURIComponent(
+                t.folderId
+              )}?accountId=${encodeURIComponent(t.accountId || accId)}`,
+              { driveOAuthToken: tToken }
+            );
+            if (treeRes.ok) {
+              const treeData = (await treeRes.json()) as { items?: SharedCollectionItem[] };
+              if (Array.isArray(treeData.items) && treeData.items.length > 0) {
+                collectedChildren.push(...treeData.items);
+              }
+            }
+          } catch {
+            // Non-fatal: ZIP & /shared route also crawl folder on demand
+          }
+        }
+        if (collectedChildren.length > 0) {
+          children = tagTreeIsolated(collectedChildren);
         }
       }
 
@@ -2965,6 +4691,7 @@ function AuthenticatedApp() {
         ...(f.sourceAccountName ? { sourceAccountName: f.sourceAccountName } : {}),
         ...(f.sourceAccountEmail ? { sourceAccountEmail: f.sourceAccountEmail } : {}),
         ...(f.shortcutDetails ? { shortcutDetails: f.shortcutDetails } : {}),
+        ...(markIsolated ? { isolated: true } : {}),
         addedAt: Date.now(),
         ...(children && children.length > 0 ? { children } : {}),
       });
@@ -2972,12 +4699,16 @@ function AuthenticatedApp() {
     return out;
   };
 
-  async function appendItemsToSharedCollection(collectionId: string, itemsToAdd: DriveFile[]) {
+  async function appendItemsToSharedCollection(
+    collectionId: string,
+    itemsToAdd: DriveFile[],
+    opts?: { isolated?: boolean }
+  ) {
     if (!authUserUid || itemsToAdd.length === 0) return;
     const target = sharedCollectionsRef.current.find((c) => c.id === collectionId);
     if (!target) return;
 
-    const converted = await convertDriveFilesToCollectionItems(itemsToAdd);
+    const converted = await convertDriveFilesToCollectionItems(itemsToAdd, Boolean(opts?.isolated));
     if (converted.length === 0) return;
 
     const existingIds = new Set(target.items.map((it) => getEffectiveDriveId(it)));
@@ -3002,7 +4733,7 @@ function AuthenticatedApp() {
         c.id === updated.id ? updated : c
       );
       setSharedCollections(nextList);
-      void syncSharedCollectionsToServer(nextList, buildAccountTokenMap());
+      await syncSharedCollectionsToServer(nextList, buildAccountTokenMap(), { forceEmpty: true });
       addToast({
         type: 'success',
         title: `Dodano do folderu „${updated.name}”`,
@@ -3054,8 +4785,8 @@ function AuthenticatedApp() {
         await saveSharedCollectionToRtdb(authUserUid, created, rtdbUrl);
         const nextList = [created, ...sharedCollectionsRef.current.filter((c) => c.id !== created.id)];
         setSharedCollections(nextList);
-        void syncSharedCollectionsToServer(nextList, buildAccountTokenMap());
-        setUnifiedNav('collections');
+        await syncSharedCollectionsToServer(nextList, buildAccountTokenMap(), { forceEmpty: true });
+        setUnifiedNav('shared');
         setActiveCollectionId(created.id);
         setUnifiedBreadcrumbs([]);
         setCollectionFormModal(null);
@@ -3078,7 +4809,7 @@ function AuthenticatedApp() {
           c.id === updated.id ? updated : c
         );
         setSharedCollections(nextList);
-        void syncSharedCollectionsToServer(nextList, buildAccountTokenMap());
+        await syncSharedCollectionsToServer(nextList, buildAccountTokenMap(), { forceEmpty: true });
         setCollectionFormModal(null);
         addToast({
           type: 'success',
@@ -3112,7 +4843,7 @@ function AuthenticatedApp() {
         c.id === updated.id ? updated : c
       );
       setSharedCollections(nextList);
-      void syncSharedCollectionsToServer(nextList, buildAccountTokenMap());
+      await syncSharedCollectionsToServer(nextList, buildAccountTokenMap(), { forceEmpty: true });
       addToast({
         type: 'info',
         title: `Usunięto element z folderu „${updated.name}”`,
@@ -3134,7 +4865,7 @@ function AuthenticatedApp() {
       await removeSharedCollectionFromRtdb(authUserUid, target.id, target.code, rtdbUrl);
       const nextList = sharedCollectionsRef.current.filter((c) => c.id !== target.id);
       setSharedCollections(nextList);
-      void syncSharedCollectionsToServer(nextList, buildAccountTokenMap());
+      await syncSharedCollectionsToServer(nextList, buildAccountTokenMap(), { forceEmpty: true });
       if (activeCollectionId === target.id) {
         setActiveCollectionId(null);
       }
@@ -3151,6 +4882,60 @@ function AuthenticatedApp() {
       });
     } finally {
       setModalBusy(false);
+    }
+  };
+
+  const startIsolatedCollectionUpload = async (
+    collectionId: string,
+    batch: ExtractedUploadBatch,
+    accountId: string,
+    explicitTokenOverride?: string
+  ) => {
+    const accInfo = resolveAccountInfo(accountId);
+    const label = accInfo.accountEmail || accInfo.accountName || 'Dysk Google';
+    const token = explicitTokenOverride || accInfo.token;
+    if (!token) {
+      setFolderPrepareState(null);
+      setOAuthConnectError(null);
+      setPendingOAuthAction({
+        accountId: accInfo.account?.id || accountId,
+        accountName: accInfo.accountName,
+        accountEmail: accInfo.accountEmail,
+        actionSummary: `Wysyłanie (${getUploadBatchSummaryLabel(batch)}) do folderu z kodem`,
+        retry: (newToken) => {
+          void startIsolatedCollectionUpload(collectionId, batch, accountId, newToken);
+        },
+      });
+      return;
+    }
+
+    setFolderPrepareState({
+      active: true,
+      label: getUploadBatchSummaryLabel(batch),
+      message: 'Przygotowanie wydzielonego folderu dla udostępnienia z kodem...',
+    });
+
+    try {
+      const isolatedFolderId = await ensureHiddenCollectionFolderOnAccount(
+        accountId,
+        collectionId,
+        token
+      );
+      void prepareUploadAndCheckConflicts(
+        batch,
+        isolatedFolderId,
+        label,
+        accountId,
+        token,
+        collectionId
+      );
+    } catch (err) {
+      setFolderPrepareState(null);
+      addToast({
+        type: 'error',
+        title: 'Nie udało się przygotować miejsca na udostępnienie',
+        description: err instanceof Error ? err.message : 'Błąd Google Drive.',
+      });
     }
   };
 
@@ -3175,16 +4960,7 @@ function AuthenticatedApp() {
     }
 
     if (validAccounts.length === 1) {
-      const only = validAccounts[0];
-      const label = only.email || only.name || 'Dysk Google';
-      void prepareUploadAndCheckConflicts(
-        batch,
-        extractFolderIdFromInput(only.folderId),
-        label,
-        only.id,
-        undefined,
-        collectionId
-      );
+      void startIsolatedCollectionUpload(collectionId, batch, validAccounts[0].id);
       return;
     }
 
@@ -3210,7 +4986,7 @@ function AuthenticatedApp() {
     }
 
     const transferId = `zip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const cleanZipName = (zipName || 'pliki-dualdrive').trim();
+    const cleanZipName = (zipName || formatDualDriveZipName()).trim();
     setTransfers((prev) => [
       ...prev,
       {
@@ -3231,15 +5007,49 @@ function AuthenticatedApp() {
         tokensByAccountId['__default__'] = defaultTok;
       }
 
-      await downloadItemsAsZip({
-        items: itemsToZip.map((f) => ({
+      const expandedZipItems: Array<{
+        id: string;
+        name: string;
+        mimeType: string;
+        sourceAccountId?: string;
+        oauthToken?: string;
+        shortcutDetails?: { targetId?: string; targetMimeType?: string };
+      }> = [];
+
+      for (const f of itemsToZip) {
+        const effId = getEffectiveDriveId(f);
+        if (isFolder(f.mimeType, f.shortcutDetails)) {
+          const targets = resolveTargetsForFolder(
+            effId,
+            f.sourceAccountId,
+            f.sourceAccountName,
+            f.splitTargets
+          );
+          if (targets.length > 1) {
+            for (const t of targets) {
+              expandedZipItems.push({
+                id: t.folderId,
+                name: f.name,
+                mimeType: 'application/vnd.google-apps.folder',
+                sourceAccountId: t.accountId || f.sourceAccountId,
+                oauthToken: resolveAccountInfo(t.accountId || f.sourceAccountId).token || undefined,
+              });
+            }
+            continue;
+          }
+        }
+        expandedZipItems.push({
           id: f.id,
           name: f.name,
           mimeType: f.mimeType,
           sourceAccountId: f.sourceAccountId,
           oauthToken: resolveAccountInfo(f.sourceAccountId).token || undefined,
           shortcutDetails: f.shortcutDetails,
-        })),
+        });
+      }
+
+      await downloadItemsAsZip({
+        items: expandedZipItems,
         zipName: cleanZipName,
         tokensByAccountId,
       });
@@ -3263,8 +5073,25 @@ function AuthenticatedApp() {
     }
   };
 
-  const activePreviewPool =
-    unifiedNav === 'shared' && unifiedBreadcrumbs.length === 0
+  const activeCollectionObj = activeCollectionId
+    ? sharedCollections.find((c) => c.id === activeCollectionId) || null
+    : null;
+  const activePreviewPool: DriveFile[] =
+    unifiedNav === 'shared' && activeCollectionObj && unifiedBreadcrumbs.length === 0
+      ? activeCollectionObj.items.map((it) => ({
+          id: it.id,
+          name: it.name,
+          mimeType: it.mimeType,
+          size: it.size,
+          modifiedTime: it.modifiedTime,
+          thumbnailLink: it.thumbnailLink,
+          webViewLink: it.webViewLink,
+          sourceAccountId: it.sourceAccountId,
+          sourceAccountName: it.sourceAccountName,
+          sourceAccountEmail: it.sourceAccountEmail,
+          shortcutDetails: it.shortcutDetails,
+        }))
+      : unifiedNav === 'shared' && unifiedBreadcrumbs.length === 0
       ? sharedFiles
       : unifiedNav === 'saved' && unifiedBreadcrumbs.length === 0
       ? starredFiles
@@ -3404,6 +5231,7 @@ function AuthenticatedApp() {
               configured={Boolean(status?.configured)}
               accounts={accounts}
               savedFolders={savedFolders}
+              hiddenItemIds={isolatedCollectionItemIds}
               onPreview={(file, pool) => {
                 setPreviewPool(pool || null);
                 setPreviewTarget(file);
@@ -3456,6 +5284,8 @@ function AuthenticatedApp() {
           sharedFiles={sharedFiles}
           starredFiles={starredFiles}
           sharedCollections={sharedCollections}
+          hiddenItemIds={isolatedCollectionItemIds}
+          splitFolders={splitFolders}
           activeCollectionId={activeCollectionId}
           loading={unifiedLoading}
           error={unifiedError}
@@ -3470,12 +5300,12 @@ function AuthenticatedApp() {
           onChangeNav={(nav) => {
             setUnifiedNav(nav);
             setUnifiedBreadcrumbs([]);
-            if (nav !== 'collections') {
+            if (nav !== 'shared') {
               setActiveCollectionId(null);
             }
           }}
           onSelectCollection={(colId) => {
-            setUnifiedNav('collections');
+            setUnifiedNav('shared');
             setActiveCollectionId(colId);
             setUnifiedBreadcrumbs([]);
           }}
@@ -3525,11 +5355,22 @@ function AuthenticatedApp() {
               folder.sharedByEmail ||
               '';
             const targetFolderId = getEffectiveDriveId(folder);
-            setUnifiedNav('drive');
+            const extraTargets = resolveTargetsForFolder(
+              targetFolderId,
+              accountId,
+              accountName,
+              folder.splitTargets
+            );
             setUnifiedSearchQuery('');
             setUnifiedBreadcrumbs((prev) => [
               ...prev,
-              { id: targetFolderId, name: folder.name, accountId, accountName },
+              {
+                id: targetFolderId,
+                name: folder.name,
+                accountId,
+                accountName,
+                ...(extraTargets.length > 1 ? { extraTargets } : {}),
+              },
             ]);
           }}
           onNavigateBreadcrumb={(idx) => {
@@ -3582,6 +5423,7 @@ function AuthenticatedApp() {
               targetAccountId: targetAcc.id,
               targetLabel: targetAcc.email || targetAcc.name,
               mode,
+              preservePath: true,
             });
           }}
           onMoveItemsToFolder={(itemsToMove, targetFolder) => {
@@ -3613,6 +5455,7 @@ function AuthenticatedApp() {
               null;
             const accId = matched?.id || folder.accountId || '';
             const accName = matched?.name || 'Folder';
+            const extraTargets = resolveTargetsForFolder(folder.id, accId, accName);
             setUnifiedNav('drive');
             setUnifiedAccountFilter('all');
             setUnifiedSearchQuery('');
@@ -3629,6 +5472,7 @@ function AuthenticatedApp() {
                   name: folder.name,
                   accountId: accId,
                   accountName: accName,
+                  ...(extraTargets.length > 1 ? { extraTargets } : {}),
                 },
               ]);
             } else {
@@ -3638,6 +5482,7 @@ function AuthenticatedApp() {
                   name: folder.name,
                   accountId: accId,
                   accountName: accName,
+                  ...(extraTargets.length > 1 ? { extraTargets } : {}),
                 },
               ]);
             }
@@ -3675,10 +5520,9 @@ function AuthenticatedApp() {
           accounts={accounts}
           storageMap={accountStorageMap}
           currentFolderTarget={pendingUpload.currentFolderTarget}
+          folderPathLabel={pendingUpload.folderPathLabel}
           defaultAccountId={pendingUpload.defaultAccountId}
-          onConfirm={(targetFolderId, targetLabel, accountId) =>
-            handleConfirmUploadTarget(targetFolderId, targetLabel, accountId)
-          }
+          onConfirm={(decision) => handleConfirmUploadTarget(decision)}
           onClose={() => setPendingUpload(null)}
         />
       )}
@@ -3853,7 +5697,81 @@ function AuthenticatedApp() {
         />
       )}
 
-      {infoTarget && <FileInfoModal file={infoTarget} onClose={() => setInfoTarget(null)} />}
+      {infoTarget &&
+        (() => {
+          const validAccounts = accounts.filter((a) => a.folderId.trim().length > 0);
+          const getAccFreeBytes = (a?: DriveAccountConfig | null) => {
+            if (!a) return undefined;
+            const info = accountStorageMap[a.id];
+            const limitBytes =
+              info?.limitBytes ?? Math.round((a.quotaLimitGb || 15) * 1024 * 1024 * 1024);
+            const usedBytes =
+              info?.usedBytes ?? Math.round((a.extraUsedGb || 0) * 1024 * 1024 * 1024);
+            const bufferBytes =
+              info?.bufferBytes ?? Math.round((a.bufferGb || 0) * 1024 * 1024 * 1024);
+            return info?.freeBytes ?? Math.max(0, limitBytes - usedBytes - bufferBytes);
+          };
+          const accountOptions = validAccounts.map((a) => {
+            const info = accountStorageMap[a.id];
+            const limitBytes =
+              info?.limitBytes ?? Math.round((a.quotaLimitGb || 15) * 1024 * 1024 * 1024);
+            return {
+              id: a.id,
+              name: a.name,
+              email: a.email,
+              freeBytes: getAccFreeBytes(a),
+              limitBytes,
+            };
+          });
+          const effId = getEffectiveDriveId(infoTarget);
+          const currentAccId =
+            infoTarget.sourceAccountId ||
+            unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1]?.accountId ||
+            validAccounts[0]?.id ||
+            '';
+          const isSplit = Boolean(infoTarget.splitTargets && infoTarget.splitTargets.length > 1);
+          const splitLabels = isSplit
+            ? Array.from(
+                new Set(
+                  (infoTarget.splitTargets || [])
+                    .map((m) => m.accountEmail || m.accountName || m.accountId)
+                    .filter(Boolean)
+                )
+              )
+            : undefined;
+          const isInsideCodeCol =
+            unifiedNav === 'shared' &&
+            Boolean(activeCollectionId) &&
+            unifiedBreadcrumbs.length === 0;
+
+          return (
+            <FileInfoModal
+              file={infoTarget}
+              accountOptions={accountOptions}
+              currentAccountId={currentAccId}
+              folderPathDisplay={
+                infoFolderPathState?.folderId === effId ? infoFolderPathState.displayPath : null
+              }
+              folderPathLoading={
+                infoFolderPathState?.folderId === effId ? infoFolderPathState.loading : false
+              }
+              isSplitFolder={isSplit}
+              splitAccountLabels={splitLabels}
+              isConfiguredRoot={isConfiguredAccountRootId(effId)}
+              isVirtualCollectionItem={
+                isInsideCodeCol || isolatedCollectionItemIds.has(infoTarget.id)
+              }
+              transferBusy={infoTransferBusy}
+              transferError={infoTransferError}
+              onChangeFolderAccount={(targetAccId, opts) =>
+                handleChangeFolderAccount(infoTarget, targetAccId, opts)
+              }
+              onClose={() => {
+                if (!infoTransferBusy) setInfoTarget(null);
+              }}
+            />
+          );
+        })()}
 
       {trashModal && trashModal.length > 0 && (
         <ConfirmTrashModal

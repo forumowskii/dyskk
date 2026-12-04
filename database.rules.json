@@ -43,6 +43,11 @@
             "$collectionId": {
               ".validate": "newData.hasChildren(['id', 'code', 'name']) && newData.child('id').isString() && newData.child('code').isString() && newData.child('name').isString()"
             }
+          },
+          "splitFolders": {
+            "$groupId": {
+              ".validate": "newData.hasChildren(['id', 'name', 'members']) && newData.child('id').isString() && newData.child('name').isString()"
+            }
           }
         }
       },

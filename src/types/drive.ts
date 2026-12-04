@@ -106,6 +106,7 @@ export interface DriveFile {
   sharedRole?: 'reader' | 'writer';
   sharedAt?: number;
   starredAt?: number;
+  splitTargets?: SplitFolderMember[];
 }
 
 export interface SharedItemRecord {
@@ -194,6 +195,7 @@ export interface SharedCollectionItem {
     targetMimeType?: string;
   };
   addedAt: number;
+  isolated?: boolean;
   children?: SharedCollectionItem[];
 }
 
@@ -216,5 +218,20 @@ export interface PublicSharedCollection {
   createdAt: number;
   updatedAt: number;
   items: SharedCollectionItem[];
+}
+
+export interface SplitFolderMember {
+  accountId: string;
+  folderId: string;
+  accountName?: string;
+  accountEmail?: string;
+}
+
+export interface SplitFolderGroup {
+  id: string;
+  name: string;
+  pathLabel?: string;
+  members: SplitFolderMember[];
+  updatedAt: number;
 }
 

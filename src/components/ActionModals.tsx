@@ -505,23 +505,72 @@ export function ShareModal({
 
 interface FileInfoModalProps {
   file: DriveFile;
+  accountOptions?: FolderAccountOption[];
+  currentAccountId?: string;
+  folderPathDisplay?: string | null;
+  folderPathLoading?: boolean;
+  isSplitFolder?: boolean;
+  splitAccountLabels?: string[];
+  isConfiguredRoot?: boolean;
+  isVirtualCollectionItem?: boolean;
+  transferBusy?: boolean;
+  transferError?: string | null;
+  onChangeFolderAccount?: (
+    targetAccountId: string,
+    options: { permanentDeleteSource: boolean }
+  ) => Promise<void>;
   onClose: () => void;
 }
 
-export function FileInfoModal({ file, onClose }: FileInfoModalProps) {
+export function FileInfoModal({
+  file,
+  accountOptions,
+  currentAccountId,
+  folderPathDisplay,
+  folderPathLoading = false,
+  isSplitFolder = false,
+  splitAccountLabels,
+  isConfiguredRoot = false,
+  isVirtualCollectionItem = false,
+  transferBusy = false,
+  transferError = null,
+  onChangeFolderAccount,
+  onClose,
+}: FileInfoModalProps) {
   const [copiedId, setCopiedId] = useState(false);
-  const { Icon, colorClass, label } = getFileIconMeta(file.mimeType);
-  const folder = isFolder(file.mimeType);
-  const owner = file.owners?.[0]?.displayName || file.owners?.[0]?.emailAddress || file.sourceAccountEmail || '—';
+  const { Icon, colorClass, label } = getFileIconMeta(
+    file.mimeType,
+    file.name,
+    file.shortcutDetails
+  );
+  const folder = isFolder(file.mimeType, file.shortcutDetails);
+  const owner =
+    file.owners?.[0]?.displayName ||
+    file.owners?.[0]?.emailAddress ||
+    file.sourceAccountEmail ||
+    '—';
   const driveLink = getSafeDriveExternalUrl(file.webViewLink, file.id, folder);
+
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(() => {
+    const initialOther = accountOptions?.find((opt) => opt.id !== currentAccountId);
+    return currentAccountId || initialOther?.id || accountOptions?.[0]?.id || '';
+  });
+  const [permanentDeleteSource, setPermanentDeleteSource] = useState(false);
+
+  useEffect(() => {
+    setSelectedAccountId((prev) => {
+      if (prev && accountOptions?.some((opt) => opt.id === prev)) return prev;
+      return currentAccountId || accountOptions?.[0]?.id || '';
+    });
+  }, [currentAccountId, accountOptions, file.id]);
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !transferBusy) onClose();
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [onClose]);
+  }, [onClose, transferBusy]);
 
   const handleCopyId = async () => {
     try {
@@ -533,13 +582,26 @@ export function FileInfoModal({ file, onClose }: FileInfoModalProps) {
     }
   };
 
+  const canSwitchFolderAccount =
+    folder &&
+    !isConfiguredRoot &&
+    !isVirtualCollectionItem &&
+    Boolean(onChangeFolderAccount) &&
+    Array.isArray(accountOptions) &&
+    accountOptions.length > 1;
+
+  const selectedAccount = accountOptions?.find((opt) => opt.id === selectedAccountId);
+  const isSameSingleAccount = Boolean(
+    !isSplitFolder && currentAccountId && selectedAccountId === currentAccountId
+  );
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 p-0 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] backdrop-blur-xs sm:items-center sm:p-4"
       role="dialog"
       aria-modal="true"
     >
-      <div className="w-full max-w-md rounded-t-2xl border border-[#E1E3E1] bg-white shadow-2xl sm:rounded-2xl">
+      <div className="max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-[#E1E3E1] bg-white shadow-2xl sm:rounded-2xl">
         <div className="flex items-center justify-between border-b border-[#E1E3E1] px-5 py-4">
           <div className="flex min-w-0 items-center gap-2.5">
             <Info className="h-5 w-5 shrink-0 text-[#0B57D0]" />
@@ -549,8 +611,9 @@ export function FileInfoModal({ file, onClose }: FileInfoModalProps) {
           </div>
           <button
             type="button"
+            disabled={transferBusy}
             onClick={onClose}
-            className="rounded-full p-1.5 text-[#444746] hover:bg-[#F0F4F9]"
+            className="rounded-full p-1.5 text-[#444746] hover:bg-[#F0F4F9] disabled:opacity-45"
             aria-label="Zamknij okno"
           >
             <X className="h-4 w-4" />
@@ -559,8 +622,10 @@ export function FileInfoModal({ file, onClose }: FileInfoModalProps) {
 
         <div className="space-y-4 p-5">
           <div className="flex items-center gap-3 rounded-xl border border-[#E1E3E1] bg-[#F8FAFD] p-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-white border border-[#E1E3E1]">
-              <Icon className={`h-5 w-5 ${folder ? 'fill-[#444746] text-[#444746]' : colorClass}`} />
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-[#E1E3E1] bg-white">
+              <Icon
+                className={`h-5 w-5 ${folder ? 'fill-[#444746] text-[#444746]' : colorClass}`}
+              />
             </div>
             <div className="min-w-0">
               <p className="truncate text-sm font-semibold text-[#1F1F1F]">{file.name}</p>
@@ -571,18 +636,37 @@ export function FileInfoModal({ file, onClose }: FileInfoModalProps) {
           <dl className="space-y-2.5 text-xs">
             <div className="flex items-center justify-between gap-4 border-b border-[#F0F4F9] pb-2">
               <dt className="text-[#5F6368]">Rozmiar</dt>
-              <dd className="font-mono font-medium text-[#1F1F1F]">
+              <dd className="font-mono font-medium text-[#1F1F1F] tabular-nums">
                 {folder ? 'Folder' : formatBytes(file.size)}
               </dd>
             </div>
+            {folder && !isVirtualCollectionItem && (
+              <div className="flex items-start justify-between gap-4 border-b border-[#F0F4F9] pb-2">
+                <dt className="shrink-0 text-[#5F6368]">Ścieżka</dt>
+                <dd className="min-w-0 text-right font-mono text-[11px] font-medium text-[#1F1F1F] break-all">
+                  {folderPathLoading ? (
+                    <span className="inline-flex items-center gap-1.5 text-[#5F6368]">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      Sprawdzanie...
+                    </span>
+                  ) : (
+                    folderPathDisplay || `/${file.name}`
+                  )}
+                </dd>
+              </div>
+            )}
             <div className="flex items-center justify-between gap-4 border-b border-[#F0F4F9] pb-2">
               <dt className="text-[#5F6368]">Zmodyfikowano</dt>
-              <dd className="font-medium text-[#1F1F1F]">{formatDate(file.modifiedTime)}</dd>
+              <dd className="font-medium text-[#1F1F1F] tabular-nums">
+                {formatDate(file.modifiedTime)}
+              </dd>
             </div>
             <div className="flex items-center justify-between gap-4 border-b border-[#F0F4F9] pb-2">
               <dt className="text-[#5F6368]">Konto</dt>
               <dd className="truncate font-medium text-[#1F1F1F]">
-                {file.sourceAccountName || 'Dysk'}
+                {isSplitFolder && splitAccountLabels && splitAccountLabels.length > 1
+                  ? splitAccountLabels.join(' · ')
+                  : file.sourceAccountEmail || file.sourceAccountName || 'Dysk'}
               </dd>
             </div>
             <div className="flex items-center justify-between gap-4 border-b border-[#F0F4F9] pb-2">
@@ -596,7 +680,7 @@ export function FileInfoModal({ file, onClose }: FileInfoModalProps) {
               </div>
             )}
             <div className="flex items-center justify-between gap-2 pb-1">
-              <dt className="text-[#5F6368] shrink-0">ID elementu</dt>
+              <dt className="shrink-0 text-[#5F6368]">ID elementu</dt>
               <dd className="flex min-w-0 items-center gap-1.5">
                 <code className="truncate font-mono text-[11px] text-[#444746]">{file.id}</code>
                 <button
@@ -615,6 +699,93 @@ export function FileInfoModal({ file, onClose }: FileInfoModalProps) {
             </div>
           </dl>
 
+          {folder && isConfiguredRoot && (
+            <p className="border-t border-[#E1E3E1] pt-3 text-xs text-[#5F6368]">
+              To główny folder konta skonfigurowany w Ustawieniach — nie można przenieść samego
+              katalogu głównego na inne konto.
+            </p>
+          )}
+
+          {canSwitchFolderAccount && accountOptions && onChangeFolderAccount && (
+            <div className="space-y-3 border-t border-[#E1E3E1] pt-4">
+              <div>
+                <label
+                  htmlFor="folder-info-target-account"
+                  className="block text-xs font-semibold text-[#1F1F1F]"
+                >
+                  Zmień konto przechowywania
+                </label>
+                <p className="mt-0.5 text-[11px] text-[#5F6368]">
+                  Przeniesie folder i całą zawartość na wybrane konto z zachowaniem ścieżki{' '}
+                  <span className="font-mono text-[#1F1F1F]">
+                    {folderPathDisplay || `/${file.name}`}
+                  </span>{' '}
+                  oraz usunie go z obecnego konta.
+                </p>
+                <select
+                  id="folder-info-target-account"
+                  disabled={transferBusy}
+                  value={selectedAccountId}
+                  onChange={(e) => setSelectedAccountId(e.target.value)}
+                  className="mt-2 w-full rounded-lg border border-[#C4C7C5] bg-white px-3 py-2 text-[16px] text-[#1F1F1F] focus:border-[#0B57D0] focus:outline-none disabled:opacity-60 sm:text-xs"
+                >
+                  {accountOptions.map((opt) => {
+                    const mailOrName = opt.email?.trim() || opt.name;
+                    const freeLabel =
+                      typeof opt.freeBytes === 'number'
+                        ? ` — wolne: ${formatFreeGbLabel(opt.freeBytes)}`
+                        : '';
+                    const isCurr = Boolean(currentAccountId && opt.id === currentAccountId);
+                    return (
+                      <option key={opt.id} value={opt.id}>
+                        {mailOrName}
+                        {freeLabel}
+                        {isCurr ? ' (obecne)' : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <label className="flex cursor-pointer items-start gap-2 text-[11px] text-[#444746]">
+                <input
+                  type="checkbox"
+                  disabled={transferBusy}
+                  checked={permanentDeleteSource}
+                  onChange={(e) => setPermanentDeleteSource(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 rounded border-[#747775] text-[#0B57D0] focus:ring-[#0B57D0]"
+                />
+                <span>
+                  Usuń trwale z konta źródłowego po skopiowaniu (zwalnia miejsce od razu zamiast
+                  przenoszenia do Kosza)
+                </span>
+              </label>
+
+              {transferError && (
+                <div className="flex items-start gap-2 rounded-xl border border-[#F4C7C3] bg-[#FCE8E6] p-2.5 text-xs text-[#B3261E]">
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#D93025]" />
+                  <span>{transferError}</span>
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={transferBusy || !selectedAccountId || isSameSingleAccount}
+                onClick={() =>
+                  void onChangeFolderAccount(selectedAccountId, { permanentDeleteSource })
+                }
+                className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#0B57D0] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0842A0] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {transferBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {transferBusy
+                  ? 'Przenoszenie folderu...'
+                  : isSameSingleAccount
+                  ? 'Folder jest już na tym koncie'
+                  : `Przenieś na: ${selectedAccount?.email?.trim() || selectedAccount?.name || 'wybrane konto'}`}
+              </button>
+            </div>
+          )}
+
           <div className="flex items-center justify-between gap-2 border-t border-[#E1E3E1] pt-3.5">
             <a
               href={driveLink}
@@ -627,8 +798,9 @@ export function FileInfoModal({ file, onClose }: FileInfoModalProps) {
             </a>
             <button
               type="button"
+              disabled={transferBusy}
               onClick={onClose}
-              className="rounded-full bg-[#0B57D0] px-5 py-2 text-xs font-medium text-white hover:bg-[#0842A0]"
+              className="rounded-full bg-[#EDF2FA] px-5 py-2 text-xs font-medium text-[#0B57D0] hover:bg-[#D3E3FD] disabled:opacity-50"
             >
               Zamknij
             </button>

@@ -14,6 +14,16 @@ import type { LucideIcon } from 'lucide-react';
 
 export const FOLDER_MIME = 'application/vnd.google-apps.folder';
 export const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
+export const HIDDEN_COLLECTION_STORAGE_FOLDER = '.DualDrive-Udostepnione';
+
+export function isHiddenCollectionStorageFolder(name?: string | null): boolean {
+  const lower = (name || '').trim().toLowerCase();
+  return (
+    lower === '.dualdrive-udostepnione' ||
+    lower === '.dualdrive-shared' ||
+    lower === '__dualdrive_shared__'
+  );
+}
 
 export interface ShortcutDetailsLike {
   targetId?: string;
@@ -63,6 +73,15 @@ export function formatDate(iso?: string | null): string {
   const hh = String(date.getHours()).padStart(2, '0');
   const mm = String(date.getMinutes()).padStart(2, '0');
   return `${y}-${m}-${d} ${hh}:${mm}`;
+}
+
+export function formatDualDriveZipName(date: Date = new Date()): string {
+  const dd = String(date.getDate()).padStart(2, '0');
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const yyyy = String(date.getFullYear());
+  const hh = String(date.getHours()).padStart(2, '0');
+  const min = String(date.getMinutes()).padStart(2, '0');
+  return `Dualdrive_${dd}.${mm}.${yyyy}${hh}:${min}`;
 }
 
 export function isFolder(

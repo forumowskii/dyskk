@@ -28,6 +28,8 @@ import type {
   SharedCollection,
   SharedCollectionItem,
   SharedItemRecord,
+  SplitFolderGroup,
+  SplitFolderMember,
   WorkspaceSettings,
 } from './types/drive';
 import { handleBrowserDriveApi } from './utils/driveBrowserApi';
@@ -1716,6 +1718,7 @@ function normalizeSharedCollectionItems(raw: unknown, depth = 0): SharedCollecti
         typeof obj.addedAt === 'number' && Number.isFinite(obj.addedAt)
           ? obj.addedAt
           : Date.now(),
+      ...(obj.isolated === true ? { isolated: true } : {}),
       ...(children && children.length > 0 ? { children } : {}),
     });
   }
@@ -1730,6 +1733,7 @@ function sanitizeItemsForRtdb(items: SharedCollectionItem[]): Record<string, unk
       mimeType: item.mimeType || 'application/octet-stream',
       addedAt: item.addedAt || Date.now(),
     };
+    if (item.isolated === true) clean.isolated = true;
     if (item.size) clean.size = item.size;
     if (item.modifiedTime) clean.modifiedTime = item.modifiedTime;
     if (item.thumbnailLink) clean.thumbnailLink = item.thumbnailLink;
@@ -1862,7 +1866,9 @@ export async function saveSharedCollectionToRtdb(
       createdAt: payload.createdAt,
       updatedAt: payload.updatedAt,
       items: sanitizePublicItemsForRtdb(collection.items || []),
-    }).catch(() => {});
+    }).catch((err) => {
+      console.warn('Nie udało się zaktualizować indeksu publicShares w RTDB:', err);
+    });
   }
   const prevNorm = previousCode ? normalizeShareCode(previousCode) : '';
   if (prevNorm && prevNorm !== normalizedCode) {
@@ -1919,9 +1925,47 @@ export async function fetchPublicSharedCollectionFromRtdb(
   }
 }
 
+export async function fetchMySharedCollectionsFromServer(): Promise<SharedCollection[]> {
+  if (isBrowserOnlyDriveMode()) return [];
+  try {
+    const res = await authorizedFetch('/api/shared-collections/mine');
+    if (!res.ok) return [];
+    const data = await readJsonSafe<{ collections?: unknown[] }>(
+      res,
+      'Nie udało się wczytać folderów z kodem.'
+    );
+    if (!Array.isArray(data.collections)) return [];
+    return data.collections
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item): SharedCollection => ({
+        id: typeof item.id === 'string' ? item.id : '',
+        code: typeof item.code === 'string' ? formatShareCode(item.code) : '',
+        name: typeof item.name === 'string' ? item.name : 'Folder udostępniony',
+        ...(typeof item.description === 'string' && item.description
+          ? { description: item.description }
+          : {}),
+        ownerUid: typeof item.ownerUid === 'string' ? item.ownerUid : '',
+        createdAt:
+          typeof item.createdAt === 'number' && Number.isFinite(item.createdAt)
+            ? item.createdAt
+            : Date.now(),
+        updatedAt:
+          typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt)
+            ? item.updatedAt
+            : Date.now(),
+        items: normalizeSharedCollectionItems(item.items),
+      }))
+      .filter((c) => Boolean(c.id && c.code))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  } catch {
+    return [];
+  }
+}
+
 export async function syncSharedCollectionsToServer(
   collections: SharedCollection[],
-  accountTokens: Record<string, string>
+  accountTokens: Record<string, string>,
+  options?: { forceEmpty?: boolean }
 ): Promise<void> {
   if (isBrowserOnlyDriveMode()) return;
   try {
@@ -1933,11 +1977,121 @@ export async function syncSharedCollectionsToServer(
         collections,
         accountTokens,
         defaultDriveToken: defaultToken || undefined,
+        ...(options?.forceEmpty ? { forceEmpty: true } : {}),
       }),
     });
   } catch {
     // Non-fatal in browser-only fallback
   }
 }
+
+function normalizeSplitFolderMembers(raw: unknown): SplitFolderMember[] {
+  if (!raw) return [];
+  const rawList = Array.isArray(raw) ? raw : Object.values(raw as Record<string, unknown>);
+  const out: SplitFolderMember[] = [];
+  const seenFolderIds = new Set<string>();
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const folderId = typeof obj.folderId === 'string' ? obj.folderId.trim() : '';
+    if (!folderId || seenFolderIds.has(folderId)) continue;
+    seenFolderIds.add(folderId);
+    out.push({
+      accountId: typeof obj.accountId === 'string' ? obj.accountId.trim() : '',
+      folderId,
+      ...(typeof obj.accountName === 'string' && obj.accountName
+        ? { accountName: obj.accountName }
+        : {}),
+      ...(typeof obj.accountEmail === 'string' && obj.accountEmail
+        ? { accountEmail: obj.accountEmail }
+        : {}),
+    });
+  }
+  return out;
+}
+
+export function subscribeSplitFoldersFromRtdb(
+  databaseUrl: string,
+  uid: string,
+  onData: (groups: SplitFolderGroup[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  try {
+    const { db } = getRealtimeDb(databaseUrl);
+    const splitRef = ref(db, `dualdrive/users/${uid}/splitFolders`);
+    return onValue(
+      splitRef,
+      (snapshot) => {
+        const val = snapshot.val();
+        if (!val || typeof val !== 'object') {
+          onData([]);
+          return;
+        }
+        const groups: SplitFolderGroup[] = [];
+        for (const [key, entry] of Object.entries(val as Record<string, unknown>)) {
+          if (!entry || typeof entry !== 'object') continue;
+          const obj = entry as Record<string, unknown>;
+          const id = typeof obj.id === 'string' && obj.id ? obj.id : key;
+          const name = typeof obj.name === 'string' && obj.name ? obj.name : 'Folder';
+          const members = normalizeSplitFolderMembers(obj.members);
+          if (!id || members.length === 0) continue;
+          groups.push({
+            id,
+            name,
+            ...(typeof obj.pathLabel === 'string' && obj.pathLabel
+              ? { pathLabel: obj.pathLabel }
+              : {}),
+            members,
+            updatedAt:
+              typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt)
+                ? obj.updatedAt
+                : Date.now(),
+          });
+        }
+        groups.sort((a, b) => b.updatedAt - a.updatedAt);
+        onData(groups);
+      },
+      (err) => {
+        if (onError) onError(translateRtdbError(err));
+      }
+    );
+  } catch (err) {
+    if (onError) onError(translateRtdbError(err));
+    return () => {};
+  }
+}
+
+export async function upsertSplitFolderGroupInRtdb(
+  uid: string,
+  group: SplitFolderGroup,
+  databaseUrl?: string
+): Promise<void> {
+  const { db } = getRealtimeDb(databaseUrl);
+  const members = normalizeSplitFolderMembers(group.members);
+  if (!group.id || members.length === 0) return;
+  const payload = {
+    id: group.id,
+    name: group.name.trim() || 'Folder',
+    ...(group.pathLabel?.trim() ? { pathLabel: group.pathLabel.trim() } : {}),
+    members: members.map((m) => ({
+      accountId: m.accountId,
+      folderId: m.folderId,
+      ...(m.accountName ? { accountName: m.accountName } : {}),
+      ...(m.accountEmail ? { accountEmail: m.accountEmail } : {}),
+    })),
+    updatedAt: group.updatedAt || Date.now(),
+  };
+  await set(ref(db, `dualdrive/users/${uid}/splitFolders/${group.id}`), payload);
+}
+
+export async function removeSplitFolderGroupFromRtdb(
+  uid: string,
+  groupId: string,
+  databaseUrl?: string
+): Promise<void> {
+  const { db } = getRealtimeDb(databaseUrl);
+  await remove(ref(db, `dualdrive/users/${uid}/splitFolders/${groupId}`));
+}
+
 
 

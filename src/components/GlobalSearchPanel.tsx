@@ -8,6 +8,7 @@ import {
   formatDate,
   getFileIconMeta,
   isFolder,
+  isHiddenCollectionStorageFolder,
 } from '../utils/formatters';
 import { DriveApiHelpBanner, isDriveApiDisabledError } from './DriveApiHelpBanner';
 
@@ -15,6 +16,7 @@ interface GlobalSearchPanelProps {
   configured: boolean;
   accounts: DriveAccountConfig[];
   savedFolders?: SavedFolderRecord[];
+  hiddenItemIds?: Set<string>;
   onPreview: (file: DriveFile, pool?: DriveFile[]) => void;
   onTransferToAccount: (file: DriveFile, targetAccountId: string, mode: 'copy' | 'move') => void;
   onTransferToSavedFolder?: (
@@ -30,6 +32,7 @@ export function GlobalSearchPanel({
   configured,
   accounts,
   savedFolders = [],
+  hiddenItemIds,
   onPreview,
   onTransferToAccount,
   onTransferToSavedFolder,
@@ -90,7 +93,13 @@ export function GlobalSearchPanel({
         if (!res.ok) {
           throw new Error(data.error || 'Globalne wyszukiwanie nie powiodło się.');
         }
-        setResults(data.files || []);
+        const filtered = (data.files || []).filter((f) => {
+          if (isHiddenCollectionStorageFolder(f.name)) return false;
+          if (hiddenItemIds?.has(f.id)) return false;
+          if (hiddenItemIds && f.parents?.some((p) => hiddenItemIds.has(p))) return false;
+          return true;
+        });
+        setResults(filtered);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Globalne wyszukiwanie nie powiodło się.');
       } finally {
@@ -99,7 +108,7 @@ export function GlobalSearchPanel({
     }, 260);
 
     return () => clearTimeout(timer);
-  }, [query, configured]);
+  }, [query, configured, hiddenItemIds]);
 
   return (
     <section className="mb-3 rounded-2xl border border-[#E1E3E1] bg-white shadow-sm">
@@ -142,8 +151,10 @@ export function GlobalSearchPanel({
                       const orderIdx = accounts.findIndex((a) => a.id === acc.id) + 1;
                       return (
                         <option key={`acc:${acc.id}`} value={`acc:${acc.id}`}>
-                          #{orderIdx} {acc.name}
-                          {acc.email ? ` (${acc.email})` : ''}
+                          #{orderIdx} {acc.email?.trim() || acc.name}
+                          {acc.email?.trim() && acc.name && acc.name !== acc.email.trim()
+                            ? ` (${acc.name})`
+                            : ''}
                         </option>
                       );
                     })}
