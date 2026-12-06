@@ -5,20 +5,8 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-function resolveBasePath(): string {
-  const explicit = process.env.VITE_BASE_PATH?.trim();
-  if (explicit === './' || explicit === '.') {
-    return './';
-  }
-  if (explicit) {
-    const withLeading = explicit.startsWith('/') ? explicit : `/${explicit}`;
-    return withLeading.endsWith('/') ? withLeading : `${withLeading}/`;
-  }
-  return '/';
-}
-
 export default defineConfig(() => {
-  const base = resolveBasePath();
+  const base = '/';
 
   return {
     base,
@@ -108,7 +96,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
         },
       }),

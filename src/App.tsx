@@ -17,12 +17,18 @@ import {
   TextPromptModal,
 } from './components/ActionModals';
 import { AppLogo } from './components/AppLogo';
+import { FaceIdLockScreen } from './components/FaceIdLockScreen';
 import { GlobalSearchPanel } from './components/GlobalSearchPanel';
 import { LoginScreen } from './components/LoginScreen';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PreviewModal } from './components/PreviewModal';
 import { PublicSharedView } from './components/PublicSharedView';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import {
+  SequentialAccountFixModal,
+  type ReconcileProgressState,
+  type SequentialAccountStep,
+} from './components/SequentialAccountFixModal';
 import { SetupModal } from './components/SetupModal';
 import {
   AddToSharedCollectionModal,
@@ -51,21 +57,24 @@ import {
   fetchMySharedCollectionsFromServer,
   formatShareCode,
   getCachedAuthUser,
-  getConfiguredApiBaseUrl,
   getCurrentIdToken,
   getDefaultDriveOAuthToken,
   getDriveOAuthTokenForAccount,
   getExplicitDriveOAuthForAccount,
   getSavedRtdbUrl,
+  getStrictDriveOAuthForAccount,
+  invalidateDriveOAuthToken,
   isAdminEmail,
   isBrowserOnlyDriveMode,
   normalizeShareCode,
+  pruneExpiredDriveOAuthTokens,
+  publishSharedCollectionToPublicRtdb,
   readJsonSafe,
   removeFolderFromRtdb,
+  removePublicSharedMediaItemFromRtdb,
   removeSharedCollectionFromRtdb,
   removeSplitFolderGroupFromRtdb,
   removeStarredFromRtdb,
-  resolveApiUrl,
   saveAccountsToRtdb,
   saveCachedAuthUser,
   saveShareToRtdb,
@@ -89,6 +98,7 @@ import {
 } from './firebase';
 import { downloadItemsAsZip } from './utils/authorizedMedia';
 import { uploadFileDirectlyToGoogleDrive } from './utils/driveBrowserApi';
+import { syncSharedCollectionPublicMedia } from './utils/publicShareMedia';
 import type { AuthUserSummary, UserAccessEvaluation } from './firebase';
 import type {
   AccountStorageInfo,
@@ -121,6 +131,7 @@ import {
   normalizeToUploadBatch,
   type ExtractedUploadBatch,
 } from './utils/folderUpload';
+import { shouldLockWithFaceId } from './utils/biometricLock';
 
 const ACCOUNTS_STORAGE_KEY = 'dualdrive_accounts_v2';
 const VIEW_MODE_KEY = 'dualdrive_view_mode';
@@ -182,8 +193,12 @@ function AuthenticatedApp() {
   const [authLoading, setAuthLoading] = useState(true);
   const [authUser, setAuthUser] = useState<AuthUserSummary | null>(null);
   const [sessionReady, setSessionReady] = useState(false);
+  const [isBiometricLocked, setIsBiometricLocked] = useState(false);
+  const biometricCheckedUidRef = useRef<string | null>(null);
 
   const [status, setStatus] = useState<ServiceStatus | null>(null);
+  const statusRef = useRef<ServiceStatus | null>(null);
+  statusRef.current = status;
   const [viewMode, setViewMode] = useState<ViewMode>(loadInitialViewMode);
 
   const [accounts, setAccounts] = useState<DriveAccountConfig[]>(loadInitialAccounts);
@@ -252,6 +267,22 @@ function AuthenticatedApp() {
   const [addToCollectionItems, setAddToCollectionItems] = useState<DriveFile[] | null>(null);
   const [deleteCollectionTarget, setDeleteCollectionTarget] = useState<SharedCollection | null>(null);
   const [driveTokensVersion, setDriveTokensVersion] = useState(0);
+  const [sequentialFixModalOpen, setSequentialFixModalOpen] = useState(false);
+  const [sequentialConnectingKey, setSequentialConnectingKey] = useState<string | null>(null);
+  const [sequentialConnectError, setSequentialConnectError] = useState<string | null>(null);
+  const [autoRunAfterLogin, setAutoRunAfterLogin] = useState(true);
+  const autoRunAfterLoginRef = useRef(true);
+  autoRunAfterLoginRef.current = autoRunAfterLogin;
+  const reconcileRunningRef = useRef(false);
+  const [reconcileState, setReconcileState] = useState<ReconcileProgressState>({
+    phase: 'idle',
+    scannedFolders: 0,
+    foundCount: 0,
+    movedCount: 0,
+    failedCount: 0,
+    skippedCount: 0,
+    missingEmails: [],
+  });
 
   const [rtdbUrl] = useState<string>(getSavedRtdbUrl);
   const [rtdbError, setRtdbError] = useState<string | null>(null);
@@ -265,6 +296,9 @@ function AuthenticatedApp() {
   const [unifiedLoading, setUnifiedLoading] = useState(false);
   const [unifiedError, setUnifiedError] = useState<string | null>(null);
   const [unifiedNeedsOAuth, setUnifiedNeedsOAuth] = useState(false);
+  const [unifiedAccountErrors, setUnifiedAccountErrors] = useState<
+    Record<string, { needsOAuth?: boolean; error?: string }>
+  >({});
   const [unifiedSearchQuery, setUnifiedSearchQuery] = useState('');
   const unifiedSearchRef = useRef(unifiedSearchQuery);
   unifiedSearchRef.current = unifiedSearchQuery;
@@ -343,6 +377,7 @@ function AuthenticatedApp() {
     accountName: string;
     accountEmail?: string;
     actionSummary: string;
+    requireExactAccount?: boolean;
     retry: (oauthToken: string) => void;
   } | null>(null);
   const [oauthConnectBusy, setOAuthConnectBusy] = useState(false);
@@ -382,6 +417,7 @@ function AuthenticatedApp() {
 
   const persistAccounts = useCallback(
     async (nextAccounts: DriveAccountConfig[]) => {
+      accountsRef.current = nextAccounts;
       setAccounts(nextAccounts);
       localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(nextAccounts));
       if (!authUserUid) return;
@@ -438,6 +474,8 @@ function AuthenticatedApp() {
         setApprovedUids(new Set());
         setAccessEvaluation({ status: 'checking', request: null });
         setSetupOpen(false);
+        setIsBiometricLocked(false);
+        biometricCheckedUidRef.current = null;
         return;
       }
 
@@ -475,14 +513,15 @@ function AuthenticatedApp() {
 
   const handleLogout = useCallback(async () => {
     try {
+      await signOutFirebase().catch(() => {});
       if (!isBrowserOnlyDriveMode()) {
-        const apiBase = getConfiguredApiBaseUrl();
-        await fetch(resolveApiUrl('/api/auth/logout'), {
+        await fetch('/api/auth/logout', {
           method: 'POST',
           headers: { 'X-Requested-With': 'DualDrive' },
-          credentials: apiBase ? 'omit' : 'same-origin',
+          credentials: 'same-origin',
         }).catch(() => {});
       }
+    } finally {
       localStorage.removeItem(ACCOUNTS_STORAGE_KEY);
       setAccounts([]);
       setAccountStorageMap({});
@@ -495,11 +534,32 @@ function AuthenticatedApp() {
       setActiveCollectionId(null);
       setUnifiedBreadcrumbs([]);
       setUnifiedFiles([]);
-      await signOutFirebase();
-    } catch {
-      // Ignore logout failure
+      setUnifiedNeedsOAuth(false);
+      setUnifiedAccountErrors({});
+      setStatus(null);
+      setIsBiometricLocked(false);
+      biometricCheckedUidRef.current = null;
+      setSessionReady(false);
+      setAuthUser(null);
     }
   }, []);
+
+  // Gate mobile sessions behind Face ID / backup PIN lock screen on startup
+  useEffect(() => {
+    if (!authUserUid || !sessionReady || !isAccessApproved) {
+      if (!authUserUid) {
+        biometricCheckedUidRef.current = null;
+        setIsBiometricLocked(false);
+      }
+      return;
+    }
+    if (biometricCheckedUidRef.current !== authUserUid) {
+      biometricCheckedUidRef.current = authUserUid;
+      if (shouldLockWithFaceId(authUserUid)) {
+        setIsBiometricLocked(true);
+      }
+    }
+  }, [authUserUid, sessionReady, isAccessApproved]);
 
   // Enforce Firebase approval check before unlocking the main app
   useEffect(() => {
@@ -644,12 +704,16 @@ function AuthenticatedApp() {
 
   const fetchStatus = useCallback(async () => {
     try {
+      pruneExpiredDriveOAuthTokens();
       const res = await authorizedFetch('/api/drive/status');
       const data = await readJsonSafe<ServiceStatus>(
         res,
         'Nie udało się odczytać statusu połączenia Google Drive.'
       );
       setStatus(data);
+      if (data.oauthRequired && accountsRef.current.some((a) => a.folderId.trim().length > 0)) {
+        setUnifiedNeedsOAuth(true);
+      }
     } catch {
       setStatus({
         configured: false,
@@ -772,12 +836,15 @@ function AuthenticatedApp() {
   const unifiedFetchSeqRef = useRef(0);
 
   const fetchUnifiedFiles = useCallback(async () => {
+    pruneExpiredDriveOAuthTokens();
     const reqSeq = ++unifiedFetchSeqRef.current;
     const valid = accountsRef.current.filter((a) => a.folderId.trim().length > 0);
     const crumbs = unifiedBreadcrumbsRef.current;
     if (valid.length === 0 && crumbs.length === 0) {
       setUnifiedFiles([]);
       setUnifiedError(null);
+      setUnifiedNeedsOAuth(false);
+      setUnifiedAccountErrors({});
       setUnifiedLoading(false);
       return;
     }
@@ -786,6 +853,7 @@ function AuthenticatedApp() {
     setUnifiedLoading(true);
     setUnifiedError(null);
     setUnifiedNeedsOAuth(false);
+    setUnifiedAccountErrors({});
 
     try {
       if (crumbs.length > 0) {
@@ -820,17 +888,21 @@ function AuthenticatedApp() {
         for (const m of matchedGroup?.members || []) pushTarget(m);
 
         const fetchTargetFiles = async (target: SplitFolderMember): Promise<{
+          accountId: string;
           files: DriveFile[];
           needsOAuth?: boolean;
           error?: string;
         }> => {
-          const targetAccInfo = resolveAccountInfo(target.accountId || activeCrumb.accountId);
+          const targetAccId = target.accountId || activeCrumb.accountId;
+          const targetAccInfo = resolveAccountInfo(targetAccId);
           const collected: DriveFile[] = [];
           let pageToken: string | null = null;
           let pageCount = 0;
 
           do {
-            if (reqSeq !== unifiedFetchSeqRef.current) return { files: [] };
+            if (reqSeq !== unifiedFetchSeqRef.current) {
+              return { accountId: targetAccId, files: [] };
+            }
             const params = new URLSearchParams();
             params.set('folderId', target.folderId);
             if (query) {
@@ -850,12 +922,29 @@ function AuthenticatedApp() {
               error?: string;
               code?: string;
             }>(res, 'Nie udało się wczytać folderu.');
-            if (reqSeq !== unifiedFetchSeqRef.current) return { files: [] };
+            if (reqSeq !== unifiedFetchSeqRef.current) {
+              return { accountId: targetAccId, files: [] };
+            }
             if (!res.ok) {
-              if (data.code === 'DRIVE_OAUTH_REQUIRED') {
-                return { files: collected, needsOAuth: true, error: data.error };
+              const isBrowserAuthMissing =
+                statusRef.current?.mode === 'browser-oauth' &&
+                !targetAccInfo.explicitToken &&
+                (res.status === 403 || res.status === 404);
+              const isOAuth =
+                data.code === 'DRIVE_OAUTH_REQUIRED' ||
+                res.status === 401 ||
+                isBrowserAuthMissing;
+              if ((res.status === 401 || data.code === 'DRIVE_OAUTH_REQUIRED') && targetAccInfo.token) {
+                invalidateDriveOAuthToken(targetAccInfo.token);
               }
-              return { files: collected, error: data.error || 'Nie udało się wczytać folderu.' };
+              if (isOAuth) {
+                return { accountId: targetAccId, files: collected, needsOAuth: true, error: data.error };
+              }
+              return {
+                accountId: targetAccId,
+                files: collected,
+                error: data.error || 'Nie udało się wczytać folderu.',
+              };
             }
             const tagged = (data.files || []).map((f) => ({
               ...f,
@@ -880,11 +969,22 @@ function AuthenticatedApp() {
             }
           } while (pageToken && pageCount < 100);
 
-          return { files: collected };
+          return { accountId: targetAccId, files: collected };
         };
 
         const targetResults = await Promise.all(targets.map(fetchTargetFiles));
         if (reqSeq !== unifiedFetchSeqRef.current) return;
+
+        const nextAccErrors: Record<string, { needsOAuth?: boolean; error?: string }> = {};
+        for (const tr of targetResults) {
+          if (tr.accountId && (tr.needsOAuth || tr.error)) {
+            nextAccErrors[tr.accountId] = {
+              ...(tr.needsOAuth ? { needsOAuth: true } : {}),
+              ...(tr.error ? { error: tr.error } : {}),
+            };
+          }
+        }
+        setUnifiedAccountErrors(nextAccErrors);
 
         const allFilesRaw = targetResults.flatMap((r) => r.files);
         if (allFilesRaw.length === 0) {
@@ -1000,10 +1100,36 @@ function AuthenticatedApp() {
           files?: DriveFile[];
           error?: string;
           code?: string;
+          accountErrors?: Record<string, { status?: number; code?: string; error?: string }>;
         }>(res, 'Nie udało się połączyć plików z kont.');
         if (reqSeq !== unifiedFetchSeqRef.current) return;
+
+        if (data.accountErrors && typeof data.accountErrors === 'object') {
+          const mappedErrors: Record<string, { needsOAuth?: boolean; error?: string }> = {};
+          for (const [accId, info] of Object.entries(data.accountErrors)) {
+            if (!info) continue;
+            const isOAuth = info.code === 'DRIVE_OAUTH_REQUIRED' || info.status === 401;
+            mappedErrors[accId] = {
+              ...(isOAuth ? { needsOAuth: true } : {}),
+              ...(info.error ? { error: info.error } : {}),
+            };
+            if (info.status === 401) {
+              const badExplicit = resolveAccountInfo(accId).explicitToken;
+              if (badExplicit) invalidateDriveOAuthToken(badExplicit);
+            }
+          }
+          setUnifiedAccountErrors(mappedErrors);
+        }
+
         if (!res.ok) {
-          if (data.code === 'DRIVE_OAUTH_REQUIRED') {
+          if (data.code === 'DRIVE_OAUTH_REQUIRED' || res.status === 401) {
+            const defTok = getDefaultDriveOAuthToken()?.accessToken;
+            if (defTok && res.status === 401 && data.accountErrors && Object.keys(data.accountErrors).length > 0) {
+              const any401 = Object.values(data.accountErrors).some((e) => e.status === 401);
+              if (any401) {
+                invalidateDriveOAuthToken(defTok);
+              }
+            }
             setUnifiedNeedsOAuth(true);
             setUnifiedFiles([]);
             setUnifiedLoading(false);
@@ -1113,7 +1239,28 @@ function AuthenticatedApp() {
     });
   }, [authUserUid, sessionReady, isAccessApproved, fetchStatus, fetchUnifiedFiles, refreshAccountsStorage]);
 
-  // Keep backend public /shared store synced with user's collections and current tokens once hydrated
+  // Proactively detect expired Google Drive OAuth tokens when tab regains focus or periodically
+  useEffect(() => {
+    if (!authUserUid || !sessionReady || !isAccessApproved) return;
+    const checkExpiry = () => {
+      pruneExpiredDriveOAuthTokens();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        checkExpiry();
+      }
+    };
+    window.addEventListener('focus', checkExpiry);
+    document.addEventListener('visibilitychange', onVisibility);
+    const intervalId = window.setInterval(checkExpiry, 60_000);
+    return () => {
+      window.removeEventListener('focus', checkExpiry);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(intervalId);
+    };
+  }, [authUserUid, sessionReady, isAccessApproved]);
+
+  // Keep backend & dysk-public Firebase synced with user's collections and cached media once hydrated
   useEffect(() => {
     if (!authUserUid || !sessionReady || !isAccessApproved || !sharedCollectionsHydrated) return;
     if (sharedCollections.length === 0) return;
@@ -1127,6 +1274,15 @@ function AuthenticatedApp() {
       }
     }
     void syncSharedCollectionsToServer(sharedCollections, tokenMap);
+    for (const col of sharedCollections) {
+      void publishSharedCollectionToPublicRtdb(col).catch(() => {});
+      void syncSharedCollectionPublicMedia(col, {
+        resolveToken: (accId, accEmail) => {
+          if (accId && tokenMap[accId]) return tokenMap[accId];
+          return getDriveOAuthTokenForAccount(accId, accEmail)?.accessToken ?? null;
+        },
+      });
+    }
   }, [
     authUserUid,
     sessionReady,
@@ -1485,9 +1641,132 @@ function AuthenticatedApp() {
       accountName: acc?.name || 'Dysk Google',
       accountEmail: acc?.email || '',
       explicitToken: explicit?.accessToken || null,
+      explicitEmail: explicit?.email || '',
       token: anyToken?.accessToken || null,
     };
   };
+
+  const resolveWriteAccountInfo = (accountId?: string) => {
+    const validAccs = accountsRef.current.filter((a) => a.folderId.trim().length > 0);
+    const acc = accountsRef.current.find((a) => a.id === accountId) || null;
+    const primaryUserEmailNorm = (authUser?.email || '').trim().toLowerCase();
+    const primaryAcc =
+      (primaryUserEmailNorm
+        ? validAccs.find((a) => a.email.trim().toLowerCase() === primaryUserEmailNorm)
+        : null) ||
+      validAccs[0] ||
+      null;
+    const isPrimaryAccount = Boolean(
+      !acc ||
+        (primaryAcc && acc.id === primaryAcc.id) ||
+        (primaryUserEmailNorm &&
+          acc.email.trim().toLowerCase() === primaryUserEmailNorm)
+    );
+    const strict = getStrictDriveOAuthForAccount(
+      acc?.id || accountId,
+      acc?.email,
+      isPrimaryAccount
+    );
+    const def = getDefaultDriveOAuthToken();
+    const allowDefaultFallback = Boolean(
+      def &&
+        ((acc?.email &&
+          def.email.trim().toLowerCase() === acc.email.trim().toLowerCase()) ||
+          (!acc?.email && isPrimaryAccount))
+    );
+    return {
+      account: acc,
+      accountName: acc?.name || 'Dysk Google',
+      accountEmail: acc?.email || '',
+      isPrimaryAccount,
+      allowDefaultFallback,
+      token: strict?.accessToken || null,
+      tokenEmail: strict?.email || '',
+    };
+  };
+
+  const resolveTokenForExactEmail = (rawEmail?: string | null): string | null => {
+    const emailNorm = (rawEmail || '').trim().toLowerCase();
+    if (!emailNorm) return null;
+    const explicit = getExplicitDriveOAuthForAccount(undefined, emailNorm);
+    if (explicit?.accessToken) return explicit.accessToken;
+    const def = getDefaultDriveOAuthToken();
+    if (def?.accessToken && def.email.trim().toLowerCase() === emailNorm) {
+      return def.accessToken;
+    }
+    const matchingAcc = accountsRef.current.find(
+      (a) => a.email.trim().toLowerCase() === emailNorm
+    );
+    if (matchingAcc) {
+      const info = resolveWriteAccountInfo(matchingAcc.id);
+      if (info.token) return info.token;
+    }
+    return null;
+  };
+
+  const visibleMisownedCount = useMemo(() => {
+    let count = 0;
+    for (const item of unifiedFiles) {
+      if (!item.id || isFolder(item.mimeType, item.shortcutDetails)) continue;
+      if (item.mimeType === 'application/vnd.google-apps.shortcut') continue;
+      const acc = accounts.find((a) => a.id === item.sourceAccountId);
+      const targetEmail = (acc?.email || item.sourceAccountEmail || '').trim().toLowerCase();
+      const ownerEmail = (item.owners?.[0]?.emailAddress || '').trim().toLowerCase();
+      if (targetEmail && ownerEmail && ownerEmail !== targetEmail) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [unifiedFiles, accounts]);
+
+  const sequentialAccountSteps = useMemo<SequentialAccountStep[]>(() => {
+    void driveTokensVersion;
+    const steps: SequentialAccountStep[] = [];
+    const seenEmails = new Set<string>();
+    const valid = accounts.filter((a) => a.folderId.trim().length > 0);
+    for (const acc of valid) {
+      const emailClean = acc.email.trim();
+      const emailLower = emailClean.toLowerCase();
+      if (emailLower) seenEmails.add(emailLower);
+      const writeInfo = resolveWriteAccountInfo(acc.id);
+      steps.push({
+        key: `acc:${acc.id}`,
+        accountId: acc.id,
+        label: acc.name || 'Dysk Google',
+        email: emailClean,
+        roleLabel: 'Konto zapisu (dysk)',
+        connected: Boolean(writeInfo.token),
+      });
+    }
+
+    const extraOwnerEmails = new Set<string>(reconcileState.missingEmails);
+    for (const item of unifiedFiles) {
+      if (isFolder(item.mimeType, item.shortcutDetails)) continue;
+      const acc = accounts.find((a) => a.id === item.sourceAccountId);
+      const targetEmail = (acc?.email || '').trim().toLowerCase();
+      const ownerEmail = (item.owners?.[0]?.emailAddress || '').trim();
+      const ownerLower = ownerEmail.toLowerCase();
+      if (ownerLower && targetEmail && ownerLower !== targetEmail && !seenEmails.has(ownerLower)) {
+        extraOwnerEmails.add(ownerLower);
+      }
+    }
+
+    for (const extraEmail of extraOwnerEmails) {
+      const norm = extraEmail.trim().toLowerCase();
+      if (!norm || seenEmails.has(norm)) continue;
+      seenEmails.add(norm);
+      const connected = Boolean(resolveTokenForExactEmail(norm));
+      steps.push({
+        key: `email:${norm}`,
+        label: norm.split('@')[0] || norm,
+        email: norm,
+        roleLabel: 'Właściciel wykrytych plików',
+        connected,
+      });
+    }
+
+    return steps;
+  }, [accounts, unifiedFiles, reconcileState.missingEmails, driveTokensVersion]);
 
   const resolveTargetsForFolder = (
     folderId: string,
@@ -1617,7 +1896,7 @@ function AuthenticatedApp() {
     if (batch.files.length === 0 && batch.emptyFolders.length === 0) return;
 
     const CHUNK_SIZE = 2 * 1024 * 1024;
-    const accInfo = resolveAccountInfo(accountId);
+    const accInfo = resolveWriteAccountInfo(accountId);
     const driveOAuthToken = explicitTokenOverride || accInfo.token;
     const summaryLabel = getUploadBatchSummaryLabel(batch);
 
@@ -1627,6 +1906,7 @@ function AuthenticatedApp() {
         accountId: accInfo.account?.id || accountId || '',
         accountName: accInfo.account?.name || targetLabel,
         accountEmail: accInfo.accountEmail,
+        requireExactAccount: !accInfo.allowDefaultFallback,
         actionSummary:
           batch.files.length === 1 && batch.rootFolderNames.length === 0
             ? `Wysyłanie pliku: ${batch.files[0].file.name}`
@@ -1688,6 +1968,7 @@ function AuthenticatedApp() {
           accountId: accInfo.account?.id || accountId || '',
           accountName: accInfo.account?.name || targetLabel,
           accountEmail: accInfo.accountEmail,
+          requireExactAccount: !accInfo.allowDefaultFallback,
           actionSummary: summary,
           retry: (newToken) => {
             uploadBatchDirectly(batch, targetFolderId, targetLabel, accountId, newToken, options);
@@ -1939,7 +2220,7 @@ function AuthenticatedApp() {
             }
             formData.append('file', file);
             const result = await sendFormUploadWithProgress(
-              resolveApiUrl(`/api/drive/upload?parentId=${encodeURIComponent(entryParentId)}`),
+              `/api/drive/upload?parentId=${encodeURIComponent(entryParentId)}`,
               formData,
               token,
               driveOAuthToken,
@@ -2053,7 +2334,7 @@ function AuthenticatedApp() {
             }
 
             const chunkResult = await sendRawChunkWithProgress(
-              resolveApiUrl(`/api/drive/upload/chunk/${encodeURIComponent(sessionId)}`),
+              `/api/drive/upload/chunk/${encodeURIComponent(sessionId)}`,
               chunkBlob,
               chunkHeaders,
               (loadedInChunk) => {
@@ -2216,7 +2497,7 @@ function AuthenticatedApp() {
       return;
     }
 
-    const accInfo = resolveAccountInfo(accountId);
+    const accInfo = resolveWriteAccountInfo(accountId);
     const driveOAuthToken = explicitTokenOverride || accInfo.token;
     const summaryLabel = getUploadBatchSummaryLabel(batch);
 
@@ -2227,6 +2508,7 @@ function AuthenticatedApp() {
         accountId: accInfo.account?.id || accountId || '',
         accountName: accInfo.account?.name || targetLabel,
         accountEmail: accInfo.accountEmail,
+        requireExactAccount: !accInfo.allowDefaultFallback,
         actionSummary: `Wysyłanie (${summaryLabel}) do: ${targetLabel}`,
         retry: (newToken) => {
           void prepareUploadAndCheckConflicts(
@@ -2578,6 +2860,462 @@ function AuthenticatedApp() {
     return targetParentId;
   };
 
+  const runAutoReconcileAcrossAccounts = async () => {
+    if (reconcileRunningRef.current) return;
+    reconcileRunningRef.current = true;
+    const batchId = `reconcile-${Date.now()}`;
+    const EXPORTABLE_WORKSPACE_MIMES = new Set([
+      'application/vnd.google-apps.document',
+      'application/vnd.google-apps.spreadsheet',
+      'application/vnd.google-apps.presentation',
+      'application/vnd.google-apps.drawing',
+    ]);
+
+    try {
+      const valid = accountsRef.current.filter((a) => a.folderId.trim().length > 0);
+      if (valid.length === 0) return;
+
+      setReconcileState({
+        phase: 'scanning',
+        scannedFolders: 0,
+        foundCount: 0,
+        movedCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        currentLabel: 'Skanowanie folderów na podłączonych kontach...',
+        missingEmails: [],
+      });
+
+      interface ReconcileQueueItem {
+        file: DriveFile;
+        targetAcc: DriveAccountConfig;
+        targetToken: string;
+        ownerEmail: string;
+        ownerToken: string;
+        parentId: string;
+        segments: string[];
+      }
+
+      const missingEmailsSet = new Set<string>();
+      const queueMap = new Map<string, ReconcileQueueItem>();
+      let scannedFolders = 0;
+      let skippedCount = 0;
+
+      for (const acc of valid) {
+        const targetEmail = acc.email.trim().toLowerCase();
+        const writeInfo = resolveWriteAccountInfo(acc.id);
+        const readInfo = resolveAccountInfo(acc.id);
+        const scanToken =
+          writeInfo.token || readInfo.token || getDefaultDriveOAuthToken()?.accessToken || '';
+
+        if (!targetEmail) {
+          if (!writeInfo.token) {
+            missingEmailsSet.add(acc.name || acc.id);
+          }
+          continue;
+        }
+        if (!scanToken) {
+          missingEmailsSet.add(targetEmail);
+          continue;
+        }
+
+        const rootIds = Array.from(
+          new Set(
+            [
+              extractFolderIdFromInput(acc.folderId),
+              ...(acc.additionalFolders || []).map((lf) => extractFolderIdFromInput(lf.folderId)),
+            ].filter(Boolean)
+          )
+        );
+
+        const visitedFolders = new Set<string>();
+        const folderQueue: Array<{ folderId: string; segments: string[]; depth: number }> =
+          rootIds.map((id) => ({ folderId: id, segments: [], depth: 0 }));
+
+        while (folderQueue.length > 0) {
+          const current = folderQueue.shift()!;
+          if (!current.folderId || visitedFolders.has(current.folderId) || current.depth > 12) {
+            continue;
+          }
+          visitedFolders.add(current.folderId);
+          scannedFolders += 1;
+          setReconcileState((prev) => ({
+            ...prev,
+            scannedFolders,
+            currentLabel:
+              current.segments.length > 0
+                ? `${acc.email}: /${current.segments.join('/')}`
+                : `${acc.email}: folder główny`,
+          }));
+
+          const children = await listTargetFolderChildren(current.folderId, scanToken);
+          for (const child of children) {
+            if (!child.id) continue;
+            if (isHiddenCollectionStorageFolder(child.name)) continue;
+
+            if (isFolder(child.mimeType, child.shortcutDetails)) {
+              const effFolderId = getEffectiveDriveId(child);
+              if (effFolderId && !visitedFolders.has(effFolderId)) {
+                folderQueue.push({
+                  folderId: effFolderId,
+                  segments: [...current.segments, child.name || 'Folder'],
+                  depth: current.depth + 1,
+                });
+              }
+              continue;
+            }
+
+            if (child.mimeType === 'application/vnd.google-apps.shortcut') {
+              continue;
+            }
+
+            if (
+              child.mimeType?.startsWith('application/vnd.google-apps.') &&
+              !EXPORTABLE_WORKSPACE_MIMES.has(child.mimeType)
+            ) {
+              skippedCount += 1;
+              continue;
+            }
+
+            const ownerEmail = (child.owners?.[0]?.emailAddress || '').trim().toLowerCase();
+            if (!ownerEmail || ownerEmail === targetEmail) {
+              continue;
+            }
+
+            if (!writeInfo.token) {
+              missingEmailsSet.add(targetEmail);
+            }
+            const ownerToken = resolveTokenForExactEmail(ownerEmail);
+            if (!ownerToken) {
+              missingEmailsSet.add(ownerEmail);
+            }
+
+            if (writeInfo.token && ownerToken && !queueMap.has(child.id)) {
+              queueMap.set(child.id, {
+                file: child,
+                targetAcc: acc,
+                targetToken: writeInfo.token,
+                ownerEmail,
+                ownerToken,
+                parentId: current.folderId,
+                segments: current.segments,
+              });
+            }
+          }
+        }
+      }
+
+      const missingEmails = Array.from(missingEmailsSet);
+      const migrationQueue = Array.from(queueMap.values());
+
+      if (missingEmails.length > 0 && migrationQueue.length === 0) {
+        setReconcileState({
+          phase: 'error',
+          scannedFolders,
+          foundCount: 0,
+          movedCount: 0,
+          failedCount: 0,
+          skippedCount,
+          missingEmails,
+          message: `Zaloguj brakujące konta (${missingEmails.join(', ')}), aby odczytać i przenieść pliki.`,
+        });
+        setSequentialFixModalOpen(true);
+        return;
+      }
+
+      if (migrationQueue.length === 0) {
+        setReconcileState({
+          phase: 'done',
+          scannedFolders,
+          foundCount: 0,
+          movedCount: 0,
+          failedCount: 0,
+          skippedCount,
+          missingEmails,
+          message:
+            skippedCount > 0
+              ? `Wszystkie obsługiwane pliki są już na właściwych kontach (pominięto ${skippedCount} plików systemowych Google).`
+              : 'Wszystkie pliki są już zapisane na właściwych kontach.',
+        });
+        addToast({
+          type: 'info',
+          title: 'Wszystkie pliki są już na właściwych kontach',
+        });
+        return;
+      }
+
+      setTransfers((prev) => [
+        ...prev,
+        {
+          id: batchId,
+          fileName: `${migrationQueue.length} plików`,
+          mode: 'move',
+          targetLabel: 'Właściwe konta',
+          progress: 0,
+          status: 'active',
+          message: `Porządkowanie 0 / ${migrationQueue.length}...`,
+        },
+      ]);
+
+      setReconcileState({
+        phase: 'moving',
+        scannedFolders,
+        foundCount: migrationQueue.length,
+        movedCount: 0,
+        failedCount: 0,
+        skippedCount,
+        missingEmails,
+        currentLabel: migrationQueue[0]?.file.name || '',
+      });
+
+      const resolvedDestParentCache = new Map<string, string>();
+      const resolveDestParentForTarget = async (item: ReconcileQueueItem): Promise<string> => {
+        const cacheKey = `${item.targetAcc.id}:${item.parentId}`;
+        const cached = resolvedDestParentCache.get(cacheKey);
+        if (cached) return cached;
+
+        const targetRootIds = new Set(
+          [
+            extractFolderIdFromInput(item.targetAcc.folderId),
+            ...(item.targetAcc.additionalFolders || []).map((lf) =>
+              extractFolderIdFromInput(lf.folderId)
+            ),
+          ].filter(Boolean)
+        );
+        if (targetRootIds.has(item.parentId)) {
+          resolvedDestParentCache.set(cacheKey, item.parentId);
+          return item.parentId;
+        }
+
+        const matchedSplit = splitFoldersRef.current.find((grp) =>
+          grp.members.some((m) => m.folderId === item.parentId)
+        );
+        const existingTargetMember = matchedSplit?.members.find(
+          (m) => m.accountId === item.targetAcc.id && m.folderId
+        );
+        if (existingTargetMember?.folderId) {
+          resolvedDestParentCache.set(cacheKey, existingTargetMember.folderId);
+          return existingTargetMember.folderId;
+        }
+
+        // Check if target account can write directly into the same parent folder
+        try {
+          const metaRes = await authorizedFetch(
+            `/api/drive/meta/${encodeURIComponent(item.parentId)}`,
+            { driveOAuthToken: item.targetToken }
+          );
+          if (metaRes.ok) {
+            const metaData = await readJsonSafe<{ file?: DriveFile }>(metaRes, '');
+            const targetEmailNorm = item.targetAcc.email.trim().toLowerCase();
+            const parentOwnerNorm = (metaData.file?.owners?.[0]?.emailAddress || '')
+              .trim()
+              .toLowerCase();
+            const canAdd =
+              metaData.file?.capabilities?.canAddChildren === true ||
+              (Boolean(parentOwnerNorm) && parentOwnerNorm === targetEmailNorm);
+            if (canAdd) {
+              resolvedDestParentCache.set(cacheKey, item.parentId);
+              return item.parentId;
+            }
+          }
+        } catch {
+          // Fall back to mirroring the folder path on the target account
+        }
+
+        const ensured = await ensureFolderPathWithAncestors(
+          item.targetAcc.id,
+          item.segments,
+          item.targetToken
+        );
+        if (item.segments.length > 0 && ensured.targetParentId !== item.parentId) {
+          const folderName = item.segments[item.segments.length - 1];
+          const pathLabel = `/${item.segments.join('/')}`;
+          await linkSplitFolderTargets(folderName, pathLabel, [
+            {
+              accountId: item.targetAcc.id,
+              folderId: ensured.targetParentId,
+              accountName: item.targetAcc.name,
+              accountEmail: item.targetAcc.email,
+            },
+            {
+              accountId: item.targetAcc.id,
+              folderId: item.parentId,
+              accountName: item.targetAcc.name,
+              accountEmail: item.targetAcc.email,
+            },
+          ]);
+        }
+        resolvedDestParentCache.set(cacheKey, ensured.targetParentId);
+        return ensured.targetParentId;
+      };
+
+      let movedCount = 0;
+      let failedCount = 0;
+
+      for (let i = 0; i < migrationQueue.length; i += 1) {
+        const entry = migrationQueue[i];
+        const targetDestLabel = entry.targetAcc.email || entry.targetAcc.name;
+        const pct = Math.round(((i + 1) / migrationQueue.length) * 100);
+        setReconcileState((prev) => ({
+          ...prev,
+          currentLabel: `${entry.file.name} → ${targetDestLabel}`,
+        }));
+        setTransfers((prev) =>
+          prev.map((t) =>
+            t.id === batchId
+              ? {
+                  ...t,
+                  progress: pct,
+                  message: `Przenoszenie ${i + 1} / ${migrationQueue.length}: ${entry.file.name}`,
+                }
+              : t
+          )
+        );
+
+        try {
+          const destParentId = await resolveDestParentForTarget(entry);
+          const res = await authorizedFetch('/api/drive/transfer', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            driveOAuthToken: entry.targetToken,
+            body: JSON.stringify({
+              fileId: entry.file.id,
+              sourceParentId: entry.parentId,
+              targetParentId: destParentId,
+              mode: 'move',
+              sameAccount: false,
+              permanentDeleteSource: true,
+              sourceOAuthToken: entry.ownerToken,
+            }),
+          });
+          const data = await readJsonSafe<{ error?: string }>(
+            res,
+            'Nie udało się przenieść pliku na docelowe konto.'
+          );
+          if (!res.ok) {
+            throw new Error(data.error || 'Nie udało się przenieść pliku.');
+          }
+          movedCount += 1;
+        } catch {
+          failedCount += 1;
+        }
+
+        setReconcileState((prev) => ({
+          ...prev,
+          movedCount,
+          failedCount,
+        }));
+      }
+
+      const finalMsg =
+        missingEmails.length > 0
+          ? `Przeniesiono ${movedCount} plików. Zaloguj jeszcze: ${missingEmails.join(', ')}.`
+          : failedCount > 0
+          ? `Przeniesiono ${movedCount} plików na właściwe konta (${failedCount} z błędem).`
+          : `Gotowe! Przeniesiono ${movedCount} plików na właściwe konta w tych samych folderach.`;
+
+      setReconcileState({
+        phase: missingEmails.length > 0 ? 'error' : 'done',
+        scannedFolders,
+        foundCount: migrationQueue.length,
+        movedCount,
+        failedCount,
+        skippedCount,
+        missingEmails,
+        message: finalMsg,
+      });
+
+      setTransfers((prev) =>
+        prev.map((t) =>
+          t.id === batchId
+            ? {
+                ...t,
+                progress: 100,
+                status: failedCount > 0 && movedCount === 0 ? 'error' : 'completed',
+                message: finalMsg,
+              }
+            : t
+        )
+      );
+      setTimeout(() => dismissTransfer(batchId), 6000);
+
+      addToast({
+        type: failedCount > 0 && movedCount === 0 ? 'error' : 'success',
+        title: 'Porządkowanie kont zakończone',
+        description: finalMsg,
+      });
+
+      await fetchUnifiedFiles();
+      await refreshAccountsStorage();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Błąd porządkowania kont.';
+      setReconcileState((prev) => ({
+        ...prev,
+        phase: 'error',
+        message: msg,
+      }));
+      addToast({
+        type: 'error',
+        title: 'Błąd przenoszenia na właściwe konta',
+        description: msg,
+      });
+    } finally {
+      reconcileRunningRef.current = false;
+    }
+  };
+
+  const handleLoginSequentialStep = async (step: SequentialAccountStep) => {
+    setSequentialConnectError(null);
+    setSequentialConnectingKey(step.key);
+    try {
+      const entry = await connectDriveAccountOAuth(
+        step.accountId || undefined,
+        step.email || undefined
+      );
+      if (step.accountId && entry.email) {
+        const matchedAcc = accountsRef.current.find((a) => a.id === step.accountId);
+        if (matchedAcc && !matchedAcc.email.trim()) {
+          const updatedAccounts = accountsRef.current.map((a) =>
+            a.id === matchedAcc.id ? { ...a, email: entry.email } : a
+          );
+          await persistAccounts(updatedAccounts);
+        }
+      }
+
+      await Promise.all([
+        fetchStatus(),
+        fetchUnifiedFiles(),
+        refreshAccountsStorage(),
+      ]);
+
+      // Check synchronously if all configured accounts & extra owner emails are now connected
+      const valid = accountsRef.current.filter((a) => a.folderId.trim().length > 0);
+      const allAccountsReady = valid.every((acc) => {
+        const effEmail =
+          acc.id === step.accountId && !acc.email.trim() && entry.email
+            ? entry.email
+            : acc.email;
+        const matchedAcc = { ...acc, email: effEmail };
+        const primaryUserEmailNorm = (authUser?.email || '').trim().toLowerCase();
+        const isPrimary =
+          (primaryUserEmailNorm && effEmail.trim().toLowerCase() === primaryUserEmailNorm) ||
+          valid[0]?.id === matchedAcc.id;
+        return Boolean(getStrictDriveOAuthForAccount(matchedAcc.id, matchedAcc.email, isPrimary));
+      });
+      const allMissingEmailsReady = reconcileState.missingEmails.every((em) =>
+        Boolean(resolveTokenForExactEmail(em))
+      );
+
+      if (autoRunAfterLoginRef.current && allAccountsReady && allMissingEmailsReady) {
+        void runAutoReconcileAcrossAccounts();
+      }
+    } catch (err) {
+      setSequentialConnectError(translateAuthError(err).message);
+    } finally {
+      setSequentialConnectingKey(null);
+    }
+  };
+
   const ensureHiddenCollectionFolderOnAccount = async (
     accountId: string,
     collectionId: string,
@@ -2757,15 +3495,16 @@ function AuthenticatedApp() {
   ) => {
     if (assignments.length === 0) return;
 
-    // 1. Ensure OAuth tokens exist for every assigned account before starting split
+    // 1. Ensure strict per-account OAuth tokens exist for every assigned account before starting split
     for (const assignment of assignments) {
-      const info = resolveAccountInfo(assignment.accountId);
+      const info = resolveWriteAccountInfo(assignment.accountId);
       if (!info.token) {
         setOAuthConnectError(null);
         setPendingOAuthAction({
           accountId: info.account?.id || assignment.accountId,
           accountName: info.accountName,
           accountEmail: info.accountEmail,
+          requireExactAccount: !info.allowDefaultFallback,
           actionSummary: `Wysyłanie Split (${getUploadBatchSummaryLabel(
             assignment.batch
           )}) na konto: ${info.accountEmail || info.accountName}`,
@@ -2804,7 +3543,7 @@ function AuthenticatedApp() {
       }> = [];
 
       for (const assignment of assignments) {
-        const info = resolveAccountInfo(assignment.accountId);
+        const info = resolveWriteAccountInfo(assignment.accountId);
         const token = info.token;
         if (!token || !info.account) {
           throw new Error(`Brak autoryzacji dla konta ${info.accountEmail || info.accountName}.`);
@@ -2950,7 +3689,7 @@ function AuthenticatedApp() {
 
     const { accountId, targetFolderId, targetLabel, useDirectCurrentFolder, linkWithCurrentPath } =
       decision;
-    const accInfo = resolveAccountInfo(accountId);
+    const accInfo = resolveWriteAccountInfo(accountId);
 
     const runSingleUpload = async (token: string) => {
       let effectiveTargetId = targetFolderId;
@@ -3035,6 +3774,7 @@ function AuthenticatedApp() {
       accountId: accInfo.account?.id || accountId,
       accountName: accInfo.accountName,
       accountEmail: accInfo.accountEmail,
+      requireExactAccount: !accInfo.allowDefaultFallback,
       actionSummary: `Wysyłanie (${getUploadBatchSummaryLabel(batch)}) do: ${targetLabel}`,
       retry: (newToken) => {
         void runSingleUpload(newToken);
@@ -3083,7 +3823,7 @@ function AuthenticatedApp() {
       return;
     }
 
-    const targetAccInfo = resolveAccountInfo(opts.targetAccountId);
+    const targetAccInfo = resolveWriteAccountInfo(opts.targetAccountId);
     const targetToken = opts.explicitTokenOverride || targetAccInfo.token;
 
     if (!targetToken) {
@@ -3092,6 +3832,7 @@ function AuthenticatedApp() {
         accountId: targetAccInfo.account?.id || opts.targetAccountId || '',
         accountName: targetAccInfo.account?.name || opts.targetLabel,
         accountEmail: targetAccInfo.accountEmail,
+        requireExactAccount: !targetAccInfo.allowDefaultFallback,
         actionSummary: `${opts.mode === 'move' ? 'Przenoszenie' : 'Kopiowanie'} ${
           items.length === 1 ? `„${items[0].name}”` : `${items.length} elementów`
         } do: ${opts.targetLabel}`,
@@ -3366,12 +4107,33 @@ function AuthenticatedApp() {
           if (oauthTriggered) return;
           const sourceAccInfo = resolveAccountInfo(unit.sourceAccountId);
           const sourceToken = sourceAccInfo.explicitToken || sourceAccInfo.token || '';
+          const sourceEmailNorm = (
+            sourceAccInfo.explicitEmail ||
+            sourceAccInfo.accountEmail ||
+            ''
+          )
+            .trim()
+            .toLowerCase();
+          const targetEmailNorm = (
+            targetAccInfo.tokenEmail ||
+            targetAccInfo.accountEmail ||
+            ''
+          )
+            .trim()
+            .toLowerCase();
           const sameAccount =
             Boolean(
               unit.sourceAccountId &&
                 opts.targetAccountId &&
                 unit.sourceAccountId === opts.targetAccountId
-            ) || Boolean(sourceToken && targetToken && sourceToken === targetToken);
+            ) ||
+            Boolean(
+              (!unit.sourceAccountId || !opts.targetAccountId) &&
+                sourceToken &&
+                targetToken &&
+                sourceToken === targetToken &&
+                (!sourceEmailNorm || !targetEmailNorm || sourceEmailNorm === targetEmailNorm)
+            );
 
           const res = await authorizedFetch('/api/drive/transfer', {
             method: 'POST',
@@ -3404,6 +4166,7 @@ function AuthenticatedApp() {
                 accountId: targetAccInfo.account?.id || opts.targetAccountId || '',
                 accountName: targetAccInfo.account?.name || opts.targetLabel,
                 accountEmail: targetAccInfo.accountEmail,
+                requireExactAccount: !targetAccInfo.allowDefaultFallback,
                 actionSummary: `Połącz konto Google, aby zapisać w: ${opts.targetLabel}`,
                 retry: (newToken) => {
                   void executeBatchTransfer(itemsToTransfer, {
@@ -3724,7 +4487,7 @@ function AuthenticatedApp() {
       return;
     }
 
-    const targetAccInfo = resolveAccountInfo(targetAccountId);
+    const targetAccInfo = resolveWriteAccountInfo(targetAccountId);
     const targetToken = explicitTokenOverride || targetAccInfo.token;
     if (!targetToken) {
       setOAuthConnectError(null);
@@ -3732,6 +4495,7 @@ function AuthenticatedApp() {
         accountId: targetAcc.id,
         accountName: targetAcc.name,
         accountEmail: targetAcc.email,
+        requireExactAccount: !targetAccInfo.allowDefaultFallback,
         actionSummary: `Przeniesienie folderu „${folderFile.name}” na konto: ${
           targetAcc.email || targetAcc.name
         }`,
@@ -3895,6 +4659,7 @@ function AuthenticatedApp() {
               accountId: targetAcc.id,
               accountName: targetAcc.name,
               accountEmail: targetAcc.email,
+              requireExactAccount: !targetAccInfo.allowDefaultFallback,
               actionSummary: `Połącz konto Google, aby zapisać folder w: ${targetLabel}`,
               retry: (newToken) => {
                 void handleChangeFolderAccount(folderFile, targetAccountId, opts, newToken);
@@ -4000,7 +4765,7 @@ function AuthenticatedApp() {
       activeCrumb?.id ||
       accounts.find((a) => a.id === targetAccountId)?.folderId ||
       '';
-    const accInfo = resolveAccountInfo(targetAccountId);
+    const accInfo = resolveWriteAccountInfo(targetAccountId);
     const driveOAuthToken = explicitTokenOverride || accInfo.token;
 
     if (!driveOAuthToken) {
@@ -4009,6 +4774,7 @@ function AuthenticatedApp() {
         accountId: accInfo.account?.id || targetAccountId,
         accountName: accInfo.accountName,
         accountEmail: accInfo.accountEmail,
+        requireExactAccount: !accInfo.allowDefaultFallback,
         actionSummary: `Tworzenie kopii pliku: ${file.name}`,
         retry: (newToken) => {
           void handleDuplicateItem(file, newToken);
@@ -4039,6 +4805,7 @@ function AuthenticatedApp() {
             accountId: accInfo.account?.id || targetAccountId,
             accountName: accInfo.accountName,
             accountEmail: accInfo.accountEmail,
+            requireExactAccount: !accInfo.allowDefaultFallback,
             actionSummary: `Połącz konto Google, aby utworzyć kopię: ${file.name}`,
             retry: (newToken) => {
               void handleDuplicateItem(file, newToken);
@@ -4257,7 +5024,11 @@ function AuthenticatedApp() {
     }
   };
 
-  const handleConfirmTextModal = async (name: string, chosenAccountId?: string) => {
+  const handleConfirmTextModal = async (
+    name: string,
+    chosenAccountId?: string,
+    explicitTokenOverride?: string
+  ) => {
     if (!promptModal) return;
     setModalBusy(true);
 
@@ -4276,28 +5047,71 @@ function AuthenticatedApp() {
     const accountLabel =
       (promptModal.mode === 'rename'
         ? promptModal.targetFile?.sourceAccountName || acc?.name || currentUnifiedCrumb?.accountName
+        : chosenAccountId && acc
+        ? acc.email || acc.name
         : currentUnifiedCrumb?.accountName || acc?.name || promptModal.targetFile?.sourceAccountName) ||
       'Dysk';
     const driveOAuthToken = resolveAccountInfo(acc?.id).token;
+    const writeAccInfo = resolveWriteAccountInfo(acc?.id);
+    const effectiveCreateToken = explicitTokenOverride || writeAccInfo.token;
 
     try {
       if (promptModal.mode === 'create-folder') {
-        const parentId = currentUnifiedCrumb?.id || acc?.folderId || '';
+        const matchedCrumbTarget = currentUnifiedCrumb?.extraTargets?.find(
+          (t) => t.accountId === acc?.id
+        )?.folderId;
+        const parentId = matchedCrumbTarget || currentUnifiedCrumb?.id || acc?.folderId || '';
         if (!parentId) {
           throw new Error('Brak wybranego konta lub folderu docelowego.');
+        }
+        if (!effectiveCreateToken) {
+          setModalBusy(false);
+          setOAuthConnectError(null);
+          setPendingOAuthAction({
+            accountId: writeAccInfo.account?.id || acc?.id || '',
+            accountName: writeAccInfo.accountName || accountLabel,
+            accountEmail: writeAccInfo.accountEmail,
+            requireExactAccount: !writeAccInfo.allowDefaultFallback,
+            actionSummary: `Tworzenie folderu „${name}” na koncie: ${
+              writeAccInfo.accountEmail || accountLabel
+            }`,
+            retry: (newToken) => {
+              void handleConfirmTextModal(name, chosenAccountId || acc?.id, newToken);
+            },
+          });
+          return;
         }
 
         const res = await authorizedFetch('/api/drive/folder', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          driveOAuthToken,
+          driveOAuthToken: effectiveCreateToken,
           body: JSON.stringify({ name, parentId }),
         });
-        const data = await readJsonSafe<{ file?: DriveFile; error?: string }>(
+        const data = await readJsonSafe<{ file?: DriveFile; error?: string; code?: string }>(
           res,
           'Nie udało się utworzyć folderu.'
         );
-        if (!res.ok) throw new Error(data.error || 'Nie udało się utworzyć folderu.');
+        if (!res.ok) {
+          if (data.code === 'DRIVE_OAUTH_REQUIRED' && !explicitTokenOverride) {
+            setModalBusy(false);
+            setOAuthConnectError(null);
+            setPendingOAuthAction({
+              accountId: writeAccInfo.account?.id || acc?.id || '',
+              accountName: writeAccInfo.accountName || accountLabel,
+              accountEmail: writeAccInfo.accountEmail,
+              requireExactAccount: !writeAccInfo.allowDefaultFallback,
+              actionSummary: `Połącz konto Google, aby utworzyć folder „${name}” w: ${
+                writeAccInfo.accountEmail || accountLabel
+              }`,
+              retry: (newToken) => {
+                void handleConfirmTextModal(name, chosenAccountId || acc?.id, newToken);
+              },
+            });
+            return;
+          }
+          throw new Error(data.error || 'Nie udało się utworzyć folderu.');
+        }
 
         if (authUserUid && data.file?.id) {
           const basePath =
@@ -4537,6 +5351,16 @@ function AuthenticatedApp() {
         reason={accessEvaluation.reason}
         existingRequest={accessEvaluation.request}
         onRecheck={() => setAccessCheckNonce((n) => n + 1)}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
+  if (isBiometricLocked) {
+    return (
+      <FaceIdLockScreen
+        uid={authUserUid}
+        onUnlock={() => setIsBiometricLocked(false)}
         onLogout={handleLogout}
       />
     );
@@ -4839,6 +5663,7 @@ function AuthenticatedApp() {
     };
     try {
       await saveSharedCollectionToRtdb(authUserUid, updated, rtdbUrl);
+      void removePublicSharedMediaItemFromRtdb(updated.code, itemId);
       const nextList = sharedCollectionsRef.current.map((c) =>
         c.id === updated.id ? updated : c
       );
@@ -4891,7 +5716,7 @@ function AuthenticatedApp() {
     accountId: string,
     explicitTokenOverride?: string
   ) => {
-    const accInfo = resolveAccountInfo(accountId);
+    const accInfo = resolveWriteAccountInfo(accountId);
     const label = accInfo.accountEmail || accInfo.accountName || 'Dysk Google';
     const token = explicitTokenOverride || accInfo.token;
     if (!token) {
@@ -4901,6 +5726,7 @@ function AuthenticatedApp() {
         accountId: accInfo.account?.id || accountId,
         accountName: accInfo.accountName,
         accountEmail: accInfo.accountEmail,
+        requireExactAccount: !accInfo.allowDefaultFallback,
         actionSummary: `Wysyłanie (${getUploadBatchSummaryLabel(batch)}) do folderu z kodem`,
         retry: (newToken) => {
           void startIsolatedCollectionUpload(collectionId, batch, accountId, newToken);
@@ -5251,11 +6077,37 @@ function AuthenticatedApp() {
           serviceConfigured={Boolean(status?.configured)}
           userEmail={authUser.email}
           needsDriveOAuth={unifiedNeedsOAuth}
-          onConnectDriveOAuth={() => {
+          accountErrors={unifiedAccountErrors}
+          accountSteps={sequentialAccountSteps}
+          misownedFilesCount={visibleMisownedCount}
+          reconcileBusy={
+            reconcileState.phase === 'scanning' || reconcileState.phase === 'moving'
+          }
+          onOpenSequentialFix={() => {
+            setSequentialConnectError(null);
+            setSequentialFixModalOpen(true);
+          }}
+          onLoginSequentialStep={(step) => {
+            void handleLoginSequentialStep(step);
+          }}
+          onConnectDriveOAuth={(requestedAccountId) => {
+            const activeCrumb = unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1];
+            const targetAccId =
+              requestedAccountId ||
+              activeCrumb?.accountId ||
+              (unifiedAccountFilter !== 'all' ? unifiedAccountFilter : '');
+            const matchedAcc = accounts.find((a) => a.id === targetAccId) || null;
             const firstAcc = accounts.find((a) => a.folderId.trim().length > 0) || accounts[0];
-            const hintEmail = authUserEmail || firstAcc?.email || '';
-            void connectDriveAccountOAuth(undefined, hintEmail)
-              .then(() => {
+            const effectiveAcc = matchedAcc || firstAcc;
+            const hintEmail = matchedAcc?.email || authUserEmail || firstAcc?.email || '';
+            void connectDriveAccountOAuth(effectiveAcc?.id || undefined, hintEmail)
+              .then((entry) => {
+                if (effectiveAcc?.id && !effectiveAcc.email.trim() && entry.email) {
+                  const updatedAccounts = accountsRef.current.map((a) =>
+                    a.id === effectiveAcc.id ? { ...a, email: entry.email } : a
+                  );
+                  void persistAccounts(updatedAccounts);
+                }
                 void fetchStatus();
                 void fetchUnifiedFiles();
                 void refreshAccountsStorage();
@@ -5264,10 +6116,11 @@ function AuthenticatedApp() {
                 const translated = translateAuthError(err);
                 setOAuthConnectError(translated);
                 setPendingOAuthAction({
-                  accountId: '',
-                  accountName: 'Konto Google Drive',
+                  accountId: effectiveAcc?.id || '',
+                  accountName: effectiveAcc?.name || 'Konto Google Drive',
                   accountEmail: hintEmail,
                   actionSummary: 'Potwierdź dostęp do Dysku Google w tej karcie',
+                  requireExactAccount: Boolean(matchedAcc?.email),
                   retry: () => {
                     void fetchStatus();
                     void fetchUnifiedFiles();
@@ -5497,6 +6350,7 @@ function AuthenticatedApp() {
           status={status}
           accounts={accounts}
           storageMap={accountStorageMap}
+          authUserUid={authUserUid}
           userEmail={authUser.email}
           rtdbError={rtdbError}
           rtdbUrl={rtdbUrl}
@@ -5508,8 +6362,34 @@ function AuthenticatedApp() {
           onSaveAccounts={handleSaveAccountsFromModal}
           onRefreshStatus={fetchStatus}
           onRefreshStorage={() => void refreshAccountsStorage()}
+          onTestFaceIdLock={() => {
+            setSetupOpen(false);
+            setIsBiometricLocked(true);
+          }}
           onLogout={handleLogout}
           onClose={() => setSetupOpen(false)}
+        />
+      )}
+
+      {sequentialFixModalOpen && (
+        <SequentialAccountFixModal
+          steps={sequentialAccountSteps}
+          visibleMisownedCount={visibleMisownedCount}
+          connectingKey={sequentialConnectingKey}
+          connectError={sequentialConnectError}
+          autoRunAfterLogin={autoRunAfterLogin}
+          onToggleAutoRun={setAutoRunAfterLogin}
+          reconcileState={reconcileState}
+          onLoginStep={(step) => {
+            void handleLoginSequentialStep(step);
+          }}
+          onRunReconcile={() => {
+            void runAutoReconcileAcrossAccounts();
+          }}
+          onClose={() => {
+            setSequentialConnectError(null);
+            setSequentialFixModalOpen(false);
+          }}
         />
       )}
 
@@ -5522,6 +6402,7 @@ function AuthenticatedApp() {
           currentFolderTarget={pendingUpload.currentFolderTarget}
           folderPathLabel={pendingUpload.folderPathLabel}
           defaultAccountId={pendingUpload.defaultAccountId}
+          primaryUserEmail={authUser.email}
           onConfirm={(decision) => handleConfirmUploadTarget(decision)}
           onClose={() => setPendingUpload(null)}
         />
@@ -5540,12 +6421,21 @@ function AuthenticatedApp() {
       {pendingOAuthAction &&
         (() => {
           const defaultEntry = getDefaultDriveOAuthToken();
+          const targetEmailNorm = (pendingOAuthAction.accountEmail || '').trim().toLowerCase();
+          const defaultMatchesTarget = Boolean(
+            defaultEntry &&
+              targetEmailNorm &&
+              defaultEntry.email.trim().toLowerCase() === targetEmailNorm
+          );
+          const allowFallbackBtn = Boolean(
+            defaultEntry && (!pendingOAuthAction.requireExactAccount || defaultMatchesTarget)
+          );
           return (
             <DriveOAuthConnectModal
               accountName={pendingOAuthAction.accountName}
               accountEmail={pendingOAuthAction.accountEmail}
               actionSummary={pendingOAuthAction.actionSummary}
-              fallbackConnectedEmail={defaultEntry?.email || null}
+              fallbackConnectedEmail={allowFallbackBtn ? defaultEntry?.email || null : null}
               busy={oauthConnectBusy}
               error={oauthConnectError?.message || null}
               errorCode={oauthConnectError?.code || null}
@@ -5557,6 +6447,17 @@ function AuthenticatedApp() {
                     pendingOAuthAction.accountId || undefined,
                     pendingOAuthAction.accountEmail
                   );
+                  if (pendingOAuthAction.accountId && entry.email) {
+                    const matchedAcc = accountsRef.current.find(
+                      (a) => a.id === pendingOAuthAction.accountId
+                    );
+                    if (matchedAcc && !matchedAcc.email.trim()) {
+                      const updatedAccounts = accountsRef.current.map((a) =>
+                        a.id === matchedAcc.id ? { ...a, email: entry.email } : a
+                      );
+                      void persistAccounts(updatedAccounts);
+                    }
+                  }
                   const retryFn = pendingOAuthAction.retry;
                   setPendingOAuthAction(null);
                   retryFn(entry.accessToken);
@@ -5567,7 +6468,7 @@ function AuthenticatedApp() {
                 }
               }}
               onUseFallback={
-                defaultEntry
+                allowFallbackBtn && defaultEntry
                   ? () => {
                       const retryFn = pendingOAuthAction.retry;
                       setPendingOAuthAction(null);
@@ -5724,21 +6625,77 @@ function AuthenticatedApp() {
             };
           });
           const effId = getEffectiveDriveId(infoTarget);
+          const isInfoFolder = isFolder(infoTarget.mimeType, infoTarget.shortcutDetails);
+          const activeCrumb = unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1];
           const currentAccId =
             infoTarget.sourceAccountId ||
-            unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1]?.accountId ||
+            activeCrumb?.accountId ||
             validAccounts[0]?.id ||
             '';
-          const isSplit = Boolean(infoTarget.splitTargets && infoTarget.splitTargets.length > 1);
-          const splitLabels = isSplit
-            ? Array.from(
-                new Set(
-                  (infoTarget.splitTargets || [])
-                    .map((m) => m.accountEmail || m.accountName || m.accountId)
-                    .filter(Boolean)
-                )
-              )
-            : undefined;
+
+          const formatMemberLabel = (m: SplitFolderMember): string => {
+            const matchedAcc = accounts.find((a) => a.id === m.accountId);
+            return (
+              m.accountEmail ||
+              matchedAcc?.email ||
+              m.accountName ||
+              matchedAcc?.name ||
+              m.accountId
+            );
+          };
+
+          let isSplit = false;
+          let splitLabels: string[] | undefined;
+
+          if (isInfoFolder) {
+            const folderTargets = resolveTargetsForFolder(
+              effId,
+              infoTarget.sourceAccountId,
+              infoTarget.sourceAccountName,
+              infoTarget.splitTargets
+            );
+            isSplit = folderTargets.length > 1;
+            if (isSplit) {
+              splitLabels = Array.from(
+                new Set(folderTargets.map(formatMemberLabel).filter(Boolean))
+              );
+            }
+          } else {
+            // For individual files: check whether parent folder (or active breadcrumb) is a Split folder
+            const parentIds = new Set(infoTarget.parents || []);
+            const matchedGroup = splitFolders.find(
+              (grp) =>
+                grp.members.length > 1 &&
+                (grp.members.some((m) => parentIds.has(m.folderId)) ||
+                  (activeCrumb &&
+                    (grp.members.some((m) => m.folderId === activeCrumb.id) ||
+                      activeCrumb.extraTargets?.some((t) =>
+                        grp.members.some((m) => m.folderId === t.folderId)
+                      ))))
+            );
+            const breadcrumbTargets =
+              activeCrumb?.extraTargets && activeCrumb.extraTargets.length > 1
+                ? activeCrumb.extraTargets
+                : [];
+            const effectiveParentTargets =
+              matchedGroup?.members && matchedGroup.members.length > 1
+                ? matchedGroup.members
+                : breadcrumbTargets;
+            if (effectiveParentTargets.length > 1) {
+              splitLabels = Array.from(
+                new Set(effectiveParentTargets.map(formatMemberLabel).filter(Boolean))
+              );
+            }
+          }
+
+          const matchedFileAcc = accounts.find((a) => a.id === currentAccId);
+          const fileStorageAccountLabel =
+            infoTarget.sourceAccountEmail ||
+            matchedFileAcc?.email ||
+            infoTarget.sourceAccountName ||
+            matchedFileAcc?.name ||
+            undefined;
+
           const isInsideCodeCol =
             unifiedNav === 'shared' &&
             Boolean(activeCollectionId) &&
@@ -5757,6 +6714,7 @@ function AuthenticatedApp() {
               }
               isSplitFolder={isSplit}
               splitAccountLabels={splitLabels}
+              fileStorageAccountLabel={fileStorageAccountLabel}
               isConfiguredRoot={isConfiguredAccountRootId(effId)}
               isVirtualCollectionItem={
                 isInsideCodeCol || isolatedCollectionItemIds.has(infoTarget.id)

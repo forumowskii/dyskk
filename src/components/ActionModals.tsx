@@ -511,6 +511,7 @@ interface FileInfoModalProps {
   folderPathLoading?: boolean;
   isSplitFolder?: boolean;
   splitAccountLabels?: string[];
+  fileStorageAccountLabel?: string;
   isConfiguredRoot?: boolean;
   isVirtualCollectionItem?: boolean;
   transferBusy?: boolean;
@@ -530,6 +531,7 @@ export function FileInfoModal({
   folderPathLoading = false,
   isSplitFolder = false,
   splitAccountLabels,
+  fileStorageAccountLabel,
   isConfiguredRoot = false,
   isVirtualCollectionItem = false,
   transferBusy = false,
@@ -664,11 +666,40 @@ export function FileInfoModal({
             <div className="flex items-center justify-between gap-4 border-b border-[#F0F4F9] pb-2">
               <dt className="text-[#5F6368]">Konto</dt>
               <dd className="truncate font-medium text-[#1F1F1F]">
-                {isSplitFolder && splitAccountLabels && splitAccountLabels.length > 1
+                {folder && isSplitFolder && splitAccountLabels && splitAccountLabels.length > 1
                   ? splitAccountLabels.join(' · ')
-                  : file.sourceAccountEmail || file.sourceAccountName || 'Dysk'}
+                  : fileStorageAccountLabel ||
+                    file.sourceAccountEmail ||
+                    file.sourceAccountName ||
+                    'Dysk'}
               </dd>
             </div>
+            {splitAccountLabels && splitAccountLabels.length > 1 && (
+              <div className="flex items-start justify-between gap-4 border-b border-[#F0F4F9] pb-2">
+                <dt className="shrink-0 text-[#5F6368]">Podział (Split)</dt>
+                <dd className="min-w-0 text-right font-medium text-[#0B57D0]">
+                  {folder ? (
+                    <span>
+                      Folder rozdzielony na {splitAccountLabels.length} kont:{' '}
+                      <span className="text-[#1F1F1F]">{splitAccountLabels.join(', ')}</span>
+                    </span>
+                  ) : (
+                    <span>
+                      Plik na koncie:{' '}
+                      <span className="text-[#1F1F1F]">
+                        {fileStorageAccountLabel ||
+                          file.sourceAccountEmail ||
+                          file.sourceAccountName ||
+                          'Dysk'}
+                      </span>
+                      <span className="mt-0.5 block text-[11px] text-[#5F6368]">
+                        Folder współdzielony (Split): {splitAccountLabels.join(', ')}
+                      </span>
+                    </span>
+                  )}
+                </dd>
+              </div>
+            )}
             <div className="flex items-center justify-between gap-4 border-b border-[#F0F4F9] pb-2">
               <dt className="text-[#5F6368]">Właściciel</dt>
               <dd className="truncate font-medium text-[#1F1F1F]">{owner}</dd>

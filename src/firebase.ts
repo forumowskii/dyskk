@@ -9,9 +9,9 @@ import {
   GoogleAuthProvider,
   indexedDBLocalPersistence,
   initializeAuth,
+  inMemoryPersistence,
   onAuthStateChanged,
   sendPasswordResetEmail,
-  setPersistence,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -36,7 +36,6 @@ import { handleBrowserDriveApi } from './utils/driveBrowserApi';
 
 export const ADMIN_EMAIL = 'forumowskyyy@gmail.com';
 export const DRIVE_OAUTH_SCOPES = ['https://www.googleapis.com/auth/drive'] as const;
-export const API_BASE_URL_STORAGE_KEY = 'dualdrive_api_base_url';
 
 export function isAdminEmail(email?: string | null): boolean {
   return (email || '').trim().toLowerCase() === ADMIN_EMAIL;
@@ -45,6 +44,8 @@ export function isAdminEmail(email?: string | null): boolean {
 export const DEFAULT_RTDB_URL_US = 'https://dysk-googl-default-rtdb.firebaseio.com';
 export const DEFAULT_RTDB_URL_EU =
   'https://dysk-googl-default-rtdb.europe-west1.firebasedatabase.app';
+export const PUBLIC_RTDB_URL =
+  'https://dysk-public-default-rtdb.europe-west1.firebasedatabase.app';
 export const RTDB_URL_STORAGE_KEY = 'dualdrive_rtdb_url';
 export const AUTH_CACHE_STORAGE_KEY = 'dualdrive_auth_cache_v1';
 export const DRIVE_OAUTH_STORAGE_KEY = 'dualdrive_drive_oauth_v1';
@@ -65,22 +66,33 @@ const baseFirebaseConfig = {
   appId: '1:707910673363:web:391cbac53ded57f6784526',
 };
 
+const publicFirebaseConfig = {
+  apiKey: 'AIzaSyBV33Mzjzmwi9mU1FoWnk776ZaeVp6RTkw',
+  authDomain: 'dysk-public.firebaseapp.com',
+  projectId: 'dysk-public',
+  storageBucket: 'dysk-public.firebasestorage.app',
+  messagingSenderId: '612335141357',
+  appId: '1:612335141357:web:e88b1ae2b6da7110d167e4',
+  measurementId: 'G-JJJQRBD0MQ',
+};
+
 export function getSavedRtdbUrl(): string {
   const fromStorage =
     typeof window !== 'undefined' ? localStorage.getItem(RTDB_URL_STORAGE_KEY)?.trim() : '';
-  const fromEnv = (import.meta.env.VITE_FIREBASE_DATABASE_URL as string | undefined)?.trim();
   // Project dysk-googl RTDB lives in europe-west1; migrate stale US default automatically
   if (fromStorage && fromStorage !== DEFAULT_RTDB_URL_US) {
     return fromStorage;
   }
-  return fromEnv || DEFAULT_RTDB_URL_EU;
+  return DEFAULT_RTDB_URL_EU;
 }
 
 let cachedApp: FirebaseApp | null = null;
 let cachedAuth: Auth | null = null;
 let cachedDriveOAuthApp: FirebaseApp | null = null;
 let cachedDriveOAuthAuth: Auth | null = null;
-let persistencePromise: Promise<void> | null = null;
+let cachedPublicApp: FirebaseApp | null = null;
+let cachedPublicDb: Database | null = null;
+let publicAnalyticsInitialized = false;
 const dbCache = new Map<string, Database>();
 
 export interface DriveOAuthTokenEntry {
@@ -255,6 +267,58 @@ export function clearAllDriveOAuthTokens(clearStorage = true): void {
   notifyDriveTokenListeners();
 }
 
+export function invalidateDriveOAuthToken(badToken?: string | null): boolean {
+  const clean = badToken?.trim();
+  if (!clean) return false;
+  let removed = false;
+  if (defaultDriveToken?.accessToken === clean) {
+    defaultDriveToken = null;
+    removed = true;
+  }
+  for (const [key, entry] of driveTokensByAccountId.entries()) {
+    if (entry.accessToken === clean) {
+      driveTokensByAccountId.delete(key);
+      removed = true;
+    }
+  }
+  for (const [key, entry] of driveTokensByEmail.entries()) {
+    if (entry.accessToken === clean) {
+      driveTokensByEmail.delete(key);
+      removed = true;
+    }
+  }
+  if (removed) {
+    persistDriveOAuthState();
+    notifyDriveTokenListeners();
+  }
+  return removed;
+}
+
+export function pruneExpiredDriveOAuthTokens(): boolean {
+  let removed = false;
+  if (defaultDriveToken && !isTokenValid(defaultDriveToken)) {
+    defaultDriveToken = null;
+    removed = true;
+  }
+  for (const [key, entry] of driveTokensByAccountId.entries()) {
+    if (!isTokenValid(entry)) {
+      driveTokensByAccountId.delete(key);
+      removed = true;
+    }
+  }
+  for (const [key, entry] of driveTokensByEmail.entries()) {
+    if (!isTokenValid(entry)) {
+      driveTokensByEmail.delete(key);
+      removed = true;
+    }
+  }
+  if (removed) {
+    persistDriveOAuthState();
+    notifyDriveTokenListeners();
+  }
+  return removed;
+}
+
 export function subscribeDriveOAuthTokens(listener: () => void): () => void {
   driveTokenListeners.add(listener);
   return () => {
@@ -281,20 +345,18 @@ export async function connectDriveAccountOAuth(
   targetAccountId?: string,
   loginHintEmail?: string
 ): Promise<DriveOAuthTokenEntry> {
-  const auth = getFirebaseAuth();
-  if (persistencePromise) {
-    await persistencePromise;
-  }
+  const primaryAuth = getFirebaseAuth();
+  const driveAuth = getDriveOAuthFirebaseAuth();
   const provider = new GoogleAuthProvider();
   for (const scope of DRIVE_OAUTH_SCOPES) {
     provider.addScope(scope);
   }
-  const cleanHint = (loginHintEmail || auth.currentUser?.email || '').trim();
-  const customParams: Record<string, string> = {};
-  if (cleanHint && cleanHint.includes('@')) {
-    customParams.login_hint = cleanHint;
-  } else {
-    customParams.prompt = 'select_account';
+  const explicitHint = (loginHintEmail || '').trim();
+  const customParams: Record<string, string> = {
+    prompt: 'select_account',
+  };
+  if (explicitHint && explicitHint.includes('@')) {
+    customParams.login_hint = explicitHint;
   }
   provider.setCustomParameters(customParams);
 
@@ -304,16 +366,30 @@ export async function connectDriveAccountOAuth(
   });
 
   try {
-    const result = await signInWithPopup(auth, provider);
+    const result = await signInWithPopup(driveAuth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     const accessToken = credential?.accessToken || '';
+    const connectedEmail = (result.user.email || explicitHint || '').trim();
+
     if (!accessToken) {
       throw new Error('Google nie zwrócił tokenu dostępu do Dysku Google.');
     }
 
+    if (
+      explicitHint &&
+      explicitHint.includes('@') &&
+      connectedEmail &&
+      connectedEmail.toLowerCase() !== explicitHint.toLowerCase()
+    ) {
+      await signOut(driveAuth).catch(() => {});
+      throw new Error(
+        `Wybrano konto „${connectedEmail}”, a to miejsce zapisu wymaga konta „${explicitHint}”. Wybierz właściwe konto Google w oknie logowania.`
+      );
+    }
+
     const entry = buildDriveTokenEntry(
       accessToken,
-      result.user.email || cleanHint || '',
+      connectedEmail,
       result.user.displayName || ''
     );
 
@@ -323,9 +399,25 @@ export async function connectDriveAccountOAuth(
     if (targetAccountId) {
       driveTokensByAccountId.set(targetAccountId, entry);
     }
-    defaultDriveToken = entry;
-    persistDriveOAuthState(auth.currentUser?.uid || result.user.uid);
+
+    const primaryEmail = (primaryAuth.currentUser?.email || getCachedAuthUser()?.email || '')
+      .trim()
+      .toLowerCase();
+    const isTargetingPrimary =
+      !targetAccountId ||
+      (primaryEmail && entry.email && entry.email.toLowerCase() === primaryEmail);
+    if (isTargetingPrimary) {
+      defaultDriveToken = entry;
+    }
+
+    const ownerUid =
+      primaryAuth.currentUser?.uid ||
+      hydratedOAuthUid ||
+      getCachedAuthUser()?.uid ||
+      result.user.uid;
+    persistDriveOAuthState(ownerUid);
     notifyDriveTokenListeners();
+    await signOut(driveAuth).catch(() => {});
     return entry;
   } finally {
     resolveBarrier();
@@ -354,11 +446,16 @@ export function getExplicitDriveOAuthForAccount(
   accountId?: string,
   accountEmail?: string
 ): DriveOAuthTokenEntry | null {
+  const normEmail = accountEmail?.trim().toLowerCase();
   if (accountId) {
     const byId = driveTokensByAccountId.get(accountId);
-    if (isTokenValid(byId)) return byId;
+    if (
+      isTokenValid(byId) &&
+      (!normEmail || !byId.email || byId.email.trim().toLowerCase() === normEmail)
+    ) {
+      return byId;
+    }
   }
-  const normEmail = accountEmail?.trim().toLowerCase();
   if (normEmail) {
     const byEmail = driveTokensByEmail.get(normEmail);
     if (isTokenValid(byEmail)) return byEmail;
@@ -375,6 +472,26 @@ export function getDefaultDriveOAuthToken(): DriveOAuthTokenEntry | null {
     if (isTokenValid(entry)) return entry;
   }
   return null;
+}
+
+export function getStrictDriveOAuthForAccount(
+  accountId?: string,
+  accountEmail?: string,
+  isPrimaryAccount = false
+): DriveOAuthTokenEntry | null {
+  const explicit = getExplicitDriveOAuthForAccount(accountId, accountEmail);
+  if (explicit) return explicit;
+
+  const normEmail = accountEmail?.trim().toLowerCase();
+  const def = getDefaultDriveOAuthToken();
+  if (normEmail) {
+    if (def && def.email.trim().toLowerCase() === normEmail) {
+      return def;
+    }
+    return null;
+  }
+
+  return isPrimaryAccount ? def : null;
 }
 
 export function getDriveOAuthTokenForAccount(
@@ -408,14 +525,64 @@ function getOrCreateFirebaseApp(): FirebaseApp {
   return cachedApp;
 }
 
+function getOrCreatePublicFirebaseApp(): FirebaseApp {
+  if (cachedPublicApp) return cachedPublicApp;
+  const existing = getApps().find((a) => a.name === 'dualdrive-public');
+  cachedPublicApp = existing || initializeApp(publicFirebaseConfig, 'dualdrive-public');
+  if (typeof window !== 'undefined' && !publicAnalyticsInitialized) {
+    publicAnalyticsInitialized = true;
+    void import('firebase/analytics')
+      .then(async ({ getAnalytics, isSupported }) => {
+        if (await isSupported()) {
+          getAnalytics(cachedPublicApp!);
+        }
+      })
+      .catch(() => {
+        // Ignore analytics blocks in strict browsers or headless contexts
+      });
+  }
+  return cachedPublicApp;
+}
+
+export function getPublicRealtimeDb(): Database {
+  if (cachedPublicDb) return cachedPublicDb;
+  const app = getOrCreatePublicFirebaseApp();
+  cachedPublicDb = getDatabase(app, PUBLIC_RTDB_URL);
+  return cachedPublicDb;
+}
+
+function getOrCreateDriveOAuthFirebaseApp(): FirebaseApp {
+  if (cachedDriveOAuthApp) return cachedDriveOAuthApp;
+  const existing = getApps().find((a) => a.name === 'dualdrive-drive-oauth');
+  cachedDriveOAuthApp =
+    existing || initializeApp(baseFirebaseConfig, 'dualdrive-drive-oauth');
+  return cachedDriveOAuthApp;
+}
+
+function getDriveOAuthFirebaseAuth(): Auth {
+  if (!cachedDriveOAuthAuth) {
+    const driveApp = getOrCreateDriveOAuthFirebaseApp();
+    try {
+      cachedDriveOAuthAuth = initializeAuth(driveApp, {
+        persistence: inMemoryPersistence,
+        popupRedirectResolver: browserPopupRedirectResolver,
+      });
+    } catch {
+      cachedDriveOAuthAuth = getAuth(driveApp);
+    }
+    cachedDriveOAuthAuth.languageCode = 'pl';
+  }
+  return cachedDriveOAuthAuth;
+}
+
 export function getFirebaseAuth(): Auth {
   if (!cachedAuth) {
     const app = getOrCreateFirebaseApp();
     try {
       cachedAuth = initializeAuth(app, {
         persistence: [
-          browserLocalPersistence,
           indexedDBLocalPersistence,
+          browserLocalPersistence,
           browserSessionPersistence,
         ],
         popupRedirectResolver: browserPopupRedirectResolver,
@@ -424,7 +591,6 @@ export function getFirebaseAuth(): Auth {
       cachedAuth = getAuth(app);
     }
     cachedAuth.languageCode = 'pl';
-    persistencePromise = setPersistence(cachedAuth, browserLocalPersistence).catch(() => {});
   }
   return cachedAuth;
 }
@@ -474,39 +640,41 @@ export function clearCachedAuthUser(): void {
 export function subscribeAuthState(onChange: (user: User | null) => void): () => void {
   const auth = getFirebaseAuth();
   let active = true;
+  let unsub: (() => void) | null = null;
   const authWithReady = auth as Auth & { authStateReady?: () => Promise<void> };
   const readyPromise =
     typeof authWithReady.authStateReady === 'function'
       ? authWithReady.authStateReady().catch(() => {})
       : Promise.resolve();
 
-  const unsub = onAuthStateChanged(auth, (user) => {
-    void (async () => {
-      await readyPromise;
-      if (user && googleSignInBarrier) {
-        await googleSignInBarrier;
-      }
-      if (!active) return;
-      if (!user) {
-        clearAllDriveOAuthTokens(true);
-        onChange(null);
-        return;
-      }
-      restoreDriveOAuthTokensForUid(user.uid);
-      onChange(user);
-    })();
+  void readyPromise.then(() => {
+    if (!active) return;
+    unsub = onAuthStateChanged(auth, (user) => {
+      void (async () => {
+        if (user && googleSignInBarrier) {
+          await googleSignInBarrier;
+        }
+        if (!active) return;
+        const resolvedUser = user || auth.currentUser;
+        if (!resolvedUser) {
+          clearAllDriveOAuthTokens(true);
+          onChange(null);
+          return;
+        }
+        restoreDriveOAuthTokensForUid(resolvedUser.uid);
+        onChange(resolvedUser);
+      })();
+    });
   });
+
   return () => {
     active = false;
-    unsub();
+    if (unsub) unsub();
   };
 }
 
 export async function signInWithGoogle(): Promise<User> {
   const auth = getFirebaseAuth();
-  if (persistencePromise) {
-    await persistencePromise;
-  }
   const provider = new GoogleAuthProvider();
   for (const scope of DRIVE_OAUTH_SCOPES) {
     provider.addScope(scope);
@@ -543,18 +711,12 @@ export async function signInWithGoogle(): Promise<User> {
 
 export async function signInWithEmail(email: string, password: string): Promise<User> {
   const auth = getFirebaseAuth();
-  if (persistencePromise) {
-    await persistencePromise;
-  }
   const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
   return cred.user;
 }
 
 export async function registerWithEmail(email: string, password: string): Promise<User> {
   const auth = getFirebaseAuth();
-  if (persistencePromise) {
-    await persistencePromise;
-  }
   const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
   return cred.user;
 }
@@ -585,14 +747,6 @@ export async function getCurrentIdToken(forceRefresh = false): Promise<string | 
   return user.getIdToken(forceRefresh);
 }
 
-export function getConfiguredApiBaseUrl(): string {
-  const fromStorage =
-    typeof window !== 'undefined' ? localStorage.getItem(API_BASE_URL_STORAGE_KEY)?.trim() : '';
-  const fromEnv = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
-  const chosen = (fromStorage || fromEnv || '').replace(/\/+$/, '');
-  return chosen;
-}
-
 let browserOnlyMode: boolean | null = null;
 
 function isGitHubPagesHost(): boolean {
@@ -601,7 +755,6 @@ function isGitHubPagesHost(): boolean {
 }
 
 export function isBrowserOnlyDriveMode(): boolean {
-  if (getConfiguredApiBaseUrl()) return false;
   if (browserOnlyMode !== null) return browserOnlyMode;
   if (isGitHubPagesHost()) {
     browserOnlyMode = true;
@@ -625,12 +778,6 @@ function getBrowserDriveContext() {
     getDefaultToken: getDefaultDriveOAuthToken,
     getAllTokens: getAllConnectedDriveOAuthTokens,
   };
-}
-
-export function resolveApiUrl(rawUrl: string): string {
-  if (!rawUrl.startsWith('/api/')) return rawUrl;
-  const base = getConfiguredApiBaseUrl();
-  return base ? `${base}${rawUrl}` : rawUrl;
 }
 
 export async function readJsonSafe<T = Record<string, unknown>>(
@@ -677,25 +824,27 @@ export async function authorizedFetch(
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
+  const hasExplicitNullToken =
+    Object.prototype.hasOwnProperty.call(init, 'driveOAuthToken') &&
+    init.driveOAuthToken === null;
   const effectiveDriveToken =
     driveOAuthToken ||
-    (urlStr.startsWith('/api/drive/') ? getDefaultDriveOAuthToken()?.accessToken : null) ||
+    (!hasExplicitNullToken && urlStr.startsWith('/api/drive/')
+      ? getDefaultDriveOAuthToken()?.accessToken
+      : null) ||
     null;
   if (effectiveDriveToken && !headers.has('X-Drive-OAuth-Token')) {
     headers.set('X-Drive-OAuth-Token', effectiveDriveToken);
   }
 
-  const targetInput = typeof input === 'string' && isApiCall ? resolveApiUrl(input) : input;
-  const apiBase = getConfiguredApiBaseUrl();
-
   try {
-    const res = await fetch(targetInput, {
+    const res = await fetch(input, {
       ...fetchInit,
       headers,
-      credentials: apiBase ? 'omit' : 'same-origin',
+      credentials: 'same-origin',
     });
 
-    if (isApiCall && !apiBase) {
+    if (isApiCall) {
       const cType = (res.headers.get('content-type') || '').toLowerCase();
       const isHtmlResponse = cType.includes('text/html');
       const isStaticHostFallback =
@@ -716,7 +865,7 @@ export async function authorizedFetch(
 
     return res;
   } catch (err) {
-    if (isApiCall && !apiBase) {
+    if (isApiCall) {
       if (urlStr === '/api/drive/status' || browserOnlyMode === true) {
         browserOnlyMode = true;
         return handleBrowserDriveApi(urlStr, init, getBrowserDriveContext());
@@ -1833,6 +1982,43 @@ export function subscribeSharedCollectionsFromRtdb(
   }
 }
 
+export interface PublicSharedMediaEntry {
+  id: string;
+  name: string;
+  mimeType: string;
+  thumbDataUrl?: string;
+  mediaDataUrl?: string;
+  updatedAt: number;
+}
+
+export async function publishSharedCollectionToPublicRtdb(
+  collection: SharedCollection,
+  previousCode?: string
+): Promise<void> {
+  const publicDb = getPublicRealtimeDb();
+  const formattedCode = formatShareCode(collection.code);
+  const normalizedCode = normalizeShareCode(formattedCode);
+  if (!normalizedCode) return;
+
+  const publicPayload = {
+    id: collection.id,
+    code: formattedCode,
+    name: collection.name.trim() || 'Folder udostępniony',
+    ...(collection.description?.trim() ? { description: collection.description.trim() } : {}),
+    createdAt: collection.createdAt || Date.now(),
+    updatedAt: collection.updatedAt || Date.now(),
+    items: sanitizePublicItemsForRtdb(collection.items || []),
+  };
+
+  await set(ref(publicDb, `dualdrive/publicShares/${normalizedCode}`), publicPayload);
+
+  const prevNorm = previousCode ? normalizeShareCode(previousCode) : '';
+  if (prevNorm && prevNorm !== normalizedCode) {
+    await remove(ref(publicDb, `dualdrive/publicShares/${prevNorm}`)).catch(() => {});
+    await remove(ref(publicDb, `dualdrive/publicMedia/${prevNorm}`)).catch(() => {});
+  }
+}
+
 export async function saveSharedCollectionToRtdb(
   uid: string,
   collection: SharedCollection,
@@ -1841,7 +2027,6 @@ export async function saveSharedCollectionToRtdb(
 ): Promise<void> {
   const { db } = getRealtimeDb(databaseUrl);
   const formattedCode = formatShareCode(collection.code);
-  const normalizedCode = normalizeShareCode(formattedCode);
   const payload = {
     id: collection.id,
     code: formattedCode,
@@ -1855,25 +2040,8 @@ export async function saveSharedCollectionToRtdb(
 
   await set(ref(db, `dualdrive/users/${uid}/sharedCollections/${collection.id}`), payload);
 
-  // Best-effort public share index in RTDB for browser-only static deployments
-  if (normalizedCode) {
-    await set(ref(db, `dualdrive/publicShares/${normalizedCode}`), {
-      id: payload.id,
-      code: payload.code,
-      name: payload.name,
-      ...(payload.description ? { description: payload.description } : {}),
-      ownerUid: uid,
-      createdAt: payload.createdAt,
-      updatedAt: payload.updatedAt,
-      items: sanitizePublicItemsForRtdb(collection.items || []),
-    }).catch((err) => {
-      console.warn('Nie udało się zaktualizować indeksu publicShares w RTDB:', err);
-    });
-  }
-  const prevNorm = previousCode ? normalizeShareCode(previousCode) : '';
-  if (prevNorm && prevNorm !== normalizedCode) {
-    await remove(ref(db, `dualdrive/publicShares/${prevNorm}`)).catch(() => {});
-  }
+  // Publish unauthenticated share metadata in dedicated dysk-public Firebase project
+  await publishSharedCollectionToPublicRtdb(collection, previousCode);
 }
 
 export async function removeSharedCollectionFromRtdb(
@@ -1886,19 +2054,99 @@ export async function removeSharedCollectionFromRtdb(
   await remove(ref(db, `dualdrive/users/${uid}/sharedCollections/${collectionId}`));
   const norm = code ? normalizeShareCode(code) : '';
   if (norm) {
-    await remove(ref(db, `dualdrive/publicShares/${norm}`)).catch(() => {});
+    const publicDb = getPublicRealtimeDb();
+    await remove(ref(publicDb, `dualdrive/publicShares/${norm}`)).catch(() => {});
+    await remove(ref(publicDb, `dualdrive/publicMedia/${norm}`)).catch(() => {});
+  }
+}
+
+export async function getPublicSharedMediaKeys(rawCode: string): Promise<Set<string>> {
+  const norm = normalizeShareCode(rawCode);
+  if (!norm) return new Set();
+  try {
+    const resp = await fetch(
+      `${PUBLIC_RTDB_URL}/dualdrive/publicMedia/${encodeURIComponent(norm)}.json?shallow=true`
+    );
+    if (!resp.ok) return new Set();
+    const raw = (await resp.json()) as Record<string, unknown> | null;
+    if (!raw || typeof raw !== 'object') return new Set();
+    return new Set(Object.keys(raw));
+  } catch {
+    return new Set();
+  }
+}
+
+export async function savePublicSharedMediaToRtdb(
+  rawCode: string,
+  entry: PublicSharedMediaEntry
+): Promise<void> {
+  const norm = normalizeShareCode(rawCode);
+  if (!norm || !entry.id) return;
+  const publicDb = getPublicRealtimeDb();
+  await set(ref(publicDb, `dualdrive/publicMedia/${norm}/${entry.id}`), {
+    id: entry.id,
+    name: entry.name || 'Plik',
+    mimeType: entry.mimeType || 'application/octet-stream',
+    ...(entry.thumbDataUrl ? { thumbDataUrl: entry.thumbDataUrl } : {}),
+    ...(entry.mediaDataUrl ? { mediaDataUrl: entry.mediaDataUrl } : {}),
+    updatedAt: entry.updatedAt || Date.now(),
+  });
+}
+
+export async function removePublicSharedMediaItemFromRtdb(
+  rawCode: string,
+  itemId: string
+): Promise<void> {
+  const norm = normalizeShareCode(rawCode);
+  if (!norm || !itemId) return;
+  const publicDb = getPublicRealtimeDb();
+  await remove(ref(publicDb, `dualdrive/publicMedia/${norm}/${itemId}`)).catch(() => {});
+}
+
+export async function fetchPublicSharedMediaItemFromRtdb(
+  rawCode: string,
+  itemId: string
+): Promise<PublicSharedMediaEntry | null> {
+  const norm = normalizeShareCode(rawCode);
+  if (!norm || !itemId) return null;
+  try {
+    const publicDb = getPublicRealtimeDb();
+    const snap = await get(ref(publicDb, `dualdrive/publicMedia/${norm}/${itemId}`));
+    if (!snap.exists() || typeof snap.val() !== 'object' || !snap.val()) {
+      return null;
+    }
+    const raw = snap.val() as Record<string, unknown>;
+    return {
+      id: typeof raw.id === 'string' && raw.id ? raw.id : itemId,
+      name: typeof raw.name === 'string' && raw.name ? raw.name : 'Plik',
+      mimeType:
+        typeof raw.mimeType === 'string' && raw.mimeType
+          ? raw.mimeType
+          : 'application/octet-stream',
+      ...(typeof raw.thumbDataUrl === 'string' && raw.thumbDataUrl
+        ? { thumbDataUrl: raw.thumbDataUrl }
+        : {}),
+      ...(typeof raw.mediaDataUrl === 'string' && raw.mediaDataUrl
+        ? { mediaDataUrl: raw.mediaDataUrl }
+        : {}),
+      updatedAt:
+        typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)
+          ? raw.updatedAt
+          : Date.now(),
+    };
+  } catch {
+    return null;
   }
 }
 
 export async function fetchPublicSharedCollectionFromRtdb(
-  rawCode: string,
-  databaseUrl?: string
+  rawCode: string
 ): Promise<PublicSharedCollection | null> {
   const norm = normalizeShareCode(rawCode);
   if (!norm) return null;
   try {
-    const { db } = getRealtimeDb(databaseUrl);
-    const snap = await get(ref(db, `dualdrive/publicShares/${norm}`));
+    const publicDb = getPublicRealtimeDb();
+    const snap = await get(ref(publicDb, `dualdrive/publicShares/${norm}`));
     if (!snap.exists() || typeof snap.val() !== 'object' || !snap.val()) {
       return null;
     }

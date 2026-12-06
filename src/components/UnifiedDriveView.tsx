@@ -31,6 +31,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   Star,
   Trash2,
   Upload,
@@ -83,6 +84,7 @@ import {
 } from '../utils/folderUpload';
 import { prewarmHeicDecoder } from '../utils/heicDecoder';
 import { DriveApiHelpBanner, isDriveApiDisabledError } from './DriveApiHelpBanner';
+import type { SequentialAccountStep } from './SequentialAccountFixModal';
 import { buildPublicSharedUrl } from './SharedCollectionModal';
 
 export interface UnifiedBreadcrumb extends BreadcrumbItem {
@@ -105,7 +107,13 @@ interface UnifiedDriveViewProps {
   serviceConfigured: boolean;
   userEmail?: string;
   needsDriveOAuth?: boolean;
-  onConnectDriveOAuth?: () => void;
+  accountErrors?: Record<string, { needsOAuth?: boolean; error?: string }>;
+  onConnectDriveOAuth?: (targetAccountId?: string) => void;
+  accountSteps?: SequentialAccountStep[];
+  misownedFilesCount?: number;
+  reconcileBusy?: boolean;
+  onOpenSequentialFix?: () => void;
+  onLoginSequentialStep?: (step: SequentialAccountStep) => void;
   viewMode: ViewMode;
   accounts: DriveAccountConfig[];
   storageMap: Record<string, AccountStorageInfo>;
@@ -188,7 +196,7 @@ interface UnifiedDriveViewProps {
 }
 
 type TypeFilter = 'all' | 'folders' | 'images' | 'pdf' | 'docs' | 'video';
-type SortKey = 'name' | 'modified' | 'size';
+type SortKey = 'name' | 'modified' | 'size' | 'account' | 'owner';
 
 interface AnchorRect {
   top: number;
@@ -1080,7 +1088,13 @@ export function UnifiedDriveView({
   serviceConfigured,
   userEmail,
   needsDriveOAuth = false,
+  accountErrors = {},
   onConnectDriveOAuth,
+  accountSteps = [],
+  misownedFilesCount = 0,
+  reconcileBusy = false,
+  onOpenSequentialFix,
+  onLoginSequentialStep,
   viewMode,
   accounts,
   storageMap,
@@ -1113,6 +1127,7 @@ export function UnifiedDriveView({
   onDownloadZipItems,
   onCopyText,
   onSelectAccountFilter,
+  onSearchChange,
   onSetViewMode,
   onNavigateFolder,
   onNavigateBreadcrumb,
@@ -1413,6 +1428,40 @@ export function UnifiedDriveView({
   const isStarredRoot = activeNav === 'saved' && breadcrumbs.length === 0;
   const isDriveRoot = activeNav === 'drive' && breadcrumbs.length === 0;
 
+  const oauthMissingAccounts = useMemo(
+    () => validAccounts.filter((acc) => Boolean(accountErrors[acc.id]?.needsOAuth)),
+    [validAccounts, accountErrors]
+  );
+
+  const targetAccountIdForView =
+    currentCrumb?.accountId ||
+    (selectedAccountFilter !== 'all' ? selectedAccountFilter : '');
+  const targetAccountError = targetAccountIdForView
+    ? accountErrors[targetAccountIdForView]
+    : undefined;
+
+  const targetSplitOAuthAccount = useMemo(() => {
+    if (!currentCrumb?.extraTargets?.length) return null;
+    for (const t of currentCrumb.extraTargets) {
+      if (t.accountId && accountErrors[t.accountId]?.needsOAuth) {
+        return accounts.find((a) => a.id === t.accountId) || null;
+      }
+    }
+    return null;
+  }, [currentCrumb, accountErrors, accounts]);
+
+  const selectedDriveAcc = useMemo(() => {
+    if (targetAccountIdForView) {
+      return accounts.find((a) => a.id === targetAccountIdForView) || null;
+    }
+    if (targetSplitOAuthAccount) return targetSplitOAuthAccount;
+    if (oauthMissingAccounts.length > 0) return oauthMissingAccounts[0];
+    return null;
+  }, [targetAccountIdForView, accounts, targetSplitOAuthAccount, oauthMissingAccounts]);
+
+  const connectButtonAccountId = selectedDriveAcc?.id || undefined;
+  const connectButtonEmail = selectedDriveAcc?.email || userEmail || '';
+
   const splitGroupByFolderId = useMemo(() => {
     const map = new Map<string, SplitFolderGroup>();
     for (const grp of splitFolders) {
@@ -1565,7 +1614,7 @@ export function UnifiedDriveView({
       return true;
     });
 
-    const effectiveSort: SortKey = activeNav === 'recent' ? 'modified' : sortBy;
+    const effectiveSort: SortKey = sortBy;
 
     return [...list].sort((a, b) => {
       const aFolder = isFolder(a.mimeType, a.shortcutDetails) ? 0 : 1;
@@ -1575,9 +1624,33 @@ export function UnifiedDriveView({
       let cmp = 0;
       if (effectiveSort === 'modified') {
         cmp =
-          new Date(b.modifiedTime || 0).getTime() - new Date(a.modifiedTime || 0).getTime();
+          new Date(a.modifiedTime || 0).getTime() - new Date(b.modifiedTime || 0).getTime();
       } else if (effectiveSort === 'size') {
-        cmp = (Number(b.size) || 0) - (Number(a.size) || 0);
+        cmp = (Number(a.size) || 0) - (Number(b.size) || 0);
+      } else if (effectiveSort === 'account') {
+        const aAcc = (a.sourceAccountEmail || a.sourceAccountName || '').toLowerCase();
+        const bAcc = (b.sourceAccountEmail || b.sourceAccountName || '').toLowerCase();
+        cmp = aAcc.localeCompare(bAcc, 'pl', { sensitivity: 'base' });
+        if (cmp === 0) {
+          cmp = (a.name || '').localeCompare(b.name || '', 'pl', { sensitivity: 'base' });
+        }
+      } else if (effectiveSort === 'owner') {
+        const aOwner = (
+          a.owners?.[0]?.emailAddress ||
+          a.owners?.[0]?.displayName ||
+          a.sourceAccountEmail ||
+          ''
+        ).toLowerCase();
+        const bOwner = (
+          b.owners?.[0]?.emailAddress ||
+          b.owners?.[0]?.displayName ||
+          b.sourceAccountEmail ||
+          ''
+        ).toLowerCase();
+        cmp = aOwner.localeCompare(bOwner, 'pl', { sensitivity: 'base' });
+        if (cmp === 0) {
+          cmp = (a.name || '').localeCompare(b.name || '', 'pl', { sensitivity: 'base' });
+        }
       } else {
         cmp = (a.name || '').localeCompare(b.name || '', 'pl', { sensitivity: 'base' });
       }
@@ -1603,6 +1676,38 @@ export function UnifiedDriveView({
     () => filteredFiles.filter((f) => !isFolder(f.mimeType, f.shortcutDetails)),
     [filteredFiles]
   );
+
+  const pendingAccountSteps = useMemo(
+    () => accountSteps.filter((s) => !s.connected),
+    [accountSteps]
+  );
+
+  const showFullScreenOAuth = Boolean(
+    filteredFiles.length === 0 &&
+      !isSharedRoot &&
+      !isStarredRoot &&
+      !isInsideCollection &&
+      activeNav !== 'storage' &&
+      !(isDriveRoot && validAccounts.length > 0 && !searchQuery.trim() && selectedAccountFilter === 'all') &&
+      (needsDriveOAuth || targetAccountError?.needsOAuth)
+  );
+
+  const showSequentialAccountBar = Boolean(
+    !isSharedRoot &&
+      !isStarredRoot &&
+      !isInsideCollection &&
+      activeNav !== 'storage' &&
+      serviceConfigured &&
+      validAccounts.length > 0 &&
+      !showFullScreenOAuth &&
+      (pendingAccountSteps.length > 0 || misownedFilesCount > 0 || needsDriveOAuth)
+  );
+
+  const effectiveError =
+    error ||
+    (filteredFiles.length === 0 && targetAccountError?.error && !targetAccountError?.needsOAuth
+      ? targetAccountError.error
+      : null);
 
   const visualOrderedItems = useMemo(
     () => (viewMode === 'grid' ? [...folderItems, ...fileItems] : filteredFiles),
@@ -2658,22 +2763,12 @@ export function UnifiedDriveView({
                         <span className="truncate">{crumb.name}</span>
                         {isLast && <ChevronDown className="h-4 w-4 shrink-0 text-[#444746]" />}
                       </button>
-                      {isLast && crumb.extraTargets && crumb.extraTargets.length > 1 ? (
-                        <span
-                          className="ml-1.5 hidden text-[11px] font-medium text-[#0B57D0] sm:inline-block"
-                          title={crumb.extraTargets
-                            .map((t) => t.accountEmail || t.accountName || t.accountId)
-                            .filter(Boolean)
-                            .join(', ')}
-                        >
-                          Split · {crumb.extraTargets.length} konta
-                        </span>
-                      ) : isLast ? (
+                      {isLast && (
                         <Users
                           className="ml-1 hidden h-4 w-4 text-[#444746] sm:inline-block"
                           aria-hidden="true"
                         />
-                      ) : null}
+                      )}
                     </div>
                   );
                 })}
@@ -3163,17 +3258,23 @@ export function UnifiedDriveView({
                 <div className="relative shrink-0">
                   <select
                     value={sortBy}
-                    onChange={(e) => setSortBy(e.target.value as SortKey)}
-                    aria-label="Zmodyfikowano"
+                    onChange={(e) => {
+                      const nextSort = e.target.value as SortKey;
+                      setSortBy(nextSort);
+                      setSortAsc(nextSort !== 'modified' && nextSort !== 'size');
+                    }}
+                    aria-label="Tryb sortowania"
                     className={`h-8 appearance-none rounded-lg border px-3 pr-7 text-[13px] font-medium transition-colors focus:outline-none cursor-pointer ${
                       sortBy !== 'name'
                         ? 'border-[#C2E7FF] bg-[#C2E7FF] text-[#001D35]'
                         : 'border-[#747775] bg-white text-[#444746] hover:bg-[#F0F4F9]'
                     }`}
                   >
-                    <option value="name">Zmodyfikowano</option>
-                    <option value="modified">Najnowsze na górze</option>
-                    <option value="size">Największe na górze</option>
+                    <option value="name">Sortuj: Nazwa</option>
+                    <option value="modified">Zmodyfikowano</option>
+                    <option value="size">Rozmiar pliku</option>
+                    <option value="account">Konto zapisu</option>
+                    <option value="owner">Właściciel pliku</option>
                   </select>
                   <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#444746]" />
                 </div>
@@ -3304,14 +3405,7 @@ export function UnifiedDriveView({
               <div className="mt-3 flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    if (sortBy === 'name') {
-                      setSortAsc((prev) => !prev);
-                    } else {
-                      setSortBy('name');
-                      setSortAsc(true);
-                    }
-                  }}
+                  onClick={() => setSortAsc((prev) => !prev)}
                   className="inline-flex items-center gap-2 rounded-lg px-1.5 py-1 text-[13px] font-medium text-[#444746] hover:bg-[#F0F4F9]"
                 >
                   <span>
@@ -3319,6 +3413,10 @@ export function UnifiedDriveView({
                       ? 'Zmodyfikowano'
                       : sortBy === 'size'
                       ? 'Rozmiar'
+                      : sortBy === 'account'
+                      ? 'Konto zapisu'
+                      : sortBy === 'owner'
+                      ? 'Właściciel'
                       : 'Nazwa'}
                   </span>
                   <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#C2E7FF] text-[#001D35]">
@@ -3546,6 +3644,92 @@ export function UnifiedDriveView({
             </div>
           )}
 
+          {showSequentialAccountBar && (
+            <div className="mb-4 rounded-2xl border border-[#C2E7FF] bg-[#F8FAFD] px-4 py-3">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#E8F0FE] text-[#0B57D0]">
+                    <Cloud className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-[13px] font-medium text-[#1F1F1F]">
+                      {pendingAccountSteps.length > 0
+                        ? `Zaloguj użyte konta po kolei (${
+                            accountSteps.length - pendingAccountSteps.length
+                          }/${accountSteps.length}), aby mieć pełny dostęp i przerzucić pliki na właściwe dyski`
+                        : `Wykryto ${misownedFilesCount} plików zapisanych na niewłaściwym koncie`}
+                    </p>
+                    {misownedFilesCount > 0 && pendingAccountSteps.length > 0 && (
+                      <p className="text-[11px] text-[#5F6368]">
+                        Po połączeniu kont aplikacja automatycznie przeniesie {misownedFilesCount}{' '}
+                        plików w tej ścieżce na ich docelowe konta.
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {onOpenSequentialFix && (
+                  <button
+                    type="button"
+                    disabled={reconcileBusy}
+                    onClick={onOpenSequentialFix}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[#0B57D0] px-3.5 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-50"
+                  >
+                    {reconcileBusy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : null}
+                    <span>
+                      {pendingAccountSteps.length > 0
+                        ? `Zaloguj po kolei i przerzuć (${pendingAccountSteps.length})`
+                        : 'Przerzuć pliki na właściwe konta'}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {accountSteps.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                  {accountSteps.map((step, idx) => {
+                    const isFirstPending = pendingAccountSteps[0]?.key === step.key;
+                    if (step.connected) {
+                      return (
+                        <span
+                          key={step.key}
+                          className="inline-flex h-7 items-center gap-1 rounded-full border border-[#CEEAD6] bg-[#F4FBF6] px-2.5 text-[11px] font-medium text-[#137333]"
+                        >
+                          <Check className="h-3 w-3" />
+                          <span className="max-w-[180px] truncate">
+                            #{idx + 1} {step.email || step.label}
+                          </span>
+                        </span>
+                      );
+                    }
+                    return (
+                      <button
+                        key={step.key}
+                        type="button"
+                        onClick={() =>
+                          onLoginSequentialStep
+                            ? onLoginSequentialStep(step)
+                            : onConnectDriveOAuth?.(step.accountId)
+                        }
+                        className={`inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-[11px] font-medium transition-colors ${
+                          isFirstPending
+                            ? 'bg-[#0B57D0] text-white hover:bg-[#0842A0]'
+                            : 'border border-[#A8C7FA] bg-white text-[#0B57D0] hover:bg-[#EDF2FA]'
+                        }`}
+                      >
+                        <span className="max-w-[200px] truncate">
+                          {idx + 1}. Zaloguj: {step.email || step.label}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {!serviceConfigured || (validAccounts.length === 0 && !isSharedRoot && !isStarredRoot && !isInsideCollection) ? (
             <div className="flex h-full min-h-[360px] flex-col items-center justify-center p-6 text-center">
               <div className="flex h-14 w-14 items-center justify-center rounded-full bg-[#F0F4F9]">
@@ -3564,7 +3748,7 @@ export function UnifiedDriveView({
                 Skonfiguruj konta
               </button>
             </div>
-          ) : needsDriveOAuth && !isSharedRoot && !isStarredRoot && !isInsideCollection && !(isDriveRoot && validAccounts.length > 0 && !searchQuery.trim()) ? (
+          ) : showFullScreenOAuth ? (
             <div className="flex h-full min-h-[360px] flex-col items-center justify-center p-6 text-center">
               <div className="flex h-14 w-14 items-center justify-center rounded-full bg-[#E8F0FE]">
                 <Cloud className="h-7 w-7 text-[#0B57D0]" />
@@ -3573,19 +3757,32 @@ export function UnifiedDriveView({
                 Potwierdź dostęp do Dysku Google w tej karcie
               </p>
               <p className="mt-1.5 max-w-md text-[13px] text-[#5F6368]">
-                {userEmail
-                  ? `Zalogowano jako ${userEmail}. Kliknij poniżej, aby wczytać pliki i foldery.`
+                {connectButtonEmail
+                  ? `Konto ${connectButtonEmail} wymaga połączenia. Kliknij poniżej, aby wczytać pliki i foldery.`
                   : 'Kliknij poniżej, aby wczytać pliki z Twojego konta Google.'}
               </p>
-              {onConnectDriveOAuth && (
-                <button
-                  type="button"
-                  onClick={onConnectDriveOAuth}
-                  className="mt-4 rounded-full bg-[#0B57D0] px-5 py-2 text-[13px] font-medium text-white hover:bg-[#0842A0]"
-                >
-                  {userEmail ? `Kontynuuj jako ${userEmail}` : 'Kontynuuj z kontem Google'}
-                </button>
-              )}
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                {onConnectDriveOAuth && (
+                  <button
+                    type="button"
+                    onClick={() => onConnectDriveOAuth(connectButtonAccountId)}
+                    className="rounded-full bg-[#0B57D0] px-5 py-2 text-[13px] font-medium text-white hover:bg-[#0842A0]"
+                  >
+                    {connectButtonEmail
+                      ? `Kontynuuj jako ${connectButtonEmail}`
+                      : 'Kontynuuj z kontem Google'}
+                  </button>
+                )}
+                {pendingAccountSteps.length > 1 && onOpenSequentialFix && (
+                  <button
+                    type="button"
+                    onClick={onOpenSequentialFix}
+                    className="rounded-full border border-[#C4C7C5] bg-white px-4 py-2 text-[13px] font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
+                  >
+                    Zaloguj wszystkie konta po kolei ({pendingAccountSteps.length})
+                  </button>
+                )}
+              </div>
             </div>
           ) : activeNav === 'storage' ? (
             <div className="max-w-3xl space-y-4 py-2">
@@ -3660,17 +3857,17 @@ export function UnifiedDriveView({
                 })}
               </div>
             </div>
-          ) : error && !isStarredRoot && !isSharedRoot && !isInsideCollection && !(isDriveRoot && validAccounts.length > 0 && !searchQuery.trim()) ? (
+          ) : effectiveError && !isStarredRoot && !isSharedRoot && !isInsideCollection && !(isDriveRoot && validAccounts.length > 0 && !searchQuery.trim()) ? (
             <div className="flex h-full min-h-[320px] flex-col items-center justify-center p-4 text-center">
-              {isDriveApiDisabledError(error) ? (
+              {isDriveApiDisabledError(effectiveError) ? (
                 <DriveApiHelpBanner
-                  message={error}
+                  message={effectiveError}
                   onRetry={onRefresh}
                   retryLabel="Odśwież i ponów"
                 />
               ) : (
                 <>
-                  <p className="max-w-md break-words text-sm font-medium text-[#D93025]">{error}</p>
+                  <p className="max-w-md break-words text-sm font-medium text-[#D93025]">{effectiveError}</p>
                   <button
                     type="button"
                     onClick={onRefresh}
@@ -3750,6 +3947,23 @@ export function UnifiedDriveView({
                   <p className="mt-1 max-w-sm text-[13px] text-[#5F6368]">
                     Kliknij gwiazdkę na zdjęciu, pliku lub w menu ⋮, aby dodać je do tej zakładki.
                   </p>
+                </>
+              ) : activeSourceFiles.length > 0 && (typeFilter !== 'all' || searchQuery.trim()) ? (
+                <>
+                  <Search className="h-9 w-9 text-[#5F6368]" />
+                  <p className="mt-3 text-[15px] font-medium text-[#1F1F1F]">
+                    Brak wyników dla wybranego filtra
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTypeFilter('all');
+                      onSearchChange('');
+                    }}
+                    className="mt-3 rounded-full border border-[#C4C7C5] bg-white px-4 py-1.5 text-xs font-medium text-[#0B57D0] hover:bg-[#EDF2FA]"
+                  >
+                    Wyczyść filtry
+                  </button>
                 </>
               ) : (
                 <>
@@ -3862,8 +4076,6 @@ export function UnifiedDriveView({
                             className={`h-5 w-5 shrink-0 ${
                               isSelected
                                 ? 'fill-[#001D35] text-[#001D35]'
-                                : folder.splitTargets && folder.splitTargets.length > 1
-                                ? 'fill-[#0B57D0] text-[#0B57D0]'
                                 : 'fill-[#444746] text-[#444746]'
                             }`}
                           />
@@ -3878,10 +4090,6 @@ export function UnifiedDriveView({
                             {folder.sharedByEmail ? (
                               <span className="block truncate text-[10px] text-[#0B57D0]">
                                 Od: {folder.sharedByEmail}
-                              </span>
-                            ) : folder.splitTargets && folder.splitTargets.length > 1 ? (
-                              <span className="block truncate text-[10px] font-medium text-[#0B57D0]">
-                                Split · {folder.splitTargets.length} konta
                               </span>
                             ) : null}
                           </div>
@@ -4079,12 +4287,68 @@ export function UnifiedDriveView({
                         ))}
                     </button>
                   </th>
-                  <th className="hidden w-40 px-2 py-2.5 font-medium sm:table-cell">Konto</th>
+                  <th className="hidden w-44 px-2 py-2.5 font-medium sm:table-cell">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (sortBy === 'account') setSortAsc((prev) => !prev);
+                        else {
+                          setSortBy('account');
+                          setSortAsc(true);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 hover:text-[#1F1F1F]"
+                    >
+                      <span>Konto</span>
+                      {sortBy === 'account' &&
+                        (sortAsc ? (
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        ) : (
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        ))}
+                    </button>
+                  </th>
                   <th className="hidden w-36 px-2 py-2.5 font-medium lg:table-cell">
-                    Ostatnia modyfikacja
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (sortBy === 'modified') setSortAsc((prev) => !prev);
+                        else {
+                          setSortBy('modified');
+                          setSortAsc(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 hover:text-[#1F1F1F]"
+                    >
+                      <span>Ostatnia modyfikacja</span>
+                      {sortBy === 'modified' &&
+                        (sortAsc ? (
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        ) : (
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        ))}
+                    </button>
                   </th>
                   <th className="hidden w-24 px-2 py-2.5 text-right font-medium md:table-cell">
-                    Rozmiar pliku
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (sortBy === 'size') setSortAsc((prev) => !prev);
+                        else {
+                          setSortBy('size');
+                          setSortAsc(false);
+                        }
+                      }}
+                      className="inline-flex items-center justify-end gap-1 hover:text-[#1F1F1F]"
+                    >
+                      <span>Rozmiar pliku</span>
+                      {sortBy === 'size' &&
+                        (sortAsc ? (
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        ) : (
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        ))}
+                    </button>
                   </th>
                   <th className="w-36 py-2.5 pl-2 pr-3 text-right font-medium" />
                 </tr>
@@ -4197,11 +4461,7 @@ export function UnifiedDriveView({
                         <div className="flex w-full min-w-0 items-center gap-3 text-left">
                           <Icon
                             className={`h-[18px] w-[18px] shrink-0 ${
-                              folder
-                                ? item.splitTargets && item.splitTargets.length > 1
-                                  ? 'fill-[#0B57D0] text-[#0B57D0]'
-                                  : 'fill-[#444746] text-[#444746]'
-                                : colorClass
+                              folder ? 'fill-[#444746] text-[#444746]' : colorClass
                             }`}
                           />
                           <div className="min-w-0">
@@ -4221,11 +4481,39 @@ export function UnifiedDriveView({
                         </div>
                       </td>
                       <td className="hidden truncate px-2 py-1.5 text-[#444746] sm:table-cell">
-                        {item.sharedByEmail
-                          ? item.sharedByEmail
-                          : item.splitTargets && item.splitTargets.length > 1
-                          ? `Split (${item.splitTargets.length} konta)`
-                          : item.sourceAccountName || currentCrumb?.accountName || 'Ja'}
+                        {(() => {
+                          const targetEmail = (
+                            item.sourceAccountEmail ||
+                            accounts.find((a) => a.id === accId)?.email ||
+                            ''
+                          )
+                            .trim()
+                            .toLowerCase();
+                          const ownerEmail = (item.owners?.[0]?.emailAddress || '').trim();
+                          const ownerLower = ownerEmail.toLowerCase();
+                          const hasOwnerMismatch =
+                            !folder &&
+                            Boolean(targetEmail) &&
+                            Boolean(ownerLower) &&
+                            ownerLower !== targetEmail;
+                          return (
+                            <div className="min-w-0">
+                              <span className="block truncate">
+                                {item.sharedByEmail
+                                  ? item.sharedByEmail
+                                  : item.sourceAccountName || currentCrumb?.accountName || 'Ja'}
+                              </span>
+                              {hasOwnerMismatch && (
+                                <span
+                                  title={`Właściciel w Google Drive: ${ownerEmail}`}
+                                  className="block truncate text-[10px] font-medium text-[#B06000]"
+                                >
+                                  Właściciel: {ownerEmail}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td className="hidden px-2 py-1.5 text-[#444746] lg:table-cell">
                         {formatDate(item.modifiedTime)}

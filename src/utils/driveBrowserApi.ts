@@ -436,6 +436,9 @@ export async function handleBrowserDriveApi(
   const pathname = parsedUrl.pathname;
   const method = (init.method || 'GET').toUpperCase();
   const headers = new Headers(init.headers);
+  const hasExplicitNullToken =
+    Object.prototype.hasOwnProperty.call(init, 'driveOAuthToken') &&
+    init.driveOAuthToken === null;
   const explicitToken = init.driveOAuthToken || headers.get('X-Drive-OAuth-Token');
 
   let bodyObj: Record<string, unknown> = {};
@@ -456,6 +459,7 @@ export async function handleBrowserDriveApi(
       return jsonResponse({
         configured: true,
         mode: 'browser-oauth',
+        oauthRequired: ctx.getAllTokens().length === 0,
         clientEmail: 'Tryb przeglądarkowy (Google OAuth)',
         projectId: ctx.projectId,
         error: null,
@@ -699,10 +703,13 @@ export async function handleBrowserDriveApi(
         acc: Partial<DriveAccountConfig>;
         fId: string;
         tokens: string[];
+        hasExplicitToken: boolean;
       }> = [];
+      const accountErrors: Record<string, { status: number; code?: string; error: string }> = {};
 
       for (const acc of rawAccounts) {
         if (!acc.id || !acc.folderId) continue;
+        const explicitForAcc = ctx.getExplicitTokenForAccount(acc.id, acc.email)?.accessToken || null;
         const candidateTokens = getCandidateTokens(
           ctx,
           explicitToken,
@@ -710,7 +717,14 @@ export async function handleBrowserDriveApi(
           acc.id,
           acc.email
         );
-        if (candidateTokens.length === 0) continue;
+        if (candidateTokens.length === 0) {
+          accountErrors[acc.id] = {
+            status: 401,
+            code: 'DRIVE_OAUTH_REQUIRED',
+            error: `Połącz konto Google Drive (${acc.email || acc.name || acc.id}), aby wyświetlić pliki.`,
+          };
+          continue;
+        }
 
         const extra = Array.isArray(acc.additionalFolderIds) ? acc.additionalFolderIds : [];
         const uniqueFolderIds = Array.from(new Set([acc.folderId, ...extra].filter(Boolean)));
@@ -724,15 +738,28 @@ export async function handleBrowserDriveApi(
             acc,
             fId,
             tokens: perFolderTokens.length > 0 ? perFolderTokens : candidateTokens,
+            hasExplicitToken: Boolean(explicitForAcc || explicitToken),
           });
         }
+      }
+
+      if (folderQueries.length === 0 && Object.keys(accountErrors).length > 0) {
+        const firstAccErr = Object.values(accountErrors)[0];
+        return jsonResponse(
+          {
+            error: firstAccErr.error,
+            code: 'DRIVE_OAUTH_REQUIRED',
+            accountErrors,
+          },
+          401
+        );
       }
 
       let firstError: (Error & { status?: number }) | null = null;
       let successCount = 0;
 
       const results = await Promise.all(
-        folderQueries.map(async ({ acc, fId, tokens }) => {
+        folderQueries.map(async ({ acc, fId, tokens, hasExplicitToken }) => {
           try {
             const { result: folderFiles, token: usedToken } = await runWithTokenFallback(
               tokens,
@@ -798,13 +825,39 @@ export async function handleBrowserDriveApi(
             if (!firstError && err instanceof Error) {
               firstError = err as Error & { status?: number };
             }
+            const errStatus =
+              err && typeof err === 'object' && typeof (err as { status?: number }).status === 'number'
+                ? (err as { status: number }).status
+                : 500;
+            const errMsg = err instanceof Error ? err.message : 'Błąd wczytywania konta.';
+            const needsOAuthForAcc =
+              errStatus === 401 || (!hasExplicitToken && (errStatus === 403 || errStatus === 404));
+            if (acc.id && !accountErrors[acc.id]) {
+              accountErrors[acc.id] = {
+                status: errStatus,
+                ...(needsOAuthForAcc ? { code: 'DRIVE_OAUTH_REQUIRED' } : {}),
+                error: errMsg,
+              };
+            }
             return [];
           }
         })
       );
 
-      if (folderQueries.length > 0 && successCount === 0 && firstError) {
-        throw firstError;
+      const fatalErr = firstError as (Error & { status?: number }) | null;
+      if (folderQueries.length > 0 && successCount === 0 && fatalErr) {
+        const firstStatus = fatalErr.status || 500;
+        const anyOAuth =
+          firstStatus === 401 ||
+          Object.values(accountErrors).some((e) => e.code === 'DRIVE_OAUTH_REQUIRED');
+        return jsonResponse(
+          {
+            error: fatalErr.message || 'Nie udało się wczytać plików z kont Google Drive.',
+            ...(anyOAuth ? { code: 'DRIVE_OAUTH_REQUIRED' } : {}),
+            accountErrors,
+          },
+          firstStatus >= 400 && firstStatus < 600 ? firstStatus : 500
+        );
       }
 
       const seen = new Set<string>();
@@ -830,7 +883,10 @@ export async function handleBrowserDriveApi(
           return (a.name || '').localeCompare(b.name || '', 'pl', { sensitivity: 'base' });
         });
 
-      return jsonResponse({ files: merged });
+      return jsonResponse({
+        files: merged,
+        ...(Object.keys(accountErrors).length > 0 ? { accountErrors } : {}),
+      });
     }
 
     if (pathname === '/api/drive/accounts-storage' && method === 'POST') {
@@ -1205,7 +1261,10 @@ export async function handleBrowserDriveApi(
     if (pathname === '/api/drive/folder' && method === 'POST') {
       const name = typeof bodyObj.name === 'string' ? bodyObj.name.trim() : '';
       const parentId = typeof bodyObj.parentId === 'string' ? bodyObj.parentId.trim() : '';
-      const token = resolveBestToken(ctx, explicitToken, parentId);
+      const token =
+        !explicitToken && hasExplicitNullToken
+          ? null
+          : resolveBestToken(ctx, explicitToken, parentId);
       if (!token) {
         return oauthRequiredResponse('Połącz konto Google Drive, aby utworzyć folder.');
       }
@@ -1282,7 +1341,10 @@ export async function handleBrowserDriveApi(
       const fileId = typeof bodyObj.fileId === 'string' ? bodyObj.fileId.trim() : '';
       const parentId = typeof bodyObj.parentId === 'string' ? bodyObj.parentId.trim() : '';
       const name = typeof bodyObj.name === 'string' ? bodyObj.name.trim() : '';
-      const token = resolveBestToken(ctx, explicitToken, parentId || fileId);
+      const token =
+        !explicitToken && hasExplicitNullToken
+          ? null
+          : resolveBestToken(ctx, explicitToken, parentId || fileId);
       if (!token) {
         return oauthRequiredResponse('Połącz konto Google Drive, aby utworzyć kopię pliku.');
       }
@@ -1402,7 +1464,10 @@ export async function handleBrowserDriveApi(
         return jsonResponse({ error: 'Nie można przenieść folderu do samego siebie.' }, 400);
       }
 
-      const targetToken = resolveBestToken(ctx, explicitToken, targetParentId);
+      const targetToken =
+        !explicitToken && hasExplicitNullToken
+          ? null
+          : resolveBestToken(ctx, explicitToken, targetParentId);
       const sourceToken =
         sourceOAuthBody ||
         getCachedMeta(fileId)?.accessToken ||
@@ -1429,7 +1494,12 @@ export async function handleBrowserDriveApi(
         '';
 
       // Fast same-account move via addParents/removeParents (files AND folders)
-      if (mode === 'move' && (sameAccountHint || sourceToken === targetToken)) {
+      const explicitCrossAccountMove = bodyObj.sameAccount === false;
+      if (
+        mode === 'move' &&
+        !explicitCrossAccountMove &&
+        (sameAccountHint || sourceToken === targetToken)
+      ) {
         if (sourceMeta.parents?.includes(targetParentId)) {
           return jsonResponse({ file: sourceMeta, moveStatus: 'unlinked' });
         }
@@ -1458,46 +1528,54 @@ export async function handleBrowserDriveApi(
         itemId: string,
         parentToUnlink: string
       ): Promise<'deleted' | 'trashed' | 'unlinked' | 'copy_only_permission_denied'> => {
+        const cleanupTokens = Array.from(new Set([sourceToken, targetToken].filter(Boolean)));
         if (permanentDeleteSource) {
+          for (const tok of cleanupTokens) {
+            try {
+              await driveFetchJson(
+                `/files/${encodeURIComponent(itemId)}?supportsAllDrives=true`,
+                tok,
+                { method: 'DELETE' }
+              );
+              return 'deleted';
+            } catch {
+              // Try next token or fall back to trash
+            }
+          }
+        }
+        for (const tok of cleanupTokens) {
           try {
             await driveFetchJson(
               `/files/${encodeURIComponent(itemId)}?supportsAllDrives=true`,
-              sourceToken,
-              { method: 'DELETE' }
+              tok,
+              {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ trashed: true }),
+              }
             );
-            return 'deleted';
+            return 'trashed';
           } catch {
-            // Fall back to trash
+            // Try next token or unlink
           }
         }
-        try {
-          await driveFetchJson(
-            `/files/${encodeURIComponent(itemId)}?supportsAllDrives=true`,
-            sourceToken,
-            {
-              method: 'PATCH',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ trashed: true }),
-            }
-          );
-          return 'trashed';
-        } catch {
-          if (parentToUnlink) {
+        if (parentToUnlink) {
+          for (const tok of cleanupTokens) {
             try {
               await driveFetchJson(
                 `/files/${encodeURIComponent(itemId)}?removeParents=${encodeURIComponent(
                   parentToUnlink
                 )}&supportsAllDrives=true`,
-                sourceToken,
+                tok,
                 { method: 'PATCH' }
               );
               return 'unlinked';
             } catch {
-              return 'copy_only_permission_denied';
+              // Try next token
             }
           }
-          return 'copy_only_permission_denied';
         }
+        return 'copy_only_permission_denied';
       };
 
       const transferBrowserSingleFile = async (
@@ -1944,8 +2022,20 @@ export async function handleBrowserDriveApi(
       err && typeof err === 'object' && typeof (err as { status?: number }).status === 'number'
         ? (err as { status: number }).status
         : 500;
+    const errCode =
+      err && typeof err === 'object' && typeof (err as { code?: string }).code === 'string'
+        ? (err as { code: string }).code
+        : undefined;
     const message = err instanceof Error ? err.message : 'Błąd żądania Google Drive API.';
-    return jsonResponse({ error: message }, status >= 400 && status < 600 ? status : 500);
+    return jsonResponse(
+      {
+        error: message,
+        ...(status === 401 || errCode === 'DRIVE_OAUTH_REQUIRED'
+          ? { code: 'DRIVE_OAUTH_REQUIRED' }
+          : {}),
+      },
+      status >= 400 && status < 600 ? status : 500
+    );
   }
 }
 
@@ -1962,7 +2052,7 @@ async function uploadBlobToGoogleDrive(
       const emptyUpdate = await fetch(
         `${DRIVE_UPLOAD_BASE}/files/${encodeURIComponent(
           overwriteFileId
-        )}?uploadType=media&supportsAllDrives=true&fields=id,name,mimeType,size,modifiedTime,parents`,
+        )}?uploadType=media&supportsAllDrives=true&fields=id,name,mimeType,size,modifiedTime,parents,owners(displayName,emailAddress)`,
         {
           method: 'PATCH',
           headers: {
@@ -1978,7 +2068,7 @@ async function uploadBlobToGoogleDrive(
       return parseResponseJsonSafe<DriveFile>(emptyUpdate, 'Błąd odpowiedzi po podmianie pliku.');
     }
     return driveFetchJson<DriveFile>(
-      '/files?supportsAllDrives=true&fields=id,name,mimeType,size,modifiedTime,parents',
+      '/files?supportsAllDrives=true&fields=id,name,mimeType,size,modifiedTime,parents,owners(displayName,emailAddress)',
       accessToken,
       {
         method: 'POST',
@@ -1995,8 +2085,8 @@ async function uploadBlobToGoogleDrive(
   const initUrl = overwriteFileId
     ? `${DRIVE_UPLOAD_BASE}/files/${encodeURIComponent(
         overwriteFileId
-      )}?uploadType=resumable&supportsAllDrives=true&fields=id,name,mimeType,size,modifiedTime,parents`
-    : `${DRIVE_UPLOAD_BASE}/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,mimeType,size,modifiedTime,parents`;
+      )}?uploadType=resumable&supportsAllDrives=true&fields=id,name,mimeType,size,modifiedTime,parents,owners(displayName,emailAddress)`
+    : `${DRIVE_UPLOAD_BASE}/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,mimeType,size,modifiedTime,parents,owners(displayName,emailAddress)`;
 
   const initRes = await fetch(initUrl, {
     method: overwriteFileId ? 'PATCH' : 'POST',

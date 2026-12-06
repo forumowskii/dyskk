@@ -20,6 +20,7 @@ import {
   type ExtractedUploadBatch,
   type UploadFileEntry,
 } from '../utils/folderUpload';
+import { getStrictDriveOAuthForAccount, subscribeDriveOAuthTokens } from '../firebase';
 
 export type SplitStrategy = 'even' | 'free-space' | 'manual';
 
@@ -58,6 +59,7 @@ interface UploadTargetModalProps {
   } | null;
   folderPathLabel?: string;
   defaultAccountId?: string;
+  primaryUserEmail?: string;
   onConfirm: (decision: UploadTargetDecision) => void;
   onClose: () => void;
 }
@@ -176,13 +178,28 @@ export function UploadTargetModal({
   currentFolderTarget,
   folderPathLabel,
   defaultAccountId,
+  primaryUserEmail,
   onConfirm,
   onClose,
 }: UploadTargetModalProps) {
+  const [, setTokensRevision] = useState(0);
+  useEffect(() => subscribeDriveOAuthTokens(() => setTokensRevision((n) => n + 1)), []);
+
   const validAccounts = useMemo(
     () => accounts.filter((a) => a.folderId.trim().length > 0),
     [accounts]
   );
+
+  const primaryAccountId = useMemo(() => {
+    const normPrimary = (primaryUserEmail || '').trim().toLowerCase();
+    if (normPrimary) {
+      const matched = validAccounts.find(
+        (a) => a.email.trim().toLowerCase() === normPrimary
+      );
+      if (matched) return matched.id;
+    }
+    return validAccounts[0]?.id || '';
+  }, [validAccounts, primaryUserEmail]);
 
   const effectiveBatch = useMemo(
     () => uploadBatch || extractUploadBatchFromFiles(files),
@@ -489,6 +506,18 @@ export function UploadTargetModal({
                       const readOnlyHint =
                         info && !info.loading && info.canUpload === false && !info.error;
                       const isSelected = selectedChoice === `acc:${acc.id}`;
+                      const isPrimaryAcc =
+                        acc.id === primaryAccountId ||
+                        Boolean(
+                          primaryUserEmail &&
+                            acc.email.trim().toLowerCase() ===
+                              primaryUserEmail.trim().toLowerCase()
+                        );
+                      const oauthEntry = getStrictDriveOAuthForAccount(
+                        acc.id,
+                        acc.email,
+                        isPrimaryAcc
+                      );
 
                       return (
                         <div
@@ -561,6 +590,15 @@ export function UploadTargetModal({
                               {bufferBytes > 0 ? ` · Bufor: ${formatBytes(bufferBytes)}` : ''}
                             </span>
                             <div className="flex items-center gap-2">
+                              {oauthEntry ? (
+                                <span className="text-[10px] font-medium text-[#188038]">
+                                  Autoryzacja gotowa
+                                </span>
+                              ) : (
+                                <span className="text-[10px] font-medium text-[#B06000]">
+                                  Wymaga logowania konta
+                                </span>
+                              )}
                               {notEnoughSpace ? (
                                 <span className="font-mono text-[#D93025]">Za mało miejsca</span>
                               ) : readOnlyHint ? (

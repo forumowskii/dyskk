@@ -147,15 +147,25 @@ let resetInProgress = false;
 
 export async function resetSiteCookiesAndRecover(
   reason?: string,
-  options: { autoReload?: boolean; clearServiceWorker?: boolean } = {}
+  options: {
+    autoReload?: boolean;
+    clearServiceWorker?: boolean;
+    preserveAuthState?: boolean;
+  } = {}
 ): Promise<boolean> {
   if (resetInProgress) return false;
   resetInProgress = true;
 
-  const { autoReload = true, clearServiceWorker = true } = options;
+  const {
+    autoReload = true,
+    clearServiceWorker = true,
+    preserveAuthState = false,
+  } = options;
   const recentlyReset = wasRecentlyResetByError();
 
-  clearCorruptedSessionState();
+  if (!preserveAuthState) {
+    clearCorruptedSessionState();
+  }
   markErrorResetCompleted(reason);
   await clearServerCookiesAndCaches(clearServiceWorker);
 

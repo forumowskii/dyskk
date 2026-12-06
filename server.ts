@@ -18,11 +18,9 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const DRIVE_ID_REGEX = /^(root|[a-zA-Z0-9_-]{3,128})$/;
-const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'dysk-googl';
-const FIREBASE_RTDB_URL = (
-  process.env.FIREBASE_DATABASE_URL ||
-  'https://dysk-googl-default-rtdb.europe-west1.firebasedatabase.app'
-).replace(/\/$/, '');
+const FIREBASE_PROJECT_ID = 'dysk-googl';
+const PUBLIC_FIREBASE_RTDB_URL =
+  'https://dysk-public-default-rtdb.europe-west1.firebasedatabase.app';
 const FIREBASE_ISSUER = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
 const FIREBASE_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
@@ -471,6 +469,18 @@ function extractDriveErrorMessage(err: unknown): { status: number; message: stri
   return { status: 500, message: 'Nieoczekiwany błąd serwera.' };
 }
 
+function isDriveOAuthErrorStatus(status: number, message: string): boolean {
+  if (status === 401) return true;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('invalid credentials') ||
+    lower.includes('unauthenticated') ||
+    lower.includes('invalid authentication credentials') ||
+    lower.includes('login required') ||
+    lower.includes('połącz główne konto google drive')
+  );
+}
+
 function requireDrive(req: Request, res: Response, next: NextFunction) {
   const client = getDriveClient();
   const oauthToken = extractDriveOAuthToken(req);
@@ -911,6 +921,7 @@ async function startServer() {
     const oauthToken = extractDriveOAuthToken(req);
     const { drive: saDrive, clientEmail, projectId, error } = getDriveClient();
 
+    let oauthTokenInvalid = false;
     if (oauthToken) {
       const oauthDrive = getDriveClientForToken(oauthToken);
       try {
@@ -920,6 +931,7 @@ async function startServer() {
         });
         res.json({
           configured: true,
+          oauthRequired: false,
           clientEmail:
             aboutRes.data.user?.emailAddress || clientEmail || 'Główne konto Google Drive (OAuth)',
           projectId: projectId || FIREBASE_PROJECT_ID,
@@ -940,7 +952,11 @@ async function startServer() {
             : null,
         });
         return;
-      } catch {
+      } catch (err) {
+        const parsed = extractDriveErrorMessage(err);
+        if (isDriveOAuthErrorStatus(parsed.status, parsed.message)) {
+          oauthTokenInvalid = true;
+        }
         // Fall through to Service Account or browser-oauth ready status
       }
     }
@@ -949,6 +965,7 @@ async function startServer() {
       res.json({
         configured: true,
         mode: 'browser-oauth',
+        oauthRequired: !oauthToken || oauthTokenInvalid,
         clientEmail: 'Główne konto Google Drive (OAuth)',
         projectId: FIREBASE_PROJECT_ID,
         error: null,
@@ -1037,7 +1054,12 @@ async function startServer() {
       res.json({ folders: combined });
     } catch (err) {
       const parsed = extractDriveErrorMessage(err);
-      res.status(parsed.status).json({ error: parsed.message });
+      res.status(parsed.status).json({
+        error: parsed.message,
+        ...(isDriveOAuthErrorStatus(parsed.status, parsed.message)
+          ? { code: 'DRIVE_OAUTH_REQUIRED' }
+          : {}),
+      });
     }
   });
 
@@ -1075,7 +1097,12 @@ async function startServer() {
       res.json({ file: fileRes.data });
     } catch (err) {
       const parsed = extractDriveErrorMessage(err);
-      res.status(parsed.status).json({ error: parsed.message });
+      res.status(parsed.status).json({
+        error: parsed.message,
+        ...(isDriveOAuthErrorStatus(parsed.status, parsed.message)
+          ? { code: 'DRIVE_OAUTH_REQUIRED' }
+          : {}),
+      });
     }
   });
 
@@ -1171,7 +1198,12 @@ async function startServer() {
       });
     } catch (err) {
       const parsed = extractDriveErrorMessage(err);
-      res.status(parsed.status).json({ error: parsed.message });
+      res.status(parsed.status).json({
+        error: parsed.message,
+        ...(isDriveOAuthErrorStatus(parsed.status, parsed.message)
+          ? { code: 'DRIVE_OAUTH_REQUIRED' }
+          : {}),
+      });
     }
   });
 
@@ -1212,7 +1244,12 @@ async function startServer() {
       res.json({ files: listed });
     } catch (err) {
       const parsed = extractDriveErrorMessage(err);
-      res.status(parsed.status).json({ error: parsed.message });
+      res.status(parsed.status).json({
+        error: parsed.message,
+        ...(isDriveOAuthErrorStatus(parsed.status, parsed.message)
+          ? { code: 'DRIVE_OAUTH_REQUIRED' }
+          : {}),
+      });
     }
   });
 
@@ -1533,6 +1570,7 @@ async function startServer() {
 
       let firstError: unknown = null;
       let successCount = 0;
+      const accountErrors: Record<string, { status: number; code?: string; error: string }> = {};
 
       const results = await Promise.all(
         folderQueries.map(async ({ acc, fId }) => {
@@ -1610,6 +1648,20 @@ async function startServer() {
             }));
           } catch (err) {
             if (!firstError) firstError = err;
+            const parsedAccErr = extractDriveErrorMessage(err);
+            const hasSaDrive = Boolean(getDriveFromReq(req));
+            const needsOAuthForAcc =
+              isDriveOAuthErrorStatus(parsedAccErr.status, parsedAccErr.message) ||
+              (!hasSaDrive &&
+                !sanitizeOAuthToken(acc.oauthToken) &&
+                (parsedAccErr.status === 403 || parsedAccErr.status === 404));
+            if (!accountErrors[acc.id]) {
+              accountErrors[acc.id] = {
+                status: parsedAccErr.status,
+                ...(needsOAuthForAcc ? { code: 'DRIVE_OAUTH_REQUIRED' } : {}),
+                error: parsedAccErr.message,
+              };
+            }
             return [];
           }
         })
@@ -1617,7 +1669,16 @@ async function startServer() {
 
       if (folderQueries.length > 0 && successCount === 0 && firstError) {
         const parsed = extractDriveErrorMessage(firstError);
-        res.status(parsed.status).json({ error: parsed.message });
+        const anyOAuth = Object.values(accountErrors).some(
+          (entry) => entry.code === 'DRIVE_OAUTH_REQUIRED'
+        );
+        res.status(parsed.status).json({
+          error: parsed.message,
+          ...(isDriveOAuthErrorStatus(parsed.status, parsed.message) || anyOAuth
+            ? { code: 'DRIVE_OAUTH_REQUIRED' }
+            : {}),
+          accountErrors,
+        });
         return;
       }
 
@@ -1651,10 +1712,18 @@ async function startServer() {
           return (a.name || '').localeCompare(b.name || '', 'pl', { sensitivity: 'base' });
         });
 
-      res.json({ files: merged });
+      res.json({
+        files: merged,
+        ...(Object.keys(accountErrors).length > 0 ? { accountErrors } : {}),
+      });
     } catch (err) {
       const parsed = extractDriveErrorMessage(err);
-      res.status(parsed.status).json({ error: parsed.message });
+      res.status(parsed.status).json({
+        error: parsed.message,
+        ...(isDriveOAuthErrorStatus(parsed.status, parsed.message)
+          ? { code: 'DRIVE_OAUTH_REQUIRED' }
+          : {}),
+      });
     }
   });
 
@@ -2497,6 +2566,9 @@ async function startServer() {
       primaryDrive: drive_v3.Drive
     ): Promise<'deleted' | 'trashed' | 'unlinked' | 'copy_only_permission_denied'> => {
       const candidateDrives: drive_v3.Drive[] = [primaryDrive];
+      for (const sc of sourceCandidates) {
+        if (!candidateDrives.includes(sc.drive)) candidateDrives.push(sc.drive);
+      }
       if (targetDrive && !candidateDrives.includes(targetDrive)) candidateDrives.push(targetDrive);
       if (serviceDrive && !candidateDrives.includes(serviceDrive)) candidateDrives.push(serviceDrive);
 
@@ -2746,10 +2818,14 @@ async function startServer() {
         '';
 
       // Same-account / fast in-place Move (works for BOTH files AND folders)
+      const explicitCrossAccountMove = req.body?.sameAccount === false;
       const tokensMatch =
-        sameAccountHint ||
-        (Boolean(sourceOAuthToken) && Boolean(targetOAuthToken) && sourceOAuthToken === targetOAuthToken) ||
-        (!sourceOAuthToken && !targetOAuthToken);
+        !explicitCrossAccountMove &&
+        (sameAccountHint ||
+          (Boolean(sourceOAuthToken) &&
+            Boolean(targetOAuthToken) &&
+            sourceOAuthToken === targetOAuthToken) ||
+          (!sourceOAuthToken && !targetOAuthToken));
 
       if (mode === 'move' && tokensMatch) {
         if (meta.parents?.includes(targetParentId)) {
@@ -3644,6 +3720,50 @@ async function startServer() {
     return candidates;
   }
 
+  async function fetchPublicMediaBufferFromRtdb(
+    code: string,
+    fileId: string,
+    preferThumb = false
+  ): Promise<{ buffer: Buffer; contentType: string } | null> {
+    const norm = normalizeShareCodeServer(code);
+    if (!isValidShareCodeServer(norm) || !isValidDriveId(fileId) || fileId === 'root') {
+      return null;
+    }
+    try {
+      const resp = await fetch(
+        `${PUBLIC_FIREBASE_RTDB_URL}/dualdrive/publicMedia/${encodeURIComponent(norm)}/${encodeURIComponent(fileId)}.json`
+      );
+      if (!resp.ok) return null;
+      const raw = (await resp.json()) as Record<string, unknown> | null;
+      if (!raw || typeof raw !== 'object') return null;
+      const dataUrl = preferThumb
+        ? (typeof raw.thumbDataUrl === 'string' && raw.thumbDataUrl) ||
+          (typeof raw.mediaDataUrl === 'string' && raw.mediaDataUrl) ||
+          ''
+        : (typeof raw.mediaDataUrl === 'string' && raw.mediaDataUrl) ||
+          (typeof raw.thumbDataUrl === 'string' && raw.thumbDataUrl) ||
+          '';
+      if (!dataUrl || !dataUrl.startsWith('data:')) return null;
+      const commaIdx = dataUrl.indexOf(',');
+      if (commaIdx === -1) return null;
+      const header = dataUrl.slice(0, commaIdx);
+      const body = dataUrl.slice(commaIdx + 1);
+      const mimeMatch = header.match(/^data:([^;]+)/i);
+      const rawMime = (mimeMatch?.[1] || 'application/octet-stream').trim().toLowerCase();
+      const contentType =
+        rawMime === 'image/svg+xml' || rawMime === 'text/html'
+          ? 'application/octet-stream'
+          : rawMime;
+      const buffer = /;base64$/i.test(header)
+        ? Buffer.from(body, 'base64')
+        : Buffer.from(decodeURIComponent(body), 'utf8');
+      if (buffer.length === 0) return null;
+      return { buffer, contentType };
+    } catch {
+      return null;
+    }
+  }
+
   async function openSharedItemStream(
     item: ServerSharedItem,
     collection: ServerSharedCollection,
@@ -3741,6 +3861,15 @@ async function startServer() {
       } catch {
         // Try next candidate
       }
+    }
+
+    const rtdbMedia = await fetchPublicMediaBufferFromRtdb(collection.code, item.id, false);
+    if (rtdbMedia) {
+      return {
+        stream: Readable.from(rtdbMedia.buffer),
+        contentType: rtdbMedia.contentType,
+        contentLength: String(rtdbMedia.buffer.length),
+      };
     }
 
     throw new Error('Nie udało się odczytać pliku z Dysku Google.');
@@ -4068,10 +4197,10 @@ async function startServer() {
       if (memHit) return memHit;
     }
 
-    // Fallback: look up public index in Firebase Realtime Database so codes work across server restarts
+    // Fallback: look up public index in dedicated dysk-public Firebase Realtime Database
     try {
       const rtdbResp = await fetch(
-        `${FIREBASE_RTDB_URL}/dualdrive/publicShares/${encodeURIComponent(norm)}.json`
+        `${PUBLIC_FIREBASE_RTDB_URL}/dualdrive/publicShares/${encodeURIComponent(norm)}.json`
       );
       if (rtdbResp.ok) {
         const raw = (await rtdbResp.json()) as Record<string, unknown> | null;
@@ -4238,7 +4367,18 @@ async function startServer() {
         }
       }
 
-      // 3) Fallback for native images & HEIC: stream original media for client decode/display
+      // 3) Fallback to cached preview stored in dysk-public RTDB
+      const rtdbThumb = await fetchPublicMediaBufferFromRtdb(col.code, fileId, true);
+      if (rtdbThumb) {
+        setCachedThumbBuffer(cacheKey, rtdbThumb.buffer, rtdbThumb.contentType);
+        res.setHeader('Content-Type', rtdbThumb.contentType);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'public, max-age=1800');
+        res.send(rtdbThumb.buffer);
+        return;
+      }
+
+      // 4) Fallback for native images & HEIC: stream original media for client decode/display
       const opened = await openSharedItemStream(allowedItem, col);
       res.setHeader('Content-Type', opened.contentType);
       res.setHeader('X-Content-Type-Options', 'nosniff');

@@ -20,8 +20,12 @@ import {
   formatShareCode,
   isBrowserOnlyDriveMode,
   normalizeShareCode,
-  resolveApiUrl,
 } from '../firebase';
+import {
+  buildPublicSharedZipBlob,
+  dataUrlToBlob,
+  getCachedPublicMediaEntry,
+} from '../utils/publicShareMedia';
 import type { PublicSharedCollection, SharedCollectionItem } from '../types/drive';
 import {
   formatBytes,
@@ -98,23 +102,40 @@ function countAllItems(items: SharedCollectionItem[]): { count: number; totalByt
 function usePublicMediaBlob(
   url: string | null,
   options?: {
+    code?: string;
+    itemId?: string;
+    preferThumb?: boolean;
+    enabled?: boolean;
     fileName?: string;
     mimeType?: string;
     maxDimension?: number;
     fallbackUrl?: string | null;
   }
 ): { objectUrl: string | null; loading: boolean; error: boolean } {
-  const [objectUrl, setObjectUrl] = useState<string | null>(null);
-  const [loading, setLoading] = useState<boolean>(Boolean(url || options?.fallbackUrl));
-  const [error, setError] = useState<boolean>(false);
+  const enabled = options?.enabled !== false;
+  const code = options?.code;
+  const itemId = options?.itemId;
+  const preferThumb = Boolean(options?.preferThumb);
   const fileName = options?.fileName;
   const mimeType = options?.mimeType;
   const maxDimension = options?.maxDimension;
   const fallbackUrl = options?.fallbackUrl || null;
 
+  const hasSource = enabled && Boolean(url || fallbackUrl || (code && itemId));
+  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [loading, setLoading] = useState<boolean>(hasSource);
+  const [error, setError] = useState<boolean>(false);
+
   useEffect(() => {
+    if (!enabled) {
+      setObjectUrl(null);
+      setLoading(false);
+      setError(false);
+      return;
+    }
+
     const targetUrl = url || fallbackUrl;
-    if (!targetUrl) {
+    if (!targetUrl && !(code && itemId)) {
       setObjectUrl(null);
       setLoading(false);
       setError(false);
@@ -144,15 +165,32 @@ function usePublicMediaBlob(
 
     void (async () => {
       try {
-        let blob: Blob;
-        try {
-          blob = await loadUrl(targetUrl);
-        } catch (firstErr) {
-          if (fallbackUrl && fallbackUrl !== targetUrl && !abortController.signal.aborted) {
-            blob = await loadUrl(fallbackUrl);
-          } else {
-            throw firstErr;
+        let blob: Blob | null = null;
+
+        if (code && itemId) {
+          const cachedEntry = await getCachedPublicMediaEntry(code, itemId).catch(() => null);
+          const dataUrl = preferThumb
+            ? cachedEntry?.thumbDataUrl || cachedEntry?.mediaDataUrl
+            : cachedEntry?.mediaDataUrl || cachedEntry?.thumbDataUrl;
+          if (dataUrl) {
+            blob = dataUrlToBlob(dataUrl, mimeType);
           }
+        }
+
+        if (!blob && targetUrl) {
+          try {
+            blob = await loadUrl(targetUrl);
+          } catch (firstErr) {
+            if (fallbackUrl && fallbackUrl !== targetUrl && !abortController.signal.aborted) {
+              blob = await loadUrl(fallbackUrl);
+            } else {
+              throw firstErr;
+            }
+          }
+        }
+
+        if (!blob) {
+          throw new Error('Brak podglądu w pamięci.');
         }
         if (cancelled) return;
         createdUrl = URL.createObjectURL(blob);
@@ -173,7 +211,7 @@ function usePublicMediaBlob(
         URL.revokeObjectURL(createdUrl);
       }
     };
-  }, [url, fallbackUrl, fileName, mimeType, maxDimension]);
+  }, [enabled, code, itemId, preferThumb, url, fallbackUrl, fileName, mimeType, maxDimension]);
 
   return { objectUrl, loading, error };
 }
@@ -208,18 +246,22 @@ function PublicItemCard({
   const normCode = normalizeShareCode(code);
   const thumbApiUrl =
     isImg && !browserOnly
-      ? resolveApiUrl(`/api/public/shared/${encodeURIComponent(normCode)}/thumb/${encodeURIComponent(item.id)}?size=480`)
+      ? `/api/public/shared/${encodeURIComponent(normCode)}/thumb/${encodeURIComponent(item.id)}?size=480`
       : null;
   const fallbackThumbUrl =
     isImg
       ? browserOnly
         ? getSafeGoogleThumbnailUrl(item.thumbnailLink, 480)
         : isHeicFile(effMime, item.name)
-        ? resolveApiUrl(`/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(item.id)}`)
+        ? `/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(item.id)}`
         : null
       : null;
 
   const { objectUrl, loading, error } = usePublicMediaBlob(thumbApiUrl, {
+    enabled: isImg,
+    code: normCode,
+    itemId: item.id,
+    preferThumb: true,
     fileName: item.name,
     mimeType: effMime,
     maxDimension: 600,
@@ -410,17 +452,21 @@ function PublicPreviewLightbox({
   const normCode = normalizeShareCode(code);
   const browserOnly = isBrowserOnlyDriveMode();
   const fileUrl = !browserOnly
-    ? resolveApiUrl(`/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(item.id)}`)
+    ? `/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(item.id)}`
     : null;
   const thumbFallbackUrl =
     isImg && !browserOnly
-      ? resolveApiUrl(`/api/public/shared/${encodeURIComponent(normCode)}/thumb/${encodeURIComponent(item.id)}?size=2048`)
+      ? `/api/public/shared/${encodeURIComponent(normCode)}/thumb/${encodeURIComponent(item.id)}?size=2048`
       : getSafeGoogleThumbnailUrl(item.thumbnailLink, 2048);
 
-  const shouldFetchBlob = isImg;
+  const shouldFetchBlob = isImg || isAudio || isPdf;
   const { objectUrl, loading, error } = usePublicMediaBlob(
     shouldFetchBlob ? fileUrl || thumbFallbackUrl : null,
     {
+      enabled: shouldFetchBlob,
+      code: normCode,
+      itemId: item.id,
+      preferThumb: false,
       fileName: item.name,
       mimeType: effMime,
       maxDimension: 2600,
@@ -563,7 +609,12 @@ function PublicPreviewLightbox({
             />
           )
         ) : isAudio ? (
-          audioStreamError || !fileUrl ? (
+          loading ? (
+            <div className="flex flex-col items-center gap-3 text-white/80">
+              <Loader2 className="h-8 w-8 animate-spin" />
+              <span className="text-xs">Wczytywanie pliku audio...</span>
+            </div>
+          ) : audioStreamError || (!objectUrl && !fileUrl) ? (
             <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-white/15 bg-white/5 p-6 text-center">
               <FileIcon className="h-12 w-12 text-white/75" />
               <p className="text-sm font-medium">Nie można odtworzyć pliku audio</p>
@@ -578,19 +629,19 @@ function PublicPreviewLightbox({
             </div>
           ) : (
             <GoogleDriveAudioPlayer
-              src={fileUrl}
+              src={objectUrl || fileUrl || ''}
               fileName={item.name}
               loading={false}
               onError={() => setAudioStreamError(true)}
             />
           )
-        ) : isPdf && fileUrl ? (
+        ) : isPdf && (objectUrl || fileUrl) ? (
           <iframe
-            src={fileUrl}
+            src={objectUrl || fileUrl || ''}
             title={item.name}
             className="h-full w-full max-w-5xl rounded-xl bg-white"
           />
-        ) : isUnsupported || !fileUrl ? (
+        ) : isUnsupported || (!objectUrl && !fileUrl) ? (
           <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-white/15 bg-white/5 p-7 text-center">
             <FileIcon className="h-12 w-12 text-white/80" />
             <p className="text-base font-medium">Podgląd niedostępny</p>
@@ -641,12 +692,12 @@ export function PublicSharedView() {
     setLoading(true);
     setError(null);
     try {
-      let found: PublicSharedCollection | null = null;
+      let found: PublicSharedCollection | null = await fetchPublicSharedCollectionFromRtdb(norm);
       let serverMsg = '';
 
-      if (!isBrowserOnlyDriveMode()) {
+      if (!found && !isBrowserOnlyDriveMode()) {
         try {
-          const res = await fetch(resolveApiUrl(`/api/public/shared/${encodeURIComponent(norm)}`), {
+          const res = await fetch(`/api/public/shared/${encodeURIComponent(norm)}`, {
             headers: { Accept: 'application/json' },
             cache: 'no-store',
           });
@@ -663,12 +714,8 @@ export function PublicSharedView() {
             }
           }
         } catch {
-          // Fall back to Firebase RTDB lookup below
+          // Non-fatal server fallback error
         }
-      }
-
-      if (!found) {
-        found = await fetchPublicSharedCollectionFromRtdb(norm);
       }
 
       if (!found) {
@@ -725,38 +772,62 @@ export function PublicSharedView() {
 
   const summaryStats = useMemo(() => countAllItems(currentItems), [currentItems]);
 
+  const findItemRecursive = (
+    items: SharedCollectionItem[],
+    targetId: string
+  ): SharedCollectionItem | null => {
+    for (const item of items) {
+      if (item.id === targetId || item.shortcutDetails?.targetId === targetId) return item;
+      if (Array.isArray(item.children) && item.children.length > 0) {
+        const hit = findItemRecursive(item.children, targetId);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+
   const triggerZipDownload = async (opts?: { folderId?: string; ids?: string[]; label?: string }) => {
     if (!collection || !unlockedCode) return;
-    if (isBrowserOnlyDriveMode()) {
-      setZipError('Pobieranie archiwum ZIP wymaga uruchomionego serwera aplikacji.');
-      return;
-    }
 
     setZipBusy(true);
     setZipError(null);
     try {
       const zipBaseName = formatDualDriveZipName();
-      const params = new URLSearchParams();
-      if (opts?.folderId) params.set('folderId', opts.folderId);
-      if (opts?.ids && opts.ids.length > 0) params.set('ids', opts.ids.join(','));
-      params.set('zipName', zipBaseName);
-      const qs = params.toString();
-      const url = resolveApiUrl(
-        `/api/public/shared/${encodeURIComponent(unlockedCode)}/zip${qs ? `?${qs}` : ''}`
-      );
-      const res = await fetch(url);
-      if (!res.ok) {
-        let errMessage = `Nie udało się utworzyć archiwum ZIP (${res.status}).`;
+      let blob: Blob | null = null;
+
+      if (!isBrowserOnlyDriveMode()) {
         try {
-          const data = (await res.json()) as { error?: string };
-          if (data?.error) errMessage = data.error;
+          const params = new URLSearchParams();
+          if (opts?.folderId) params.set('folderId', opts.folderId);
+          if (opts?.ids && opts.ids.length > 0) params.set('ids', opts.ids.join(','));
+          params.set('zipName', zipBaseName);
+          const qs = params.toString();
+          const url = `/api/public/shared/${encodeURIComponent(unlockedCode)}/zip${qs ? `?${qs}` : ''}`;
+          const res = await fetch(url);
+          if (res.ok) {
+            blob = await res.blob();
+          }
         } catch {
-          // Ignore non-JSON error
+          // Fall back to client-side ZIP assembly from dysk-public cache
         }
-        throw new Error(errMessage);
       }
 
-      const blob = await res.blob();
+      if (!blob) {
+        let rootItems: SharedCollectionItem[] = collection.items;
+        if (opts?.folderId) {
+          const folder = findItemRecursive(collection.items, opts.folderId);
+          rootItems = Array.isArray(folder?.children) ? folder.children : [];
+        } else if (opts?.ids && opts.ids.length > 0) {
+          const picked: SharedCollectionItem[] = [];
+          for (const id of opts.ids) {
+            const hit = findItemRecursive(collection.items, id);
+            if (hit) picked.push(hit);
+          }
+          rootItems = picked;
+        }
+        blob = await buildPublicSharedZipBlob(unlockedCode, rootItems);
+      }
+
       const zipFileName = `${zipBaseName}.zip`;
       const blobUrl = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
@@ -775,23 +846,51 @@ export function PublicSharedView() {
 
   const triggerSingleFileDownload = (item: SharedCollectionItem) => {
     if (!unlockedCode) return;
-    if (isBrowserOnlyDriveMode()) {
+    void (async () => {
+      const cached = await getCachedPublicMediaEntry(unlockedCode, item.id).catch(() => null);
+      const dataUrl = cached?.mediaDataUrl || cached?.thumbDataUrl;
+
+      if (!isBrowserOnlyDriveMode()) {
+        try {
+          const res = await fetch(
+            `/api/public/shared/${encodeURIComponent(unlockedCode)}/file/${encodeURIComponent(
+              item.id
+            )}?download=1`
+          );
+          if (res.ok) {
+            const blob = await res.blob();
+            const blobUrl = URL.createObjectURL(blob);
+            const anchor = document.createElement('a');
+            anchor.href = blobUrl;
+            anchor.download = item.name;
+            document.body.appendChild(anchor);
+            anchor.click();
+            document.body.removeChild(anchor);
+            window.setTimeout(() => URL.revokeObjectURL(blobUrl), 20000);
+            return;
+          }
+        } catch {
+          // Fall back to dysk-public cached blob below
+        }
+      }
+
+      if (dataUrl) {
+        const blob = dataUrlToBlob(dataUrl, item.mimeType);
+        const blobUrl = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = blobUrl;
+        anchor.download = item.name;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 20000);
+        return;
+      }
+
       window.location.href = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(
         item.shortcutDetails?.targetId || item.id
       )}`;
-      return;
-    }
-    const url = resolveApiUrl(
-      `/api/public/shared/${encodeURIComponent(unlockedCode)}/file/${encodeURIComponent(
-        item.id
-      )}?download=1`
-    );
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = item.name;
-    document.body.appendChild(anchor);
-    anchor.click();
-    document.body.removeChild(anchor);
+    })();
   };
 
   if (!collection) {

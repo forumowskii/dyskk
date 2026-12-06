@@ -34,12 +34,19 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
 
   componentDidCatch(error: Error, _info: ErrorInfo) {
     const msg = error?.message || 'Wystąpił nieoczekiwany błąd renderowania.';
-    const shouldAutoReload = !wasRecentlyResetByError();
-    this.setState({ reloading: shouldAutoReload, errorMessage: msg });
-    void resetSiteCookiesAndRecover(msg, {
-      autoReload: shouldAutoReload,
-      clearServiceWorker: true,
-    });
+    const isChunkError =
+      /chunkloaderror|loading chunk|failed to fetch dynamically imported module|unexpected token '<'/i.test(
+        msg
+      );
+    this.setState({ reloading: false, errorMessage: msg });
+    if (isChunkError && !wasRecentlyResetByError()) {
+      this.setState({ reloading: true });
+      void resetSiteCookiesAndRecover(msg, {
+        autoReload: true,
+        clearServiceWorker: true,
+        preserveAuthState: true,
+      });
+    }
   }
 
   render() {
@@ -68,14 +75,14 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
 
           <h1 className="mt-4 text-[17px] font-semibold text-[#1F1F1F]">
             {this.state.reloading
-              ? 'Resetowanie ciasteczek i przywracanie strony...'
+              ? 'Odświeżanie zasobów aplikacji...'
               : 'Wykryto błąd aplikacji'}
           </h1>
 
           <p className="mt-2 text-xs leading-relaxed text-[#444746]">
             {this.state.reloading
-              ? 'Ciasteczka sesji zostały automatycznie wyczyszczone. Strona zaraz odświeży się ponownie.'
-              : 'Aby uniknąć białego ekranu, ciasteczka strony i pamięć sesji zostały automatycznie zresetowane.'}
+              ? 'Wykryto nieaktualne pliki strony. Trwa ponowne ładowanie bez wylogowywania.'
+              : 'Wystąpił problem podczas renderowania widoku. Odśwież stronę lub zresetuj pamięć sesji.'}
           </p>
 
           {this.state.errorMessage && (
@@ -87,6 +94,13 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
           <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
             <button
               type="button"
+              onClick={() => window.location.reload()}
+              className="rounded-full bg-[#0B57D0] px-5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0842A0]"
+            >
+              Odśwież stronę
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 clearErrorResetMarker();
                 void resetSiteCookiesAndRecover(this.state.errorMessage, {
@@ -94,9 +108,9 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
                   clearServiceWorker: true,
                 });
               }}
-              className="rounded-full bg-[#0B57D0] px-5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0842A0]"
+              className="rounded-full border border-[#C4C7C5] bg-white px-4 py-2 text-xs font-medium text-[#444746] transition-colors hover:bg-[#F0F4F9]"
             >
-              Resetuj ciasteczka i odśwież
+              Resetuj sesję i odśwież
             </button>
           </div>
         </div>
@@ -108,16 +122,15 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
 const rootEl = document.getElementById('root');
 
 if (typeof window !== 'undefined') {
-  const handleFatalRecovery = (reason: string, forceIfEmptyRoot = false) => {
+  const handleFatalRecovery = (reason: string) => {
     const isEmptyRoot = !rootEl || rootEl.childElementCount === 0 || !rootEl.textContent?.trim();
-    const isFatalBootError =
-      /chunkloaderror|loading chunk|failed to fetch dynamically imported module|unexpected token '<'|removechild|notfounderror/i.test(
-        reason
-      );
-    if (isEmptyRoot || (forceIfEmptyRoot && isFatalBootError)) {
+    const isChunkError =
+      /chunkloaderror|loading chunk|failed to fetch dynamically imported module/i.test(reason);
+    if (isEmptyRoot && isChunkError) {
       void resetSiteCookiesAndRecover(reason, {
         autoReload: true,
         clearServiceWorker: true,
+        preserveAuthState: true,
       });
     }
   };
@@ -130,7 +143,7 @@ if (typeof window !== 'undefined') {
         ? event.message
         : '';
     if (msg) {
-      handleFatalRecovery(msg, true);
+      handleFatalRecovery(msg);
     }
   });
 
@@ -143,11 +156,11 @@ if (typeof window !== 'undefined') {
         ? reason
         : '';
     if (msg) {
-      handleFatalRecovery(msg, true);
+      handleFatalRecovery(msg);
     }
   });
 
-  // White-screen watchdog: if #root stays blank after bootstrap, reset cookies & recover
+  // White-screen watchdog: only if #root genuinely stays empty after 12s, recover caches safely
   window.setTimeout(() => {
     const isBlankScreen =
       !rootEl || (rootEl.childElementCount === 0 && !(rootEl.textContent || '').trim());
@@ -155,9 +168,10 @@ if (typeof window !== 'undefined') {
       void resetSiteCookiesAndRecover('Wykryto pusty ekran aplikacji.', {
         autoReload: true,
         clearServiceWorker: true,
+        preserveAuthState: true,
       });
     }
-  }, 4500);
+  }, 12000);
 }
 
 if (rootEl) {
