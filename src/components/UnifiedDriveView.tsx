@@ -86,6 +86,7 @@ import {
 import { prewarmHeicDecoder } from '../utils/heicDecoder';
 import {
   dataUrlToBlob,
+  fetchPublicSharedFileBlob,
   getCachedPublicMediaEntry,
   loadPublicMediaBlob,
 } from '../utils/publicShareMedia';
@@ -96,7 +97,7 @@ import {
 } from './MultiFileDownloadModal';
 import { PWAInstallButton } from './PWAInstallButton';
 import { buildPublicSharedUrl } from './SharedCollectionModal';
-import { saveBlobOnDevice, triggerSyncUrlDownload } from '../utils/mobileDownload';
+import { saveBlobOnDevice } from '../utils/mobileDownload';
 
 export interface UnifiedBreadcrumb extends BreadcrumbItem {
   accountId: string;
@@ -450,47 +451,28 @@ function ItemContextMenu({
 
       {/* Pobierz / Pobierz jako ZIP / Wyślij do folderu */}
       {!folder ? (
-        item.sharedCollectionCode && !isBrowserOnlyDriveMode() ? (
-          <a
-            href={`/api/public/shared/${encodeURIComponent(
-              normalizeShareCode(item.sharedCollectionCode)
-            )}/file/${encodeURIComponent(item.id)}?download=1`}
-            download={item.name}
-            rel="noopener"
-            onClick={onClose}
-            className="flex w-full items-center gap-3 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
-          >
-            <Download className="h-4 w-4 shrink-0 text-[#444746]" />
-            <span>Pobierz</span>
-          </a>
-        ) : (
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              if (isExternalOnly && item.sharedCollectionCode) {
-                const codeNorm = normalizeShareCode(item.sharedCollectionCode);
-                void loadPublicMediaBlob(codeNorm, item.id, {
-                  preferThumb: false,
-                  mimeType: getEffectiveMimeType(item.mimeType, item.shortcutDetails),
-                }).then((blob) => {
-                  if (blob) {
-                    saveBlobOnDevice(blob, item.name);
-                  }
-                });
-                return;
-              }
-              void downloadAuthorizedFile(
-                `/api/drive/preview/${encodeURIComponent(item.id)}?download=1`,
-                item.name
-              );
-            }}
-            className="flex w-full items-center gap-3 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
-          >
-            <Download className="h-4 w-4 shrink-0 text-[#444746]" />
-            <span>Pobierz</span>
-          </button>
-        )
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            if (item.sharedCollectionCode) {
+              void fetchPublicSharedFileBlob(item.sharedCollectionCode, item).then((blob) => {
+                if (blob) {
+                  saveBlobOnDevice(blob, item.name);
+                }
+              });
+              return;
+            }
+            void downloadAuthorizedFile(
+              `/api/drive/preview/${encodeURIComponent(item.id)}?download=1`,
+              item.name
+            );
+          }}
+          className="flex w-full items-center gap-3 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+        >
+          <Download className="h-4 w-4 shrink-0 text-[#444746]" />
+          <span>Pobierz</span>
+        </button>
       ) : (
         <>
           {onDownloadWithoutZip && (
@@ -1600,8 +1582,8 @@ export function UnifiedDriveView({
     }
     if (targetSplitOAuthAccount) return targetSplitOAuthAccount;
     if (oauthMissingAccounts.length > 0) return oauthMissingAccounts[0];
-    return null;
-  }, [targetAccountIdForView, accounts, targetSplitOAuthAccount, oauthMissingAccounts]);
+    return validAccounts[0] || null;
+  }, [targetAccountIdForView, accounts, targetSplitOAuthAccount, oauthMissingAccounts, validAccounts]);
 
   const connectButtonAccountId = selectedDriveAcc?.id || undefined;
   const connectButtonEmail = selectedDriveAcc?.email || userEmail || '';
@@ -1828,7 +1810,10 @@ export function UnifiedDriveView({
       !isInsideCollection &&
       activeNav !== 'storage' &&
       !(isDriveRoot && validAccounts.length > 0 && !searchQuery.trim() && selectedAccountFilter === 'all') &&
-      (needsDriveOAuth || targetAccountError?.needsOAuth)
+      (needsDriveOAuth ||
+        Boolean(targetAccountError?.needsOAuth) ||
+        (oauthMissingAccounts.length > 0 &&
+          (!targetAccountIdForView || Boolean(targetAccountError?.needsOAuth))))
   );
 
   const effectiveError =
@@ -2028,28 +2013,12 @@ export function UnifiedDriveView({
   };
 
   const triggerSingleItemDownload = (item: DriveFile) => {
-    if (item.sharedCollectionCode && !isBrowserOnlyDriveMode()) {
-      const normCode = normalizeShareCode(item.sharedCollectionCode);
-      triggerSyncUrlDownload(
-        `/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(
-          item.id
-        )}?download=1`,
-        item.name
-      );
-      return;
-    }
-
-    if (
-      item.sharedCollectionCode &&
-      (item.storageOrigin === 'external' || item.id.startsWith('ext-'))
-    ) {
-      const normCode = normalizeShareCode(item.sharedCollectionCode);
-      void loadPublicMediaBlob(normCode, item.id, {
-        preferThumb: false,
-        mimeType: getEffectiveMimeType(item.mimeType, item.shortcutDetails),
-      }).then((blob) => {
+    if (item.sharedCollectionCode) {
+      void fetchPublicSharedFileBlob(item.sharedCollectionCode, item).then((blob) => {
         if (blob) {
           saveBlobOnDevice(blob, item.name);
+        } else {
+          onCopyText?.('', `Nie udało się pobrać pliku „${item.name}”.`);
         }
       });
       return;
@@ -2086,7 +2055,6 @@ export function UnifiedDriveView({
       });
       return;
     }
-    const browserOnly = isBrowserOnlyDriveMode();
     const targets: NonZipDownloadTarget[] = leafFiles.map((file) => {
       const mimeType = getEffectiveMimeType(file.mimeType, file.shortcutDetails);
       return {
@@ -2094,16 +2062,7 @@ export function UnifiedDriveView({
         name: file.name,
         size: file.size,
         mimeType,
-        directUrl: !browserOnly
-          ? `/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(
-              file.id
-            )}?download=1`
-          : null,
-        loadBlob: () =>
-          loadPublicMediaBlob(normCode, file.id, {
-            preferThumb: false,
-            mimeType,
-          }),
+        loadBlob: () => fetchPublicSharedFileBlob(normCode, file),
       };
     });
     setNonZipBatch({
@@ -2146,7 +2105,6 @@ export function UnifiedDriveView({
       triggerSingleItemDownload(leafFiles[0]);
       return;
     }
-    const browserOnly = isBrowserOnlyDriveMode();
     const targets: NonZipDownloadTarget[] = leafFiles.map((file) => {
       const mimeType = getEffectiveMimeType(file.mimeType, file.shortcutDetails);
       const colCode = file.sharedCollectionCode ? normalizeShareCode(file.sharedCollectionCode) : '';
@@ -2155,18 +2113,8 @@ export function UnifiedDriveView({
         name: file.name,
         size: file.size,
         mimeType,
-        directUrl:
-          colCode && !browserOnly
-            ? `/api/public/shared/${encodeURIComponent(colCode)}/file/${encodeURIComponent(
-                file.id
-              )}?download=1`
-            : null,
         loadBlob: colCode
-          ? () =>
-              loadPublicMediaBlob(colCode, file.id, {
-                preferThumb: false,
-                mimeType,
-              })
+          ? () => fetchPublicSharedFileBlob(colCode, file)
           : async () => {
               const res = await authorizedFetch(
                 `/api/drive/preview/${encodeURIComponent(file.id)}?download=1`
@@ -4383,22 +4331,38 @@ export function UnifiedDriveView({
                 Potwierdź dostęp do Dysku Google w tej karcie
               </p>
               <p className="mt-1.5 max-w-md text-[13px] text-[#5F6368]">
-                {connectButtonEmail
+                {oauthMissingAccounts.length > 1 && !targetAccountIdForView
+                  ? 'Sesja dostępu do Google Drive wygasła lub nie została jeszcze połączona dla wybranych kont. Połącz je poniżej, aby wczytać pliki.'
+                  : connectButtonEmail
                   ? `Konto ${connectButtonEmail} wymaga połączenia. Kliknij poniżej, aby wczytać pliki i foldery.`
                   : 'Kliknij poniżej, aby wczytać pliki z Twojego konta Google.'}
               </p>
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                {onConnectDriveOAuth && (
-                  <button
-                    type="button"
-                    onClick={() => onConnectDriveOAuth(connectButtonAccountId)}
-                    className="rounded-full bg-[#0B57D0] px-5 py-2 text-[13px] font-medium text-white hover:bg-[#0842A0]"
-                  >
-                    {connectButtonEmail
-                      ? `Kontynuuj jako ${connectButtonEmail}`
-                      : 'Kontynuuj z kontem Google'}
-                  </button>
-                )}
+                {onConnectDriveOAuth &&
+                  (oauthMissingAccounts.length > 1 && !targetAccountIdForView ? (
+                    oauthMissingAccounts.map((acc) => (
+                      <button
+                        key={acc.id}
+                        type="button"
+                        onClick={() => onConnectDriveOAuth(acc.id)}
+                        className="rounded-full bg-[#0B57D0] px-4 py-2 text-[13px] font-medium text-white hover:bg-[#0842A0]"
+                      >
+                        {acc.email?.trim()
+                          ? `Połącz ${acc.email.trim()}`
+                          : `Połącz ${acc.name}`}
+                      </button>
+                    ))
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onConnectDriveOAuth(connectButtonAccountId)}
+                      className="rounded-full bg-[#0B57D0] px-5 py-2 text-[13px] font-medium text-white hover:bg-[#0842A0]"
+                    >
+                      {connectButtonEmail
+                        ? `Kontynuuj jako ${connectButtonEmail}`
+                        : 'Kontynuuj z kontem Google'}
+                    </button>
+                  ))}
               </div>
             </div>
           ) : activeNav === 'storage' ? (
@@ -4601,7 +4565,37 @@ export function UnifiedDriveView({
               )}
             </div>
             )
-          ) : viewMode === 'grid' ? (
+          ) : (
+            <div className="space-y-4">
+              {oauthMissingAccounts.length > 0 &&
+                !isSharedRoot &&
+                !isStarredRoot &&
+                !isInsideCollection &&
+                onConnectDriveOAuth && (
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[#FAD2CF] bg-[#FEF7E0] px-4 py-2.5 text-xs text-[#1F1F1F]">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Cloud className="h-4 w-4 shrink-0 text-[#B06000]" />
+                      <span className="font-medium text-[#5F4B00]">
+                        {oauthMissingAccounts.length === 1
+                          ? `Konto ${oauthMissingAccounts[0].email?.trim() || oauthMissingAccounts[0].name} wymaga ponownego połączenia z Dyskiem Google, aby wyświetlić jego pliki.`
+                          : `Część kont (${oauthMissingAccounts.length}) wymaga ponownego połączenia z Dyskiem Google, aby wyświetlić ich pliki.`}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {oauthMissingAccounts.map((acc) => (
+                        <button
+                          key={acc.id}
+                          type="button"
+                          onClick={() => onConnectDriveOAuth(acc.id)}
+                          className="rounded-full bg-[#0B57D0] px-3 py-1 text-[11px] font-medium text-white hover:bg-[#0842A0]"
+                        >
+                          {acc.email?.trim() ? `Połącz ${acc.email.trim()}` : `Połącz ${acc.name}`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              {viewMode === 'grid' ? (
             <div className="space-y-6">
               {/* Foldery Grid (Google Drive #F0F4F9 pills) */}
               {folderItems.length > 0 && (
@@ -5251,6 +5245,8 @@ export function UnifiedDriveView({
                 })}
               </tbody>
             </table>
+            )}
+            </div>
           )}
 
           {/* Obliczone foldery section at bottom of Oznaczone gwiazdką */}

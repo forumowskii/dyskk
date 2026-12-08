@@ -23,7 +23,8 @@ import {
   normalizeShareCode,
 } from '../firebase';
 import {
-  buildPublicSharedZipBlob,
+  fetchPublicSharedFileBlob,
+  fetchPublicSharedZipBlob,
   loadPublicMediaBlob,
 } from '../utils/publicShareMedia';
 import type { PublicSharedCollection, SharedCollectionItem } from '../types/drive';
@@ -41,7 +42,7 @@ import {
   isVideoFile,
 } from '../utils/formatters';
 import { convertHeicBlobToJpeg, isRawHeicBlob } from '../utils/heicDecoder';
-import { saveBlobOnDevice, triggerSyncUrlDownload } from '../utils/mobileDownload';
+import { saveBlobOnDevice } from '../utils/mobileDownload';
 import { GoogleDriveAudioPlayer } from './GoogleDriveAudioPlayer';
 import {
   MultiFileDownloadModal,
@@ -247,6 +248,7 @@ function PublicItemCard({
   code,
   item,
   selected,
+  downloading,
   onToggleSelect,
   onOpen,
   onDownloadZipFolder,
@@ -256,6 +258,7 @@ function PublicItemCard({
   code: string;
   item: SharedCollectionItem;
   selected: boolean;
+  downloading?: boolean;
   onToggleSelect: () => void;
   onOpen: () => void;
   onDownloadZipFolder: () => void;
@@ -444,31 +447,23 @@ function PublicItemCard({
             {item.size ? formatBytes(item.size) : 'Plik'}
           </p>
         </button>
-        {!browserOnly && normCode ? (
-          <a
-            href={`/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(
-              item.id
-            )}?download=1`}
-            download={item.name}
-            rel="noopener"
-            onClick={(e) => e.stopPropagation()}
-            title="Pobierz plik"
-            aria-label={`Pobierz ${item.name}`}
-            className="flex h-11 w-11 -mr-1.5 shrink-0 items-center justify-center rounded-full text-[#444746] hover:bg-[#E9EEF6] hover:text-[#0B57D0] sm:mr-0 sm:h-9 sm:w-9"
-          >
+        <button
+          type="button"
+          disabled={downloading}
+          onClick={(e) => {
+            e.stopPropagation();
+            onDownloadFile();
+          }}
+          title="Pobierz plik"
+          aria-label={`Pobierz ${item.name}`}
+          className="flex h-11 w-11 -mr-1.5 shrink-0 items-center justify-center rounded-full text-[#444746] hover:bg-[#E9EEF6] hover:text-[#0B57D0] disabled:opacity-60 sm:mr-0 sm:h-9 sm:w-9"
+        >
+          {downloading ? (
+            <Loader2 className="h-4 w-4 animate-spin text-[#0B57D0]" />
+          ) : (
             <Download className="h-4 w-4" />
-          </a>
-        ) : (
-          <button
-            type="button"
-            onClick={onDownloadFile}
-            title="Pobierz plik"
-            aria-label={`Pobierz ${item.name}`}
-            className="flex h-11 w-11 -mr-1.5 shrink-0 items-center justify-center rounded-full text-[#444746] hover:bg-[#E9EEF6] hover:text-[#0B57D0] sm:mr-0 sm:h-9 sm:w-9"
-          >
-            <Download className="h-4 w-4" />
-          </button>
-        )}
+          )}
+        </button>
       </div>
     </div>
   );
@@ -519,12 +514,6 @@ function PublicPreviewLightbox({
   const fileUrl = !browserOnly
     ? `/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(item.id)}`
     : null;
-  const directDownloadHref =
-    !browserOnly && normCode
-      ? `/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(
-          item.id
-        )}?download=1`
-      : null;
   const thumbFallbackUrl = isImg
     ? !browserOnly
       ? `/api/public/shared/${encodeURIComponent(normCode)}/thumb/${encodeURIComponent(item.id)}?size=2048`
@@ -624,26 +613,14 @@ function PublicPreviewLightbox({
               </button>
             </div>
           )}
-          {directDownloadHref ? (
-            <a
-              href={directDownloadHref}
-              download={item.name}
-              rel="noopener"
-              className="inline-flex h-11 items-center gap-2 rounded-full bg-[#0B57D0] px-3.5 text-xs font-medium text-white hover:bg-[#1B6EF3] sm:h-9 sm:px-4"
-            >
-              <Download className="h-4 w-4" />
-              <span className="hidden xs:inline sm:inline">Pobierz</span>
-            </a>
-          ) : (
-            <button
-              type="button"
-              onClick={onDownload}
-              className="inline-flex h-11 items-center gap-2 rounded-full bg-[#0B57D0] px-3.5 text-xs font-medium text-white hover:bg-[#1B6EF3] sm:h-9 sm:px-4"
-            >
-              <Download className="h-4 w-4" />
-              <span className="hidden xs:inline sm:inline">Pobierz</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onDownload}
+            className="inline-flex h-11 items-center gap-2 rounded-full bg-[#0B57D0] px-3.5 text-xs font-medium text-white hover:bg-[#1B6EF3] sm:h-9 sm:px-4"
+          >
+            <Download className="h-4 w-4" />
+            <span className="hidden xs:inline sm:inline">Pobierz</span>
+          </button>
         </div>
       </header>
 
@@ -816,6 +793,7 @@ export function PublicSharedView() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [previewItem, setPreviewItem] = useState<SharedCollectionItem | null>(null);
   const [zipBusy, setZipBusy] = useState<boolean>(false);
+  const [downloadingFileId, setDownloadingFileId] = useState<string | null>(null);
   const [zipError, setZipError] = useState<string | null>(null);
   const [nonZipBatch, setNonZipBatch] = useState<{
     title: string;
@@ -929,25 +907,14 @@ export function PublicSharedView() {
   };
 
   const triggerZipDownload = (opts?: { folderId?: string; ids?: string[]; label?: string }) => {
-    if (!collection || !unlockedCode) return;
+    if (!collection || !unlockedCode || zipBusy) return;
 
     const normCode = normalizeShareCode(unlockedCode);
     const zipBaseName = formatDualDriveZipName();
     const zipFileName = `${zipBaseName}.zip`;
     setZipError(null);
-
-    if (!isBrowserOnlyDriveMode()) {
-      const params = new URLSearchParams();
-      if (opts?.folderId) params.set('folderId', opts.folderId);
-      if (opts?.ids && opts.ids.length > 0) params.set('ids', opts.ids.join(','));
-      params.set('zipName', zipBaseName);
-      const qs = params.toString();
-      const url = `/api/public/shared/${encodeURIComponent(normCode)}/zip${qs ? `?${qs}` : ''}`;
-      triggerSyncUrlDownload(url, zipFileName);
-      return;
-    }
-
     setZipBusy(true);
+
     void (async () => {
       try {
         let rootItems: SharedCollectionItem[] = collection.items;
@@ -962,7 +929,11 @@ export function PublicSharedView() {
           }
           rootItems = picked;
         }
-        const blob = await buildPublicSharedZipBlob(normCode, rootItems);
+        const blob = await fetchPublicSharedZipBlob(normCode, rootItems, {
+          folderId: opts?.folderId,
+          ids: opts?.ids,
+          zipName: zipBaseName,
+        });
         saveBlobOnDevice(blob, zipFileName);
       } catch (err) {
         setZipError(err instanceof Error ? err.message : 'Błąd pobierania archiwum ZIP.');
@@ -975,36 +946,23 @@ export function PublicSharedView() {
   const triggerSingleFileDownload = (item: SharedCollectionItem) => {
     if (!unlockedCode) return;
     const normCode = normalizeShareCode(unlockedCode);
-    if (!isBrowserOnlyDriveMode()) {
-      triggerSyncUrlDownload(
-        `/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(
-          item.id
-        )}?download=1`,
-        item.name
-      );
-      return;
-    }
+    setZipError(null);
+    setDownloadingFileId(item.id);
 
-    const isExternal = item.storageOrigin === 'external' || item.id.startsWith('ext-');
     void (async () => {
-      const rtdbBlob = await loadPublicMediaBlob(normCode, item.id, {
-        preferThumb: false,
-        mimeType: getEffectiveMimeType(item.mimeType, item.shortcutDetails),
-      }).catch(() => null);
-
-      if (rtdbBlob) {
-        saveBlobOnDevice(rtdbBlob, item.name);
-        return;
-      }
-
-      if (!isExternal) {
-        window.location.assign(
-          `https://drive.google.com/uc?export=download&id=${encodeURIComponent(
-            item.shortcutDetails?.targetId || item.id
-          )}`
+      try {
+        const blob = await fetchPublicSharedFileBlob(normCode, item);
+        if (!blob) {
+          setZipError(`Nie udało się pobrać pliku „${item.name}”.`);
+          return;
+        }
+        saveBlobOnDevice(blob, item.name);
+      } catch (err) {
+        setZipError(
+          err instanceof Error ? err.message : `Nie udało się pobrać pliku „${item.name}”.`
         );
-      } else {
-        setZipError(`Nie udało się pobrać pliku „${item.name}” z pamięci udostępnionego folderu.`);
+      } finally {
+        setDownloadingFileId((prev) => (prev === item.id ? null : prev));
       }
     })();
   };
@@ -1033,7 +991,6 @@ export function PublicSharedView() {
       triggerSingleFileDownload(leafFiles[0]);
       return;
     }
-    const browserOnly = isBrowserOnlyDriveMode();
     const targets: NonZipDownloadTarget[] = leafFiles.map((file) => {
       const mimeType = getEffectiveMimeType(file.mimeType, file.shortcutDetails);
       return {
@@ -1041,16 +998,7 @@ export function PublicSharedView() {
         name: file.name,
         size: file.size,
         mimeType,
-        directUrl: !browserOnly
-          ? `/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(
-              file.id
-            )}?download=1`
-          : null,
-        loadBlob: () =>
-          loadPublicMediaBlob(normCode, file.id, {
-            preferThumb: false,
-            mimeType,
-          }),
+        loadBlob: () => fetchPublicSharedFileBlob(normCode, file),
       };
     });
     const activeCrumb =
@@ -1397,6 +1345,7 @@ export function PublicSharedView() {
                   code={unlockedCode}
                   item={item}
                   selected={selectedIds.has(item.id)}
+                  downloading={downloadingFileId === item.id}
                   onToggleSelect={() => {
                     setSelectedIds((prev) => {
                       const next = new Set(prev);

@@ -36,8 +36,8 @@ import {
   isVideoFile,
 } from '../utils/formatters';
 import { convertHeicBlobToJpeg, isRawHeicBlob, prewarmHeicDecoder } from '../utils/heicDecoder';
-import { saveBlobOnDevice, triggerSyncUrlDownload } from '../utils/mobileDownload';
-import { loadPublicMediaBlob } from '../utils/publicShareMedia';
+import { saveBlobOnDevice } from '../utils/mobileDownload';
+import { fetchPublicSharedFileBlob, loadPublicMediaBlob } from '../utils/publicShareMedia';
 import { GoogleDriveAudioPlayer } from './GoogleDriveAudioPlayer';
 
 const AUTO_LOAD_ORIGINAL_MAX_BYTES = 15 * 1024 * 1024; // 15 MB
@@ -262,11 +262,7 @@ export function PreviewModal({
             ? `/api/drive/preview/${encodedId}`
             : null;
 
-  const hasDirectCollectionDownload = Boolean(file.sharedCollectionCode && extCodeNorm && !browserOnly);
-  const downloadUrl =
-    file.sharedCollectionCode && extCodeNorm
-      ? `/api/public/shared/${encodeURIComponent(extCodeNorm)}/file/${encodedId}?download=1`
-      : `/api/drive/preview/${encodedId}?download=1`;
+  const downloadUrl = `/api/drive/preview/${encodedId}?download=1`;
 
   const fullMedia = useAuthorizedMediaUrl(fullPreviewUrl, {
     delayMs: isImg && !forceLoadOriginal && !fastThumbUnavailable && zoom <= 1 ? 180 : 0,
@@ -368,25 +364,16 @@ export function PreviewModal({
   const handleTriggerDownload = useCallback(() => {
     if (downloading) return;
     setDownloadError(null);
-
-    if (file.sharedCollectionCode && extCodeNorm && !browserOnly) {
-      triggerSyncUrlDownload(downloadUrl, file.name);
-      return;
-    }
-
     setDownloading(true);
     void (async () => {
       try {
-        if (isExternalShared && extCodeNorm) {
-          const blob = await loadPublicMediaBlob(extCodeNorm, file.id, {
-            preferThumb: false,
-            mimeType: effectiveMime,
-          });
+        if (file.sharedCollectionCode && extCodeNorm) {
+          const blob = await fetchPublicSharedFileBlob(extCodeNorm, file);
           if (blob) {
             saveBlobOnDevice(blob, file.name);
             return;
           }
-          throw new Error('Brak pliku w pamięci.');
+          throw new Error('Nie udało się pobrać pliku.');
         }
         await downloadAuthorizedFile(downloadUrl, file.name);
       } catch (err) {
@@ -397,17 +384,7 @@ export function PreviewModal({
         setDownloading(false);
       }
     })();
-  }, [
-    downloading,
-    file.sharedCollectionCode,
-    isExternalShared,
-    extCodeNorm,
-    file.id,
-    file.name,
-    effectiveMime,
-    browserOnly,
-    downloadUrl,
-  ]);
+  }, [downloading, file, extCodeNorm, downloadUrl]);
 
   // Global mouse move / up listeners for smooth dragging
   useEffect(() => {
@@ -625,31 +602,18 @@ export function PreviewModal({
                   </button>
                   {openMenu === 'file' && (
                     <div className="absolute left-0 top-full z-40 mt-1 w-48 rounded-lg border border-slate-700 bg-[#1E1F22] py-1.5 text-xs text-slate-200 shadow-2xl">
-                      {hasDirectCollectionDownload ? (
-                        <a
-                          href={downloadUrl}
-                          download={file.name}
-                          rel="noopener"
-                          onClick={() => setOpenMenu(null)}
-                          className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10"
-                        >
-                          <Download className="h-3.5 w-3.5 text-slate-400" />
-                          Pobierz
-                        </a>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={downloading}
-                          onClick={() => {
-                            setOpenMenu(null);
-                            handleTriggerDownload();
-                          }}
-                          className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10 disabled:opacity-50"
-                        >
-                          <Download className="h-3.5 w-3.5 text-slate-400" />
-                          {downloading ? 'Pobieranie...' : 'Pobierz'}
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        disabled={downloading}
+                        onClick={() => {
+                          setOpenMenu(null);
+                          handleTriggerDownload();
+                        }}
+                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10 disabled:opacity-50"
+                      >
+                        <Download className="h-3.5 w-3.5 text-slate-400" />
+                        {downloading ? 'Pobieranie...' : 'Pobierz'}
+                      </button>
                       {(isImg || isDocPdf) && (
                         <button
                           type="button"
@@ -770,33 +734,20 @@ export function PreviewModal({
               </button>
             )}
 
-            {hasDirectCollectionDownload ? (
-              <a
-                href={downloadUrl}
-                download={file.name}
-                rel="noopener"
-                title="Pobierz"
-                aria-label="Pobierz"
-                className="flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition-colors hover:bg-white/10 hover:text-white"
-              >
+            <button
+              type="button"
+              disabled={downloading}
+              onClick={handleTriggerDownload}
+              title="Pobierz"
+              aria-label="Pobierz"
+              className="flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-50"
+            >
+              {downloading ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
                 <Download className="h-4 w-4" />
-              </a>
-            ) : (
-              <button
-                type="button"
-                disabled={downloading}
-                onClick={handleTriggerDownload}
-                title="Pobierz"
-                aria-label="Pobierz"
-                className="flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-50"
-              >
-                {downloading ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Download className="h-4 w-4" />
-                )}
-              </button>
-            )}
+              )}
+            </button>
 
             {(isImg || isDocPdf) && (
               <button

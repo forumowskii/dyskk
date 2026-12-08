@@ -5,6 +5,7 @@ import {
   fetchPublicSharedMediaItemFromRtdb,
   getDriveOAuthTokenForAccount,
   getPublicSharedMediaKeys,
+  isBrowserOnlyDriveMode,
   normalizeShareCode,
   savePublicSharedMediaChunkToRtdb,
   savePublicSharedMediaToRtdb,
@@ -591,4 +592,82 @@ export async function buildPublicSharedZipBlob(
 
   const zipped = zipSync(archiveFiles, { level: 0 });
   return new Blob([zipped.buffer as ArrayBuffer], { type: 'application/zip' });
+}
+
+export async function fetchPublicSharedFileBlob(
+  rawCode: string,
+  item: {
+    id: string;
+    mimeType?: string;
+    shortcutDetails?: { targetId?: string; targetMimeType?: string };
+    storageOrigin?: string;
+  }
+): Promise<Blob | null> {
+  const norm = normalizeShareCode(rawCode);
+  const effMime =
+    item.mimeType === 'application/vnd.google-apps.shortcut' &&
+    item.shortcutDetails?.targetMimeType
+      ? item.shortcutDetails.targetMimeType
+      : item.mimeType;
+
+  const rtdbBlob = await loadPublicMediaBlob(norm, item.id, {
+    preferThumb: false,
+    mimeType: effMime,
+  }).catch(() => null);
+  if (rtdbBlob) return rtdbBlob;
+
+  if (!isBrowserOnlyDriveMode()) {
+    try {
+      const res = await fetch(
+        `/api/public/shared/${encodeURIComponent(norm)}/file/${encodeURIComponent(
+          item.id
+        )}?download=1`,
+        {
+          credentials: 'same-origin',
+          headers: { 'X-Requested-With': 'DualDrive' },
+        }
+      );
+      const cType = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.ok && !cType.includes('text/html')) {
+        return await res.blob();
+      }
+    } catch {
+      // Ignore network/CORS errors without navigating
+    }
+  }
+
+  return null;
+}
+
+export async function fetchPublicSharedZipBlob(
+  rawCode: string,
+  rootItems: SharedCollectionItem[],
+  opts?: { folderId?: string; ids?: string[]; zipName?: string }
+): Promise<Blob> {
+  const norm = normalizeShareCode(rawCode);
+
+  if (!isBrowserOnlyDriveMode()) {
+    try {
+      const params = new URLSearchParams();
+      if (opts?.folderId) params.set('folderId', opts.folderId);
+      if (opts?.ids && opts.ids.length > 0) params.set('ids', opts.ids.join(','));
+      if (opts?.zipName) params.set('zipName', opts.zipName);
+      const qs = params.toString();
+      const res = await fetch(
+        `/api/public/shared/${encodeURIComponent(norm)}/zip${qs ? `?${qs}` : ''}`,
+        {
+          credentials: 'same-origin',
+          headers: { 'X-Requested-With': 'DualDrive' },
+        }
+      );
+      const cType = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.ok && !cType.includes('text/html')) {
+        return await res.blob();
+      }
+    } catch {
+      // Fall back to client-side ZIP assembly from RTDB/public cache
+    }
+  }
+
+  return buildPublicSharedZipBlob(norm, rootItems);
 }

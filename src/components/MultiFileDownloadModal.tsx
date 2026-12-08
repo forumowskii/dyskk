@@ -14,7 +14,6 @@ import {
   canShareFilesBatch,
   isMobileDeviceBrowser,
   saveBlobOnDevice,
-  triggerSyncUrlDownload,
   type ReadyDownloadDetail,
 } from '../utils/mobileDownload';
 
@@ -28,7 +27,7 @@ export function ReadyDownloadBanner() {
       setItems((prev) => [detail, ...prev.filter((p) => p.url !== detail.url)].slice(0, 3));
       window.setTimeout(() => {
         setItems((prev) => prev.filter((p) => p.id !== detail.id));
-      }, 25000);
+      }, 60000);
     };
     window.addEventListener(READY_DOWNLOAD_EVENT, handler);
     return () => window.removeEventListener(READY_DOWNLOAD_EVENT, handler);
@@ -38,39 +37,62 @@ export function ReadyDownloadBanner() {
 
   return (
     <div className="pointer-events-none fixed inset-x-0 bottom-[max(1rem,env(safe-area-inset-bottom))] z-[80] flex flex-col items-center gap-2 px-4">
-      {items.map((item) => (
-        <div
-          key={item.id}
-          className="pointer-events-auto flex w-full max-w-md items-center justify-between gap-2 rounded-2xl border border-[#C2E7FF] bg-white/95 px-3.5 py-2.5 shadow-xl backdrop-blur-md"
-        >
-          <div className="min-w-0 flex-1">
-            <p className="text-[11px] font-medium text-[#5F6368]">Gotowe do pobrania</p>
-            <p className="truncate text-xs font-semibold text-[#1F1F1F]">{item.filename}</p>
+      {items.map((item) => {
+        const shareReady = Boolean(item.file && canShareFilesBatch([item.file]));
+        return (
+          <div
+            key={item.id}
+            className="pointer-events-auto flex w-full max-w-md flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#C2E7FF] bg-white/95 px-3.5 py-2.5 shadow-xl backdrop-blur-md"
+          >
+            <div className="min-w-0 flex-1">
+              <p className="text-[11px] font-medium text-[#5F6368]">Gotowe do zapisania</p>
+              <p className="truncate text-xs font-semibold text-[#1F1F1F]">{item.filename}</p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {shareReady && item.file && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!item.file) return;
+                    void navigator
+                      .share({ files: [item.file] })
+                      .then(() => {
+                        setItems((prev) => prev.filter((p) => p.id !== item.id));
+                      })
+                      .catch(() => {});
+                  }}
+                  title="Zapisz w Zdjęciach lub Plikach"
+                  className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
+                >
+                  <Share2 className="h-3.5 w-3.5 text-[#0B57D0]" />
+                  <span>Zdjęcia</span>
+                </button>
+              )}
+              <a
+                href={item.url}
+                download={item.filename}
+                onClick={() => {
+                  window.setTimeout(() => {
+                    setItems((prev) => prev.filter((p) => p.id !== item.id));
+                  }, 1500);
+                }}
+                className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full bg-[#0B57D0] px-3.5 text-xs font-medium text-white hover:bg-[#0842A0]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Zapisz</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => setItems((prev) => prev.filter((p) => p.id !== item.id))}
+                aria-label="Zamknij"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#5F6368] hover:bg-[#F0F4F9]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
           </div>
-          <a
-            href={item.url}
-            download={item.filename}
-            rel="noopener"
-            onClick={() => {
-              window.setTimeout(() => {
-                setItems((prev) => prev.filter((p) => p.id !== item.id));
-              }, 1200);
-            }}
-            className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full bg-[#0B57D0] px-3.5 text-xs font-medium text-white hover:bg-[#0842A0]"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>Zapisz</span>
-          </a>
-          <button
-            type="button"
-            onClick={() => setItems((prev) => prev.filter((p) => p.id !== item.id))}
-            aria-label="Zamknij"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#5F6368] hover:bg-[#F0F4F9]"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
@@ -80,10 +102,8 @@ export interface NonZipDownloadTarget {
   name: string;
   size?: string;
   mimeType?: string;
-  /** Direct HTTP download URL (?download=1) when server proxy is active */
-  directUrl?: string | null;
-  /** Async blob loader (used for RTDB chunks / static mode / Share Sheet batch) */
-  loadBlob?: () => Promise<Blob | null>;
+  /** Safe blob loader (fetches via authorizedFetch / RTDB / same-origin fetch without navigation) */
+  loadBlob: () => Promise<Blob | null>;
 }
 
 interface MultiFileDownloadModalProps {
@@ -139,7 +159,6 @@ export function MultiFileDownloadModal({
       markDownloaded(item.id);
       return;
     }
-    if (!item.loadBlob) return;
     setLoadingId(item.id);
     setErrorMsg(null);
     try {
@@ -165,22 +184,17 @@ export function MultiFileDownloadModal({
     try {
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i];
-        if (item.directUrl) {
-          triggerSyncUrlDownload(item.directUrl, item.name);
+        setLoadingId(item.id);
+        const blob = await item.loadBlob().catch(() => null);
+        if (blob) {
+          const blobUrl = saveBlobOnDevice(blob, item.name);
+          blobUrlsRef.current.push(blobUrl);
+          setPreparedBlobUrls((prev) => ({ ...prev, [item.id]: blobUrl }));
           markDownloaded(item.id);
-        } else if (item.loadBlob) {
-          setLoadingId(item.id);
-          const blob = await item.loadBlob().catch(() => null);
-          if (blob) {
-            const blobUrl = saveBlobOnDevice(blob, item.name);
-            blobUrlsRef.current.push(blobUrl);
-            setPreparedBlobUrls((prev) => ({ ...prev, [item.id]: blobUrl }));
-            markDownloaded(item.id);
-          }
-          setLoadingId(null);
         }
+        setLoadingId(null);
         if (i < items.length - 1) {
-          await new Promise((r) => window.setTimeout(r, 420));
+          await new Promise((r) => window.setTimeout(r, 380));
         }
       }
     } finally {
@@ -202,20 +216,7 @@ export function MultiFileDownloadModal({
       const collected: File[] = [];
       for (let i = 0; i < subset.length; i += 1) {
         const item = subset[i];
-        let blob: Blob | null = null;
-        if (item.directUrl) {
-          try {
-            const res = await fetch(item.directUrl);
-            if (res.ok) {
-              blob = await res.blob();
-            }
-          } catch {
-            // Fall back to loadBlob
-          }
-        }
-        if (!blob && item.loadBlob) {
-          blob = await item.loadBlob().catch(() => null);
-        }
+        const blob = await item.loadBlob().catch(() => null);
         if (blob) {
           const mime = blob.type || item.mimeType || 'application/octet-stream';
           collected.push(new File([blob], item.name, { type: mime }));
@@ -283,15 +284,14 @@ export function MultiFileDownloadModal({
         </div>
 
         <div className="space-y-3 overflow-y-auto p-4 sm:p-5">
-          {/* Primary action bar */}
           <div className="rounded-xl border border-[#C2E7FF] bg-[#EDF2FA] p-3">
             {isMobile ? (
               <div className="space-y-2">
                 <p className="flex items-start gap-2 text-xs leading-relaxed text-[#001D35]">
                   <Smartphone className="mt-0.5 h-4 w-4 shrink-0 text-[#0B57D0]" />
                   <span>
-                    Przeglądarki w telefonie blokują automatyczne pobieranie wielu plików naraz. Stuknij{' '}
-                    <strong>Pobierz</strong> przy plikach poniżej lub zapisz je razem przez okno udostępniania telefonu.
+                    Stuknij <strong>Pobierz</strong> przy plikach poniżej lub zapisz je razem przez
+                    okno udostępniania telefonu.
                   </span>
                 </p>
 
@@ -304,9 +304,7 @@ export function MultiFileDownloadModal({
                         className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-full bg-[#188038] px-4 text-xs font-medium text-white hover:bg-[#137333]"
                       >
                         <Share2 className="h-4 w-4" />
-                        <span>
-                          Zapisz teraz na telefonie ({readyShareFiles.length})
-                        </span>
+                        <span>Zapisz teraz na telefonie ({readyShareFiles.length})</span>
                       </button>
                     ) : (
                       <button
@@ -319,7 +317,8 @@ export function MultiFileDownloadModal({
                           <>
                             <Loader2 className="h-4 w-4 animate-spin" />
                             <span>
-                              Przygotowywanie {shareProgress ? `${shareProgress.done}/${shareProgress.total}` : '...'}
+                              Przygotowywanie{' '}
+                              {shareProgress ? `${shareProgress.done}/${shareProgress.total}` : '...'}
                             </span>
                           </>
                         ) : (
@@ -361,12 +360,11 @@ export function MultiFileDownloadModal({
             </div>
           )}
 
-          {/* File list with synchronous 1-tap <a href download> links */}
           <div className="max-h-72 divide-y divide-[#E1E3E1] overflow-y-auto rounded-xl border border-[#E1E3E1] bg-white">
             {items.map((item) => {
               const isDone = downloadedIds.has(item.id);
               const isBusy = loadingId === item.id;
-              const preparedHref = preparedBlobUrls[item.id] || item.directUrl || null;
+              const preparedBlobUrl = preparedBlobUrls[item.id] || null;
 
               return (
                 <div
@@ -394,20 +392,15 @@ export function MultiFileDownloadModal({
                     </div>
                   </div>
 
-                  {preparedHref ? (
+                  {preparedBlobUrl ? (
                     <a
-                      href={preparedHref}
+                      href={preparedBlobUrl}
                       download={item.name}
-                      rel="noopener"
                       onClick={() => markDownloaded(item.id)}
-                      className={`inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium transition-colors sm:h-9 ${
-                        isDone
-                          ? 'border border-[#C4EED0] bg-[#E6F4EA] text-[#137333]'
-                          : 'bg-[#0B57D0] text-white hover:bg-[#0842A0]'
-                      }`}
+                      className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full border border-[#C4EED0] bg-[#E6F4EA] px-3.5 text-xs font-medium text-[#137333] transition-colors sm:h-9"
                     >
                       <Download className="h-3.5 w-3.5" />
-                      <span>{isDone ? 'Ponów' : 'Pobierz'}</span>
+                      <span>Zapisz</span>
                     </a>
                   ) : (
                     <button

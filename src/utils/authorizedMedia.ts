@@ -1,19 +1,12 @@
 import { useEffect, useState } from 'react';
-import {
-  authorizedFetch,
-  getDefaultDriveOAuthToken,
-  isBrowserOnlyDriveMode,
-} from '../firebase';
+import { authorizedFetch } from '../firebase';
 import { isHeicFile } from './formatters';
 import {
   convertHeicBlobToJpeg,
   isRawHeicBlob,
   prewarmHeicDecoder,
 } from './heicDecoder';
-import {
-  saveBlobOnDevice,
-  triggerServerUrlDownloadAfterAsync,
-} from './mobileDownload';
+import { saveBlobOnDevice } from './mobileDownload';
 
 const MAX_MEDIA_CACHE = 2500;
 const MAX_CONCURRENT_THUMB_FETCHES = 6;
@@ -352,29 +345,6 @@ export function useAuthorizedMediaUrl(
 }
 
 export async function downloadAuthorizedFile(url: string, filename: string): Promise<void> {
-  if (!isBrowserOnlyDriveMode()) {
-    const previewMatch = url.match(/\/api\/drive\/preview\/([^/?]+)/);
-    const fileId = previewMatch?.[1] ? decodeURIComponent(previewMatch[1]) : '';
-    if (fileId) {
-      const ticketRes = await authorizedFetch('/api/drive/download-ticket', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          kind: 'file',
-          fileId,
-          oauthToken: getDefaultDriveOAuthToken()?.accessToken,
-        }),
-      });
-      if (ticketRes.ok) {
-        const data = (await ticketRes.json()) as { ticketUrl?: string };
-        if (data.ticketUrl) {
-          triggerServerUrlDownloadAfterAsync(data.ticketUrl, filename);
-          return;
-        }
-      }
-    }
-  }
-
   const res = await authorizedFetch(url);
   if (!res.ok) {
     throw new Error(`Nie udało się pobrać pliku (${res.status}).`);
@@ -398,35 +368,6 @@ export async function downloadItemsAsZip(params: {
   const safeZipName = params.zipName.toLowerCase().endsWith('.zip')
     ? params.zipName
     : `${params.zipName}.zip`;
-
-  if (!isBrowserOnlyDriveMode()) {
-    const ticketRes = await authorizedFetch('/api/drive/download-ticket', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        kind: 'zip',
-        items: params.items,
-        zipName: safeZipName,
-        tokensByAccountId: params.tokensByAccountId || {},
-      }),
-    });
-    if (ticketRes.ok) {
-      const data = (await ticketRes.json()) as { ticketUrl?: string };
-      if (data.ticketUrl) {
-        triggerServerUrlDownloadAfterAsync(data.ticketUrl, safeZipName);
-        return;
-      }
-    } else {
-      let errMessage = `Nie udało się utworzyć archiwum ZIP (${ticketRes.status}).`;
-      try {
-        const errData = (await ticketRes.json()) as { error?: string };
-        if (errData?.error) errMessage = errData.error;
-      } catch {
-        // Ignore parse error
-      }
-      throw new Error(errMessage);
-    }
-  }
 
   const res = await authorizedFetch('/api/drive/download-zip', {
     method: 'POST',

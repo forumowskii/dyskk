@@ -728,6 +728,17 @@ export async function handleBrowserDriveApi(
 
         const extra = Array.isArray(acc.additionalFolderIds) ? acc.additionalFolderIds : [];
         const uniqueFolderIds = Array.from(new Set([acc.folderId, ...extra].filter(Boolean)));
+        const defaultTok = ctx.getDefaultToken();
+        const accEmailNorm = (acc.email || '').trim().toLowerCase();
+        const headerMatchesAcc = Boolean(
+          explicitToken &&
+            defaultTok &&
+            defaultTok.accessToken === explicitToken &&
+            (!accEmailNorm ||
+              !defaultTok.email ||
+              defaultTok.email.trim().toLowerCase() === accEmailNorm)
+        );
+        const accHasOwnToken = Boolean(explicitForAcc || headerMatchesAcc);
         for (const fId of uniqueFolderIds) {
           const perFolderTokens = getCandidateTokens(ctx, explicitToken, fId, acc.id, acc.email);
           folderAccountTokenCache.set(fId, {
@@ -738,7 +749,7 @@ export async function handleBrowserDriveApi(
             acc,
             fId,
             tokens: perFolderTokens.length > 0 ? perFolderTokens : candidateTokens,
-            hasExplicitToken: Boolean(explicitForAcc || explicitToken),
+            hasExplicitToken: accHasOwnToken,
           });
         }
       }

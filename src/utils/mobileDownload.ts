@@ -4,6 +4,7 @@ export interface ReadyDownloadDetail {
   id: string;
   url: string;
   filename: string;
+  file?: File;
 }
 
 export function isIOSBrowser(): boolean {
@@ -24,25 +25,25 @@ export function isMobileDeviceBrowser(): boolean {
   return isIOSBrowser() || isAndroidBrowser();
 }
 
-export function notifyReadyDownload(url: string, filename: string): void {
+export function notifyReadyDownload(url: string, filename: string, file?: File): void {
   if (typeof window === 'undefined') return;
   const detail: ReadyDownloadDetail = {
     id: `dl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     url,
     filename,
+    file,
   };
   window.dispatchEvent(new CustomEvent<ReadyDownloadDetail>(READY_DOWNLOAD_EVENT, { detail }));
 }
 
 /**
- * Triggers a native browser download synchronously inside a user tap/click handler.
- * Preserves iOS Safari & Android Chrome transient user activation and avoids RAM buffering.
+ * Triggers a download on a local blob: URL (never navigates to /api or external auth URLs).
  */
-export function triggerSyncUrlDownload(url: string, filename?: string): void {
-  if (typeof document === 'undefined' || !url) return;
+export function triggerSyncUrlDownload(blobOrSafeUrl: string, filename?: string): void {
+  if (typeof document === 'undefined' || !blobOrSafeUrl) return;
   const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.setAttribute('download', filename || '');
+  anchor.href = blobOrSafeUrl;
+  anchor.setAttribute('download', filename || 'plik');
   anchor.rel = 'noopener';
   anchor.style.display = 'none';
   document.body.appendChild(anchor);
@@ -50,41 +51,6 @@ export function triggerSyncUrlDownload(url: string, filename?: string): void {
   window.setTimeout(() => {
     anchor.remove();
   }, 4000);
-}
-
-/**
- * Triggers a server URL download (with Content-Disposition: attachment) after an async step.
- * Uses location.assign on mobile so iOS Safari/Chrome and Android Chrome invoke native Download UI,
- * and also emits a clickable fallback prompt on mobile in case strict WebView blocks auto-start.
- */
-export function triggerServerUrlDownloadAfterAsync(url: string, filename: string): void {
-  if (typeof window === 'undefined' || !url) return;
-  if (isMobileDeviceBrowser()) {
-    notifyReadyDownload(url, filename);
-    try {
-      window.location.assign(url);
-    } catch {
-      triggerSyncUrlDownload(url, filename);
-    }
-    return;
-  }
-  triggerSyncUrlDownload(url, filename);
-}
-
-/**
- * Saves an in-memory Blob on the user's device and keeps the ObjectURL alive long enough
- * for Android DownloadManager and iOS fallback taps.
- */
-export function saveBlobOnDevice(blob: Blob, filename: string): string {
-  const blobUrl = URL.createObjectURL(blob);
-  triggerSyncUrlDownload(blobUrl, filename);
-  if (isMobileDeviceBrowser()) {
-    notifyReadyDownload(blobUrl, filename);
-  }
-  window.setTimeout(() => {
-    URL.revokeObjectURL(blobUrl);
-  }, 180_000);
-  return blobUrl;
 }
 
 export function canShareFilesBatch(files: File[]): boolean {
@@ -96,4 +62,31 @@ export function canShareFilesBatch(files: File[]): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Saves an in-memory Blob on the user's device using a local blob: URL.
+ * On mobile (iPhone / Android), also surfaces a 1-tap bottom banner with synchronous
+ * <a href="blob:..." download> and native Share Sheet (Photos / Files) so the browser
+ * never drops user activation and never triggers any external login redirect.
+ */
+export function saveBlobOnDevice(blob: Blob, filename: string): string {
+  const blobUrl = URL.createObjectURL(blob);
+  const safeName = filename || 'plik';
+  const shareFile =
+    typeof File === 'function'
+      ? new File([blob], safeName, { type: blob.type || 'application/octet-stream' })
+      : undefined;
+
+  triggerSyncUrlDownload(blobUrl, safeName);
+
+  if (isMobileDeviceBrowser()) {
+    notifyReadyDownload(blobUrl, safeName, shareFile);
+  }
+
+  window.setTimeout(() => {
+    URL.revokeObjectURL(blobUrl);
+  }, 300_000);
+
+  return blobUrl;
 }

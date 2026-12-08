@@ -57,6 +57,7 @@ import {
   connectDriveAccountOAuth,
   fetchMySharedCollectionsFromServer,
   formatShareCode,
+  getAllConnectedDriveOAuthTokens,
   getCachedAuthUser,
   getCurrentIdToken,
   getDefaultDriveOAuthToken,
@@ -99,10 +100,10 @@ import {
 } from './firebase';
 import { downloadItemsAsZip } from './utils/authorizedMedia';
 import { uploadFileDirectlyToGoogleDrive } from './utils/driveBrowserApi';
-import { saveBlobOnDevice, triggerSyncUrlDownload } from './utils/mobileDownload';
+import { saveBlobOnDevice } from './utils/mobileDownload';
 import {
-  buildPublicSharedZipBlob,
   evictPublicMediaCache,
+  fetchPublicSharedZipBlob,
   MAX_EXTERNAL_SHARED_FILE_BYTES,
   saveExternalFileToPublicRtdb,
   syncSharedCollectionPublicMedia,
@@ -940,9 +941,10 @@ function AuthenticatedApp() {
             }
             if (!res.ok) {
               const isBrowserAuthMissing =
-                statusRef.current?.mode === 'browser-oauth' &&
                 !targetAccInfo.explicitToken &&
-                (res.status === 403 || res.status === 404);
+                (res.status === 403 ||
+                  (statusRef.current?.mode === 'browser-oauth' && res.status === 404) ||
+                  !targetAccInfo.token);
               const isOAuth =
                 data.code === 'DRIVE_OAUTH_REQUIRED' ||
                 res.status === 401 ||
@@ -1117,25 +1119,32 @@ function AuthenticatedApp() {
         }>(res, 'Nie udało się połączyć plików z kont.');
         if (reqSeq !== unifiedFetchSeqRef.current) return;
 
+        let hasAnyOAuthAccountError = false;
         if (data.accountErrors && typeof data.accountErrors === 'object') {
           const mappedErrors: Record<string, { needsOAuth?: boolean; error?: string }> = {};
           for (const [accId, info] of Object.entries(data.accountErrors)) {
             if (!info) continue;
-            const isOAuth = info.code === 'DRIVE_OAUTH_REQUIRED' || info.status === 401;
+            const accInfo = resolveAccountInfo(accId);
+            const isOAuth =
+              info.code === 'DRIVE_OAUTH_REQUIRED' ||
+              info.status === 401 ||
+              (!accInfo.explicitToken && (info.status === 403 || info.status === 404));
+            if (isOAuth) {
+              hasAnyOAuthAccountError = true;
+            }
             mappedErrors[accId] = {
               ...(isOAuth ? { needsOAuth: true } : {}),
               ...(info.error ? { error: info.error } : {}),
             };
             if (info.status === 401) {
-              const badExplicit = resolveAccountInfo(accId).explicitToken;
-              if (badExplicit) invalidateDriveOAuthToken(badExplicit);
+              if (accInfo.explicitToken) invalidateDriveOAuthToken(accInfo.explicitToken);
             }
           }
           setUnifiedAccountErrors(mappedErrors);
         }
 
         if (!res.ok) {
-          if (data.code === 'DRIVE_OAUTH_REQUIRED' || res.status === 401) {
+          if (data.code === 'DRIVE_OAUTH_REQUIRED' || res.status === 401 || hasAnyOAuthAccountError) {
             const defTok = getDefaultDriveOAuthToken()?.accessToken;
             if (defTok && res.status === 401 && data.accountErrors && Object.keys(data.accountErrors).length > 0) {
               const any401 = Object.values(data.accountErrors).some((e) => e.status === 401);
@@ -1210,6 +1219,13 @@ function AuthenticatedApp() {
             }
           }
           rootFilesOut.push(item);
+        }
+        const noConnectedTokens =
+          Boolean(statusRef.current?.oauthRequired) ||
+          (statusRef.current?.mode === 'browser-oauth' &&
+            getAllConnectedDriveOAuthTokens().length === 0);
+        if (rootFilesOut.length === 0 && (hasAnyOAuthAccountError || noConnectedTokens)) {
+          setUnifiedNeedsOAuth(true);
         }
         setUnifiedFiles(rootFilesOut);
       }
@@ -1731,6 +1747,11 @@ function AuthenticatedApp() {
     }
     return count;
   }, [unifiedFiles, accounts]);
+
+  const hasAnyConnectedDriveToken = useMemo(() => {
+    void driveTokensVersion;
+    return getAllConnectedDriveOAuthTokens().length > 0;
+  }, [driveTokensVersion]);
 
   const sequentialAccountSteps = useMemo<SequentialAccountStep[]>(() => {
     void driveTokensVersion;
@@ -6422,39 +6443,6 @@ function AuthenticatedApp() {
 
     const cleanZipName = (zipName || formatDualDriveZipName()).trim();
 
-    if (isCollectionZip && zipCollection && !isBrowserOnlyDriveMode()) {
-      const pickedNodes = findCollectionItemsByIds(
-        zipCollection.items,
-        new Set(itemsToZip.map((it) => it.id))
-      );
-      const rootNodes: SharedCollectionItem[] =
-        pickedNodes.length > 0
-          ? pickedNodes
-          : itemsToZip.map((it) => ({
-              id: it.id,
-              name: it.name,
-              mimeType: it.mimeType,
-              size: it.size,
-              sourceAccountId: it.sourceAccountId,
-              shortcutDetails: it.shortcutDetails,
-              storageOrigin: it.storageOrigin,
-              addedAt: Date.now(),
-            }));
-      const idsParam = rootNodes.map((n) => n.id).join(',');
-      triggerSyncUrlDownload(
-        `/api/public/shared/${encodeURIComponent(
-          normalizeShareCode(zipCollection.code)
-        )}/zip?ids=${encodeURIComponent(idsParam)}&zipName=${encodeURIComponent(cleanZipName)}`,
-        `${cleanZipName}.zip`
-      );
-      addToast({
-        type: 'success',
-        title: 'Rozpoczęto pobieranie ZIP',
-        description: `${cleanZipName}.zip`,
-      });
-      return;
-    }
-
     const transferId = `zip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setTransfers((prev) => [
       ...prev,
@@ -6489,7 +6477,10 @@ function AuthenticatedApp() {
                 addedAt: Date.now(),
               }));
 
-        const zipBlob = await buildPublicSharedZipBlob(zipCollection.code, rootNodes);
+        const zipBlob = await fetchPublicSharedZipBlob(zipCollection.code, rootNodes, {
+          ids: rootNodes.map((n) => n.id),
+          zipName: cleanZipName,
+        });
         saveBlobOnDevice(zipBlob, `${cleanZipName}.zip`);
 
         setTransfers((prev) => prev.filter((t) => t.id !== transferId));
@@ -6752,7 +6743,13 @@ function AuthenticatedApp() {
         <UnifiedDriveView
           serviceConfigured={Boolean(status?.configured)}
           userEmail={authUser.email}
-          needsDriveOAuth={unifiedNeedsOAuth}
+          needsDriveOAuth={
+            unifiedNeedsOAuth ||
+            ((Boolean(status?.oauthRequired) ||
+              (status?.mode === 'browser-oauth' && !hasAnyConnectedDriveToken)) &&
+              !hasAnyConnectedDriveToken &&
+              accounts.some((a) => a.folderId.trim().length > 0))
+          }
           accountErrors={unifiedAccountErrors}
           onConnectDriveOAuth={(requestedAccountId) => {
             const activeCrumb = unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1];
@@ -6763,7 +6760,7 @@ function AuthenticatedApp() {
             const matchedAcc = accounts.find((a) => a.id === targetAccId) || null;
             const firstAcc = accounts.find((a) => a.folderId.trim().length > 0) || accounts[0];
             const effectiveAcc = matchedAcc || firstAcc;
-            const hintEmail = matchedAcc?.email || authUserEmail || firstAcc?.email || '';
+            const hintEmail = matchedAcc?.email || firstAcc?.email || authUserEmail || '';
             void connectDriveAccountOAuth(effectiveAcc?.id || undefined, hintEmail)
               .then((entry) => {
                 if (effectiveAcc?.id && !effectiveAcc.email.trim() && entry.email) {
