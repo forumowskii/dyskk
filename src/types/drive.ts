@@ -107,6 +107,8 @@ export interface DriveFile {
   sharedAt?: number;
   starredAt?: number;
   splitTargets?: SplitFolderMember[];
+  storageOrigin?: 'drive-copy' | 'external';
+  sharedCollectionCode?: string;
 }
 
 export interface SharedItemRecord {
@@ -197,6 +199,8 @@ export interface SharedCollectionItem {
   };
   addedAt: number;
   isolated?: boolean;
+  storageOrigin?: 'drive-copy' | 'external';
+  chunkCount?: number;
   children?: SharedCollectionItem[];
 }
 

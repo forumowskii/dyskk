@@ -234,6 +234,20 @@ export function isAudioFile(mimeType?: string, fileName?: string): boolean {
   return Boolean(inferAudioMimeType(fileName));
 }
 
+const VIDEO_EXTENSIONS = ['.mp4', '.m4v', '.mov', '.webm', '.mkv', '.avi', '.3gp'];
+
+export function isVideoFile(mimeType?: string, fileName?: string): boolean {
+  const lowerMime = (mimeType || '').toLowerCase().split(';')[0].trim();
+  if (lowerMime.startsWith('video/')) {
+    return true;
+  }
+  if (fileName) {
+    const lowerName = fileName.toLowerCase().trim();
+    return VIDEO_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+  }
+  return false;
+}
+
 export function isArchiveFile(mimeType?: string, fileName?: string): boolean {
   const lowerMime = (mimeType || '').toLowerCase().split(';')[0].trim();
   if (
@@ -268,7 +282,12 @@ export function isPreviewable(
   shortcutDetails?: ShortcutDetailsLike | null
 ): boolean {
   const eff = getEffectiveMimeType(mimeType, shortcutDetails);
-  return isPreviewableImage(eff, fileName) || isPreviewablePdf(eff) || isAudioFile(eff, fileName);
+  return (
+    isPreviewableImage(eff, fileName) ||
+    isPreviewablePdf(eff) ||
+    isAudioFile(eff, fileName) ||
+    isVideoFile(eff, fileName)
+  );
 }
 
 export function extractFolderIdFromInput(raw: string): string {

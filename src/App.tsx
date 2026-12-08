@@ -20,6 +20,7 @@ import { AppLogo } from './components/AppLogo';
 import { FaceIdLockScreen } from './components/FaceIdLockScreen';
 import { GlobalSearchPanel } from './components/GlobalSearchPanel';
 import { LoginScreen } from './components/LoginScreen';
+import { ReadyDownloadBanner } from './components/MultiFileDownloadModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PreviewModal } from './components/PreviewModal';
 import { PublicSharedView } from './components/PublicSharedView';
@@ -71,7 +72,7 @@ import {
   publishSharedCollectionToPublicRtdb,
   readJsonSafe,
   removeFolderFromRtdb,
-  removePublicSharedMediaItemFromRtdb,
+  removePublicSharedMediaTreeFromRtdb,
   removeSharedCollectionFromRtdb,
   removeSplitFolderGroupFromRtdb,
   removeStarredFromRtdb,
@@ -98,7 +99,14 @@ import {
 } from './firebase';
 import { downloadItemsAsZip } from './utils/authorizedMedia';
 import { uploadFileDirectlyToGoogleDrive } from './utils/driveBrowserApi';
-import { syncSharedCollectionPublicMedia } from './utils/publicShareMedia';
+import { saveBlobOnDevice, triggerSyncUrlDownload } from './utils/mobileDownload';
+import {
+  buildPublicSharedZipBlob,
+  evictPublicMediaCache,
+  MAX_EXTERNAL_SHARED_FILE_BYTES,
+  saveExternalFileToPublicRtdb,
+  syncSharedCollectionPublicMedia,
+} from './utils/publicShareMedia';
 import type { AuthUserSummary, UserAccessEvaluation } from './firebase';
 import type {
   AccountStorageInfo,
@@ -183,7 +191,12 @@ export default function App() {
   }, []);
 
   if (isPublicRoute) {
-    return <PublicSharedView />;
+    return (
+      <>
+        <PublicSharedView />
+        <OfflineIndicator />
+      </>
+    );
   }
   return <AuthenticatedApp />;
 }
@@ -2599,7 +2612,7 @@ function AuthenticatedApp() {
     uploadBatchDirectly(batch, targetFolderId, targetLabel, accountId, driveOAuthToken, {
       onUploadedRootItems: targetCollectionId
         ? (created) => {
-            void appendItemsToSharedCollection(targetCollectionId, created, { isolated: true });
+            void attachIsolatedDriveNodesToSharedCollection(targetCollectionId, created);
           }
         : undefined,
     });
@@ -2727,7 +2740,7 @@ function AuthenticatedApp() {
     uploadBatchDirectly(resolvedBatch, targetFolderId, targetLabel, accountId, driveOAuthToken, {
       onUploadedRootItems: targetCollectionId
         ? (created) => {
-            void appendItemsToSharedCollection(targetCollectionId, created, { isolated: true });
+            void attachIsolatedDriveNodesToSharedCollection(targetCollectionId, created);
           }
         : undefined,
     });
@@ -3319,7 +3332,8 @@ function AuthenticatedApp() {
   const ensureHiddenCollectionFolderOnAccount = async (
     accountId: string,
     collectionId: string,
-    driveOAuthToken: string
+    driveOAuthToken: string,
+    collectionOverride?: { name?: string; code?: string }
   ): Promise<string> => {
     const cacheKey = `${accountId}:${collectionId}`;
     const cached = hiddenCollectionStorageFolderCacheRef.current.get(cacheKey);
@@ -3367,16 +3381,18 @@ function AuthenticatedApp() {
     }
 
     const collection = sharedCollectionsRef.current.find((c) => c.id === collectionId);
-    const colLabelBase = (collection?.name || 'Udostepnienie').replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 64);
-    const colSubfolderName = collection?.code
-      ? `${colLabelBase} [${collection.code}]`
+    const colName = collectionOverride?.name || collection?.name || 'Udostepnienie';
+    const colCode = collectionOverride?.code || collection?.code || '';
+    const colLabelBase = colName.replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 64);
+    const colSubfolderName = colCode
+      ? `${colLabelBase} [${colCode}]`
       : `Folder-${collectionId.slice(0, 12)}`;
 
     const hiddenChildren = await listTargetFolderChildren(hiddenRootId, driveOAuthToken);
     const matchedSub = hiddenChildren.find(
       (c) =>
         isFolder(c.mimeType, c.shortcutDetails) &&
-        ((collection?.code && (c.name || '').includes(`[${collection.code}]`)) ||
+        ((colCode && (c.name || '').includes(`[${colCode}]`)) ||
           (c.name || '').trim().toLowerCase() === colSubfolderName.toLowerCase())
     );
     let colFolderId = matchedSub ? getEffectiveDriveId(matchedSub) : '';
@@ -3624,9 +3640,7 @@ function AuthenticatedApp() {
           {
             onUploadedRootItems: opts.targetCollectionId
               ? (created) => {
-                  void appendItemsToSharedCollection(opts.targetCollectionId!, created, {
-                    isolated: true,
-                  });
+                  void attachIsolatedDriveNodesToSharedCollection(opts.targetCollectionId!, created);
                 }
               : undefined,
             onFolderIdMapReady:
@@ -5221,6 +5235,9 @@ function AuthenticatedApp() {
 
       const activeCrumb = unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1];
       for (const file of itemsToDelete) {
+        if (file.storageOrigin === 'external' || file.id.startsWith('ext-')) {
+          continue;
+        }
         const deleteTargets =
           isFolder(file.mimeType, file.shortcutDetails) &&
           file.splitTargets &&
@@ -5417,39 +5434,234 @@ function AuthenticatedApp() {
     return tokenMap;
   };
 
-  const convertDriveFilesToCollectionItems = async (
-    itemsToConvert: DriveFile[],
-    markIsolated = false
-  ): Promise<SharedCollectionItem[]> => {
-    const out: SharedCollectionItem[] = [];
-    const seen = new Set<string>();
+  const mergeSharedCollectionTrees = (
+    existing: SharedCollectionItem[],
+    incoming: SharedCollectionItem[]
+  ): SharedCollectionItem[] => {
+    const out = existing.map((item) => ({ ...item }));
+    for (const nextItem of incoming) {
+      const nextIsFolder = isFolder(nextItem.mimeType, nextItem.shortcutDetails);
+      const nextEffId = getEffectiveDriveId(nextItem);
+      const sameIdIdx = out.findIndex((it) => getEffectiveDriveId(it) === nextEffId);
+      if (sameIdIdx !== -1) {
+        if (nextIsFolder && Array.isArray(nextItem.children)) {
+          out[sameIdIdx] = {
+            ...out[sameIdIdx],
+            children: mergeSharedCollectionTrees(out[sameIdIdx].children || [], nextItem.children),
+          };
+        }
+        continue;
+      }
+      if (nextIsFolder) {
+        const sameNameFolderIdx = out.findIndex(
+          (it) =>
+            isFolder(it.mimeType, it.shortcutDetails) &&
+            it.name.trim().toLowerCase() === nextItem.name.trim().toLowerCase()
+        );
+        if (sameNameFolderIdx !== -1) {
+          out[sameNameFolderIdx] = {
+            ...out[sameNameFolderIdx],
+            children: mergeSharedCollectionTrees(
+              out[sameNameFolderIdx].children || [],
+              nextItem.children || []
+            ),
+          };
+          continue;
+        }
+      }
+      out.push(nextItem);
+    }
+    return out;
+  };
 
-    const tagTreeIsolated = (nodes?: SharedCollectionItem[]): SharedCollectionItem[] | undefined => {
-      if (!nodes || nodes.length === 0) return nodes;
-      return nodes.map((n) => ({
-        ...n,
-        ...(markIsolated ? { isolated: true } : {}),
-        ...(n.children ? { children: tagTreeIsolated(n.children) } : {}),
-      }));
+  const insertItemsIntoCollectionTree = (
+    items: SharedCollectionItem[],
+    freshItems: SharedCollectionItem[],
+    targetSubfolderId?: string | null
+  ): { nextItems: SharedCollectionItem[]; inserted: boolean } => {
+    if (!targetSubfolderId) {
+      return {
+        nextItems: mergeSharedCollectionTrees(items, freshItems),
+        inserted: true,
+      };
+    }
+    let inserted = false;
+    const walk = (nodes: SharedCollectionItem[]): SharedCollectionItem[] =>
+      nodes.map((node) => {
+        if (node.id === targetSubfolderId || node.shortcutDetails?.targetId === targetSubfolderId) {
+          inserted = true;
+          return {
+            ...node,
+            children: mergeSharedCollectionTrees(node.children || [], freshItems),
+          };
+        }
+        if (Array.isArray(node.children) && node.children.length > 0) {
+          return {
+            ...node,
+            children: walk(node.children),
+          };
+        }
+        return node;
+      });
+
+    const nextItems = walk(items);
+    if (!inserted) {
+      return {
+        nextItems: mergeSharedCollectionTrees(items, freshItems),
+        inserted: true,
+      };
+    }
+    return { nextItems, inserted };
+  };
+
+  const removeItemsFromCollectionTree = (
+    items: SharedCollectionItem[],
+    targetIdSet: Set<string>
+  ): { nextItems: SharedCollectionItem[]; removedNodes: SharedCollectionItem[] } => {
+    const removedNodes: SharedCollectionItem[] = [];
+    const walk = (nodes: SharedCollectionItem[]): SharedCollectionItem[] => {
+      const kept: SharedCollectionItem[] = [];
+      for (const node of nodes) {
+        const effId = getEffectiveDriveId(node);
+        if (targetIdSet.has(node.id) || (effId && targetIdSet.has(effId))) {
+          removedNodes.push(node);
+          continue;
+        }
+        if (Array.isArray(node.children) && node.children.length > 0) {
+          kept.push({
+            ...node,
+            children: walk(node.children),
+          });
+        } else {
+          kept.push(node);
+        }
+      }
+      return kept;
     };
+    return {
+      nextItems: walk(items),
+      removedNodes,
+    };
+  };
 
-    for (const f of itemsToConvert) {
-      const effId = getEffectiveDriveId(f);
-      if (!effId || seen.has(effId)) continue;
-      seen.add(effId);
+  const collectIsolatedDriveNodesForTrash = (
+    nodes: SharedCollectionItem[]
+  ): Array<{ id: string; accountId?: string }> => {
+    const collected: Array<{ id: string; accountId?: string }> = [];
+    const walk = (list: SharedCollectionItem[], parentIsolated: boolean) => {
+      for (const item of list) {
+        const isExt = item.storageOrigin === 'external' || item.id.startsWith('ext-');
+        if (isExt) continue;
+        const isIso = parentIsolated || item.isolated === true || item.storageOrigin === 'drive-copy';
+        if (isIso && item.id) {
+          collected.push({
+            id: getEffectiveDriveId(item),
+            accountId: item.sourceAccountId,
+          });
+          // Trashing a duplicated Drive folder trashes its contents automatically on Drive
+          if (isFolder(item.mimeType, item.shortcutDetails)) {
+            continue;
+          }
+        }
+        if (Array.isArray(item.children) && item.children.length > 0) {
+          walk(item.children, isIso);
+        }
+      }
+    };
+    walk(nodes, false);
+    return collected;
+  };
 
-      const accId = f.sourceAccountId || '';
-      const driveToken = resolveAccountInfo(accId).token;
-      const folder = isFolder(f.mimeType, f.shortcutDetails);
+  const findCollectionItemsByIds = (
+    items: SharedCollectionItem[],
+    targetIds: Set<string>
+  ): SharedCollectionItem[] => {
+    const found: SharedCollectionItem[] = [];
+    const seen = new Set<string>();
+    const walk = (nodes: SharedCollectionItem[]) => {
+      for (const node of nodes) {
+        const effId = getEffectiveDriveId(node);
+        if (
+          (targetIds.has(node.id) || (effId && targetIds.has(effId))) &&
+          !seen.has(node.id)
+        ) {
+          seen.add(node.id);
+          found.push(node);
+          continue;
+        }
+        if (Array.isArray(node.children) && node.children.length > 0) {
+          walk(node.children);
+        }
+      }
+    };
+    walk(items);
+    return found;
+  };
 
-      // Best-effort enable public reader link so /shared visitors can browse even after 1h OAuth expiry
-      if (driveToken && !isBrowserOnlyDriveMode()) {
+  const buildCollectionDriveFolderLink = (fileId: string, isDir: boolean) =>
+    isDir
+      ? `https://drive.google.com/drive/folders/${encodeURIComponent(fileId)}`
+      : `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/view`;
+
+  const duplicateDriveItemTreeIntoHiddenFolder = async (
+    item: DriveFile,
+    targetParentId: string,
+    accountId: string,
+    driveToken: string,
+    collectionMeta: { id: string; name: string; code: string },
+    depth = 0
+  ): Promise<{ node: SharedCollectionItem; createdIds: string[] }> => {
+    const createdIds: string[] = [];
+    const effId = getEffectiveDriveId(item);
+    const acc = accountsRef.current.find((a) => a.id === accountId);
+
+    if (item.storageOrigin === 'external' || item.id.startsWith('ext-')) {
+      return {
+        node: {
+          id: item.id,
+          name: item.name || 'Plik',
+          mimeType: item.mimeType || 'application/octet-stream',
+          ...(item.size ? { size: item.size } : {}),
+          ...(item.modifiedTime ? { modifiedTime: item.modifiedTime } : {}),
+          storageOrigin: 'external',
+          addedAt: Date.now(),
+        },
+        createdIds,
+      };
+    }
+
+    const folder = isFolder(item.mimeType, item.shortcutDetails);
+    if (!folder) {
+      const copyRes = await authorizedFetch('/api/drive/copy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        driveOAuthToken: driveToken,
+        body: JSON.stringify({
+          fileId: effId,
+          parentId: targetParentId,
+          name: item.name || 'Plik',
+        }),
+      });
+      const copyData = await readJsonSafe<{ file?: DriveFile; error?: string }>(
+        copyRes,
+        `Nie udało się zduplikować pliku „${item.name}” do folderu z kodem.`
+      );
+      if (!copyRes.ok || !copyData.file?.id) {
+        throw new Error(
+          copyData.error || `Nie udało się zduplikować pliku „${item.name}” do folderu z kodem.`
+        );
+      }
+      const copied = copyData.file;
+      createdIds.push(copied.id);
+      isolatedCollectionItemIdsRef.current.add(copied.id);
+
+      if (!isBrowserOnlyDriveMode()) {
         void authorizedFetch('/api/drive/share', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           driveOAuthToken: driveToken,
           body: JSON.stringify({
-            fileId: effId,
+            fileId: copied.id,
             role: 'reader',
             shareType: 'anyone',
             sourceOAuthToken: driveToken,
@@ -5457,98 +5669,243 @@ function AuthenticatedApp() {
         }).catch(() => {});
       }
 
-      let children: SharedCollectionItem[] | undefined;
-      if (folder && !isBrowserOnlyDriveMode()) {
-        const targetsToCrawl = resolveTargetsForFolder(
-          effId,
-          accId,
-          f.sourceAccountName,
-          f.splitTargets
-        );
-        const collectedChildren: SharedCollectionItem[] = [];
-        for (const t of targetsToCrawl) {
-          const tToken = resolveAccountInfo(t.accountId).token || driveToken;
-          if (tToken) {
-            void authorizedFetch('/api/drive/share', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              driveOAuthToken: tToken,
-              body: JSON.stringify({
-                fileId: t.folderId,
-                role: 'reader',
-                shareType: 'anyone',
-                sourceOAuthToken: tToken,
-              }),
-            }).catch(() => {});
-          }
-          try {
-            const treeRes = await authorizedFetch(
-              `/api/drive/folder-tree/${encodeURIComponent(
-                t.folderId
-              )}?accountId=${encodeURIComponent(t.accountId || accId)}`,
-              { driveOAuthToken: tToken }
-            );
-            if (treeRes.ok) {
-              const treeData = (await treeRes.json()) as { items?: SharedCollectionItem[] };
-              if (Array.isArray(treeData.items) && treeData.items.length > 0) {
-                collectedChildren.push(...treeData.items);
-              }
-            }
-          } catch {
-            // Non-fatal: ZIP & /shared route also crawl folder on demand
-          }
+      return {
+        node: {
+          id: copied.id,
+          name: copied.name || item.name || 'Plik',
+          mimeType: copied.mimeType || item.mimeType || 'application/octet-stream',
+          ...((copied.size || item.size) ? { size: copied.size || item.size } : {}),
+          ...((copied.modifiedTime || item.modifiedTime)
+            ? { modifiedTime: copied.modifiedTime || item.modifiedTime }
+            : {}),
+          ...((copied.thumbnailLink || item.thumbnailLink)
+            ? { thumbnailLink: copied.thumbnailLink || item.thumbnailLink }
+            : {}),
+          webViewLink:
+            copied.webViewLink || buildCollectionDriveFolderLink(copied.id, false),
+          ...(accountId ? { sourceAccountId: accountId } : {}),
+          ...(acc?.name || item.sourceAccountName
+            ? { sourceAccountName: acc?.name || item.sourceAccountName }
+            : {}),
+          ...(acc?.email || item.sourceAccountEmail
+            ? { sourceAccountEmail: acc?.email || item.sourceAccountEmail }
+            : {}),
+          isolated: true,
+          storageOrigin: 'drive-copy',
+          addedAt: Date.now(),
+        },
+        createdIds,
+      };
+    }
+
+    // Folder: create isolated folder inside .DualDrive-Udostepnione/<Collection> [CODE]
+    const createDirRes = await authorizedFetch('/api/drive/folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      driveOAuthToken: driveToken,
+      body: JSON.stringify({
+        name: item.name || 'Folder',
+        parentId: targetParentId,
+      }),
+    });
+    const createDirData = await readJsonSafe<{ file?: DriveFile; error?: string }>(
+      createDirRes,
+      `Nie udało się utworzyć kopii folderu „${item.name}”.`
+    );
+    if (!createDirRes.ok || !createDirData.file?.id) {
+      throw new Error(
+        createDirData.error || `Nie udało się utworzyć kopii folderu „${item.name}”.`
+      );
+    }
+    const newFolderId = createDirData.file.id;
+    createdIds.push(newFolderId);
+    isolatedCollectionItemIdsRef.current.add(newFolderId);
+
+    if (!isBrowserOnlyDriveMode()) {
+      void authorizedFetch('/api/drive/share', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        driveOAuthToken: driveToken,
+        body: JSON.stringify({
+          fileId: newFolderId,
+          role: 'reader',
+          shareType: 'anyone',
+          sourceOAuthToken: driveToken,
+        }),
+      }).catch(() => {});
+    }
+
+    const childrenNodes: SharedCollectionItem[] = [];
+    if (depth < 12) {
+      const targetsToCrawl = resolveTargetsForFolder(
+        effId,
+        accountId,
+        item.sourceAccountName,
+        item.splitTargets
+      );
+      for (const target of targetsToCrawl) {
+        const tAccId = target.accountId || accountId;
+        const tToken = resolveWriteAccountInfo(tAccId).token || resolveAccountInfo(tAccId).token;
+        if (!tToken) continue;
+
+        let tTargetParentId = newFolderId;
+        if (tAccId !== accountId) {
+          tTargetParentId = await ensureHiddenCollectionFolderOnAccount(
+            tAccId,
+            collectionMeta.id,
+            tToken,
+            collectionMeta
+          );
         }
-        if (collectedChildren.length > 0) {
-          children = tagTreeIsolated(collectedChildren);
+        const sourceChildren = await listTargetFolderChildren(target.folderId, tToken);
+        for (const child of sourceChildren) {
+          if (
+            isolatedCollectionItemIdsRef.current.has(child.id) ||
+            isHiddenCollectionStorageFolder(child.name)
+          ) {
+            continue;
+          }
+          const subRes = await duplicateDriveItemTreeIntoHiddenFolder(
+            {
+              ...child,
+              sourceAccountId: tAccId,
+            },
+            tTargetParentId,
+            tAccId,
+            tToken,
+            collectionMeta,
+            depth + 1
+          );
+          childrenNodes.push(subRes.node);
+          createdIds.push(...subRes.createdIds);
         }
       }
+    }
 
-      out.push({
-        id: f.id,
-        name: f.name || 'Plik',
-        mimeType: f.mimeType || 'application/octet-stream',
-        ...(f.size ? { size: f.size } : {}),
-        ...(f.modifiedTime ? { modifiedTime: f.modifiedTime } : {}),
-        ...(f.thumbnailLink ? { thumbnailLink: f.thumbnailLink } : {}),
-        ...(f.webViewLink ? { webViewLink: f.webViewLink } : {}),
-        ...(accId ? { sourceAccountId: accId } : {}),
-        ...(f.sourceAccountName ? { sourceAccountName: f.sourceAccountName } : {}),
-        ...(f.sourceAccountEmail ? { sourceAccountEmail: f.sourceAccountEmail } : {}),
-        ...(f.shortcutDetails ? { shortcutDetails: f.shortcutDetails } : {}),
-        ...(markIsolated ? { isolated: true } : {}),
+    return {
+      node: {
+        id: newFolderId,
+        name: createDirData.file.name || item.name || 'Folder',
+        mimeType: FOLDER_MIME,
+        modifiedTime: createDirData.file.modifiedTime || item.modifiedTime,
+        webViewLink:
+          createDirData.file.webViewLink || buildCollectionDriveFolderLink(newFolderId, true),
+        ...(accountId ? { sourceAccountId: accountId } : {}),
+        ...(acc?.name || item.sourceAccountName
+          ? { sourceAccountName: acc?.name || item.sourceAccountName }
+          : {}),
+        ...(acc?.email || item.sourceAccountEmail
+          ? { sourceAccountEmail: acc?.email || item.sourceAccountEmail }
+          : {}),
+        isolated: true,
+        storageOrigin: 'drive-copy',
         addedAt: Date.now(),
-        ...(children && children.length > 0 ? { children } : {}),
-      });
+        ...(childrenNodes.length > 0 ? { children: childrenNodes } : {}),
+      },
+      createdIds,
+    };
+  };
+
+  const convertDriveFilesToCollectionItems = async (
+    itemsToConvert: DriveFile[],
+    collectionMeta: { id: string; name: string; code: string },
+    tokenOverrideByAccount?: Record<string, string>
+  ): Promise<SharedCollectionItem[]> => {
+    const out: SharedCollectionItem[] = [];
+    const seen = new Set<string>();
+    const validAccs = accountsRef.current.filter((a) => a.folderId.trim().length > 0);
+    const defaultAccId = validAccs[0]?.id || '';
+
+    for (const f of itemsToConvert) {
+      const effId = getEffectiveDriveId(f);
+      if (!effId || seen.has(effId)) continue;
+      seen.add(effId);
+
+      if (f.storageOrigin === 'external' || f.id.startsWith('ext-')) {
+        out.push({
+          id: f.id,
+          name: f.name || 'Plik',
+          mimeType: f.mimeType || 'application/octet-stream',
+          ...(f.size ? { size: f.size } : {}),
+          ...(f.modifiedTime ? { modifiedTime: f.modifiedTime } : {}),
+          storageOrigin: 'external',
+          addedAt: Date.now(),
+        });
+        continue;
+      }
+
+      const accId = f.sourceAccountId || defaultAccId;
+      const writeInfo = resolveWriteAccountInfo(accId);
+      const readInfo = resolveAccountInfo(accId);
+      const driveToken =
+        tokenOverrideByAccount?.[accId] || writeInfo.token || readInfo.token;
+
+      if (!driveToken) {
+        const missingErr = new Error(
+          `Połącz konto ${
+            writeInfo.accountEmail || writeInfo.accountName || 'Google Drive'
+          }, aby zduplikować pliki do folderu z kodem.`
+        ) as Error & { missingAccountId?: string; missingAccountEmail?: string; missingAccountName?: string };
+        missingErr.missingAccountId = accId;
+        missingErr.missingAccountEmail = writeInfo.accountEmail;
+        missingErr.missingAccountName = writeInfo.accountName;
+        throw missingErr;
+      }
+
+      const containerFolderId = await ensureHiddenCollectionFolderOnAccount(
+        accId,
+        collectionMeta.id,
+        driveToken,
+        collectionMeta
+      );
+
+      const { node } = await duplicateDriveItemTreeIntoHiddenFolder(
+        f,
+        containerFolderId,
+        accId,
+        driveToken,
+        collectionMeta
+      );
+      out.push(node);
     }
     return out;
   };
 
-  async function appendItemsToSharedCollection(
+  async function attachIsolatedDriveNodesToSharedCollection(
     collectionId: string,
-    itemsToAdd: DriveFile[],
-    opts?: { isolated?: boolean }
+    itemsToAttach: DriveFile[],
+    targetSubfolderId?: string | null
   ) {
-    if (!authUserUid || itemsToAdd.length === 0) return;
-    const target = sharedCollectionsRef.current.find((c) => c.id === collectionId);
-    if (!target) return;
+    if (!authUserUid || itemsToAttach.length === 0) return;
+    const latestTarget = sharedCollectionsRef.current.find((c) => c.id === collectionId);
+    if (!latestTarget) return;
 
-    const converted = await convertDriveFilesToCollectionItems(itemsToAdd, Boolean(opts?.isolated));
-    if (converted.length === 0) return;
+    const now = Date.now();
+    const nodes: SharedCollectionItem[] = itemsToAttach.map((f) => ({
+      id: getEffectiveDriveId(f),
+      name: f.name,
+      mimeType: f.mimeType || 'application/octet-stream',
+      ...(f.size !== undefined ? { size: f.size } : {}),
+      ...(f.thumbnailLink ? { thumbnailLink: f.thumbnailLink } : {}),
+      ...(f.iconLink ? { iconLink: f.iconLink } : {}),
+      ...(f.modifiedTime ? { modifiedTime: f.modifiedTime } : {}),
+      ...(f.sourceAccountId ? { sourceAccountId: f.sourceAccountId } : {}),
+      ...(f.sourceAccountEmail ? { sourceAccountEmail: f.sourceAccountEmail } : {}),
+      ...(f.shortcutDetails ? { shortcutDetails: f.shortcutDetails } : {}),
+      isolated: true,
+      storageOrigin: 'drive-copy',
+      addedAt: now,
+    }));
 
-    const existingIds = new Set(target.items.map((it) => getEffectiveDriveId(it)));
-    const freshItems = converted.filter((it) => !existingIds.has(getEffectiveDriveId(it)));
-    if (freshItems.length === 0) {
-      addToast({
-        type: 'info',
-        title: `Elementy są już w folderze „${target.name}”`,
-      });
-      return;
-    }
-
+    const { nextItems } = insertItemsIntoCollectionTree(
+      latestTarget.items,
+      nodes,
+      targetSubfolderId
+    );
     const updated: SharedCollection = {
-      ...target,
+      ...latestTarget,
       updatedAt: Date.now(),
-      items: [...target.items, ...freshItems],
+      items: nextItems,
     };
 
     try {
@@ -5558,17 +5915,94 @@ function AuthenticatedApp() {
       );
       setSharedCollections(nextList);
       await syncSharedCollectionsToServer(nextList, buildAccountTokenMap(), { forceEmpty: true });
-      addToast({
-        type: 'success',
-        title: `Dodano do folderu „${updated.name}”`,
-        description: `Kod dostępu: ${updated.code} · +${freshItems.length} elem.`,
-      });
     } catch (err) {
       addToast({
         type: 'error',
-        title: 'Nie udało się zapisać zmian w folderze z kodem',
+        title: 'Nie udało się przypisać plików do folderu z kodem',
         description: err instanceof Error ? err.message : 'Błąd zapisu.',
       });
+    }
+  }
+
+  async function appendItemsToSharedCollection(
+    collectionId: string,
+    itemsToAdd: DriveFile[],
+    targetSubfolderId?: string | null,
+    tokenOverrideByAccount?: Record<string, string>
+  ) {
+    if (!authUserUid || itemsToAdd.length === 0) return;
+    const target = sharedCollectionsRef.current.find((c) => c.id === collectionId);
+    if (!target) return;
+
+    setFolderPrepareState({
+      active: true,
+      label: itemsToAdd.length === 1 ? itemsToAdd[0].name : `${itemsToAdd.length} elementów`,
+      message: `Kopiowanie do folderu z kodem „${target.name}”...`,
+    });
+
+    try {
+      const converted = await convertDriveFilesToCollectionItems(
+        itemsToAdd,
+        { id: target.id, name: target.name, code: target.code },
+        tokenOverrideByAccount
+      );
+      if (converted.length === 0) return;
+
+      const latestTarget =
+        sharedCollectionsRef.current.find((c) => c.id === collectionId) || target;
+      const { nextItems } = insertItemsIntoCollectionTree(
+        latestTarget.items,
+        converted,
+        targetSubfolderId
+      );
+
+      const updated: SharedCollection = {
+        ...latestTarget,
+        updatedAt: Date.now(),
+        items: nextItems,
+      };
+
+      await saveSharedCollectionToRtdb(authUserUid, updated, rtdbUrl);
+      const nextList = sharedCollectionsRef.current.map((c) =>
+        c.id === updated.id ? updated : c
+      );
+      setSharedCollections(nextList);
+      await syncSharedCollectionsToServer(nextList, buildAccountTokenMap(), { forceEmpty: true });
+      addToast({
+        type: 'success',
+        title: `Zduplikowano do „${updated.name}”`,
+        description: `Kod dostępu: ${updated.code} · +${converted.length} elem. (oryginały na Dysku pozostały nietknięte)`,
+      });
+    } catch (err) {
+      const typed = err as Error & {
+        missingAccountId?: string;
+        missingAccountEmail?: string;
+        missingAccountName?: string;
+      };
+      if (typed.missingAccountId !== undefined) {
+        setOAuthConnectError(null);
+        setPendingOAuthAction({
+          accountId: typed.missingAccountId,
+          accountName: typed.missingAccountName || 'Konto Google Drive',
+          accountEmail: typed.missingAccountEmail,
+          requireExactAccount: Boolean(typed.missingAccountEmail),
+          actionSummary: `Kopiowanie do folderu z kodem „${target.name}”`,
+          retry: (newToken) => {
+            void appendItemsToSharedCollection(collectionId, itemsToAdd, targetSubfolderId, {
+              ...(tokenOverrideByAccount || {}),
+              [typed.missingAccountId!]: newToken,
+            });
+          },
+        });
+        return;
+      }
+      addToast({
+        type: 'error',
+        title: 'Nie udało się dodać do folderu z kodem',
+        description: err instanceof Error ? err.message : 'Błąd kopiowania.',
+      });
+    } finally {
+      setFolderPrepareState(null);
     }
   }
 
@@ -5592,12 +6026,17 @@ function AuthenticatedApp() {
       }
 
       if (collectionFormModal.mode === 'create') {
+        const newColId = `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         const initialItems =
           collectionFormModal.preselectedItems && collectionFormModal.preselectedItems.length > 0
-            ? await convertDriveFilesToCollectionItems(collectionFormModal.preselectedItems)
+            ? await convertDriveFilesToCollectionItems(collectionFormModal.preselectedItems, {
+                id: newColId,
+                name: payload.name,
+                code: formattedNewCode,
+              })
             : [];
         const created: SharedCollection = {
-          id: `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          id: newColId,
           code: formattedNewCode,
           name: payload.name,
           ...(payload.description ? { description: payload.description } : {}),
@@ -5652,18 +6091,39 @@ function AuthenticatedApp() {
     }
   };
 
-  const handleRemoveItemFromCollection = async (collectionId: string, itemId: string) => {
-    if (!authUserUid) return;
+  const handleRemoveItemsFromCollection = async (collectionId: string, itemIds: string[]) => {
+    if (!authUserUid || itemIds.length === 0) return;
     const target = sharedCollectionsRef.current.find((c) => c.id === collectionId);
     if (!target) return;
+    const idSet = new Set(itemIds);
+    const { nextItems, removedNodes } = removeItemsFromCollectionTree(target.items, idSet);
+    if (removedNodes.length === 0) return;
+
     const updated: SharedCollection = {
       ...target,
       updatedAt: Date.now(),
-      items: target.items.filter((it) => it.id !== itemId),
+      items: nextItems,
     };
     try {
       await saveSharedCollectionToRtdb(authUserUid, updated, rtdbUrl);
-      void removePublicSharedMediaItemFromRtdb(updated.code, itemId);
+      void removePublicSharedMediaTreeFromRtdb(updated.code, removedNodes).catch(() => {});
+      for (const removed of removedNodes) {
+        evictPublicMediaCache(updated.code, removed.id);
+      }
+
+      // Best-effort trash ONLY isolated Drive duplicates created for this collection
+      const isolatedCopiesToTrash = collectIsolatedDriveNodesForTrash(removedNodes);
+      for (const copyTarget of isolatedCopiesToTrash) {
+        const tok =
+          resolveWriteAccountInfo(copyTarget.accountId).token ||
+          resolveAccountInfo(copyTarget.accountId).token;
+        if (!tok) continue;
+        void authorizedFetch(`/api/drive/files/${encodeURIComponent(copyTarget.id)}`, {
+          method: 'DELETE',
+          driveOAuthToken: tok,
+        }).catch(() => {});
+      }
+
       const nextList = sharedCollectionsRef.current.map((c) =>
         c.id === updated.id ? updated : c
       );
@@ -5671,15 +6131,22 @@ function AuthenticatedApp() {
       await syncSharedCollectionsToServer(nextList, buildAccountTokenMap(), { forceEmpty: true });
       addToast({
         type: 'info',
-        title: `Usunięto element z folderu „${updated.name}”`,
+        title:
+          removedNodes.length === 1
+            ? `Usunięto „${removedNodes[0].name}” z folderu „${updated.name}”`
+            : `Usunięto ${removedNodes.length} elem. z folderu „${updated.name}”`,
       });
     } catch (err) {
       addToast({
         type: 'error',
-        title: 'Nie udało się usunąć elementu z folderu',
+        title: 'Nie udało się usunąć z folderu z kodem',
         description: err instanceof Error ? err.message : 'Błąd zapisu.',
       });
     }
+  };
+
+  const handleRemoveItemFromCollection = async (collectionId: string, itemId: string) => {
+    await handleRemoveItemsFromCollection(collectionId, [itemId]);
   };
 
   const handleConfirmDeleteCollection = async () => {
@@ -5688,6 +6155,34 @@ function AuthenticatedApp() {
     const target = deleteCollectionTarget;
     try {
       await removeSharedCollectionFromRtdb(authUserUid, target.id, target.code, rtdbUrl);
+      evictPublicMediaCache(target.code);
+
+      // Best-effort cleanup of hidden isolated Drive storage folder for this collection
+      const hiddenCacheSuffix = `:${target.id}`;
+      for (const [cacheKey, hiddenSubfolderId] of hiddenCollectionStorageFolderCacheRef.current.entries()) {
+        if (!cacheKey.endsWith(hiddenCacheSuffix) || !hiddenSubfolderId) continue;
+        const accId = cacheKey.slice(0, cacheKey.length - hiddenCacheSuffix.length);
+        const tok = resolveWriteAccountInfo(accId).token || resolveAccountInfo(accId).token;
+        if (tok) {
+          void authorizedFetch(`/api/drive/files/${encodeURIComponent(hiddenSubfolderId)}`, {
+            method: 'DELETE',
+            driveOAuthToken: tok,
+          }).catch(() => {});
+        }
+        hiddenCollectionStorageFolderCacheRef.current.delete(cacheKey);
+      }
+      const isolatedCopies = collectIsolatedDriveNodesForTrash(target.items);
+      for (const copyTarget of isolatedCopies) {
+        const tok =
+          resolveWriteAccountInfo(copyTarget.accountId).token ||
+          resolveAccountInfo(copyTarget.accountId).token;
+        if (!tok) continue;
+        void authorizedFetch(`/api/drive/files/${encodeURIComponent(copyTarget.id)}`, {
+          method: 'DELETE',
+          driveOAuthToken: tok,
+        }).catch(() => {});
+      }
+
       const nextList = sharedCollectionsRef.current.filter((c) => c.id !== target.id);
       setSharedCollections(nextList);
       await syncSharedCollectionsToServer(nextList, buildAccountTokenMap(), { forceEmpty: true });
@@ -5710,109 +6205,257 @@ function AuthenticatedApp() {
     }
   };
 
-  const startIsolatedCollectionUpload = async (
-    collectionId: string,
-    batch: ExtractedUploadBatch,
-    accountId: string,
-    explicitTokenOverride?: string
-  ) => {
-    const accInfo = resolveWriteAccountInfo(accountId);
-    const label = accInfo.accountEmail || accInfo.accountName || 'Dysk Google';
-    const token = explicitTokenOverride || accInfo.token;
-    if (!token) {
-      setFolderPrepareState(null);
-      setOAuthConnectError(null);
-      setPendingOAuthAction({
-        accountId: accInfo.account?.id || accountId,
-        accountName: accInfo.accountName,
-        accountEmail: accInfo.accountEmail,
-        requireExactAccount: !accInfo.allowDefaultFallback,
-        actionSummary: `Wysyłanie (${getUploadBatchSummaryLabel(batch)}) do folderu z kodem`,
-        retry: (newToken) => {
-          void startIsolatedCollectionUpload(collectionId, batch, accountId, newToken);
-        },
-      });
-      return;
-    }
-
-    setFolderPrepareState({
-      active: true,
-      label: getUploadBatchSummaryLabel(batch),
-      message: 'Przygotowanie wydzielonego folderu dla udostępnienia z kodem...',
-    });
-
-    try {
-      const isolatedFolderId = await ensureHiddenCollectionFolderOnAccount(
-        accountId,
-        collectionId,
-        token
-      );
-      void prepareUploadAndCheckConflicts(
-        batch,
-        isolatedFolderId,
-        label,
-        accountId,
-        token,
-        collectionId
-      );
-    } catch (err) {
-      setFolderPrepareState(null);
-      addToast({
-        type: 'error',
-        title: 'Nie udało się przygotować miejsca na udostępnienie',
-        description: err instanceof Error ? err.message : 'Błąd Google Drive.',
-      });
-    }
-  };
-
   const handleUploadToSharedCollection = (
     collectionId: string,
-    input: FileList | File[] | ExtractedUploadBatch
+    input: FileList | File[] | ExtractedUploadBatch,
+    targetSubfolderId?: string | null
   ) => {
     const batch = normalizeToUploadBatch(input);
-    if (batch.files.length === 0 && batch.emptyFolders.length === 0) {
-      setFolderPrepareState(null);
-      return;
+    setFolderPrepareState(null);
+    if (batch.files.length === 0 && batch.emptyFolders.length === 0) return;
+    if (!authUserUid) return;
+
+    const targetCol = sharedCollectionsRef.current.find((c) => c.id === collectionId);
+    if (!targetCol) return;
+
+    const validEntries: Array<{ file: File; relativePath: string }> = [];
+    const oversizedNames: string[] = [];
+    for (const entry of batch.files) {
+      if (entry.file.size > MAX_EXTERNAL_SHARED_FILE_BYTES) {
+        oversizedNames.push(entry.file.name);
+      } else {
+        validEntries.push(entry);
+      }
     }
 
-    const validAccounts = accounts.filter((a) => a.folderId.trim().length > 0);
-    if (validAccounts.length === 0) {
+    if (oversizedNames.length > 0) {
       addToast({
         type: 'error',
-        title: 'Brak skonfigurowanego dysku',
-        description: 'Dodaj najpierw konto Dysku Google w ustawieniach.',
+        title: `Przekroczono limit 40 MB (${oversizedNames.length} plik.)`,
+        description: `Pominięto zbyt duże pliki: ${oversizedNames.slice(0, 3).join(', ')}`,
       });
-      return;
     }
 
-    if (validAccounts.length === 1) {
-      void startIsolatedCollectionUpload(collectionId, batch, validAccounts[0].id);
-      return;
-    }
+    if (validEntries.length === 0 && batch.emptyFolders.length === 0) return;
 
-    setFolderPrepareState(null);
-    setPendingUpload({
-      batch,
-      files: batch.files.map((e) => e.file),
-      currentFolderTarget: null,
-      defaultAccountId: unifiedAccountFilter !== 'all' ? unifiedAccountFilter : validAccounts[0].id,
-      targetCollectionId: collectionId,
-    });
+    const transferId = `ext-up-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const summaryLabel = getUploadBatchSummaryLabel(batch);
+    const totalBytes = validEntries.reduce((acc, e) => acc + (e.file.size || 0), 0);
+
+    setTransfers((prev) => [
+      ...prev,
+      {
+        id: transferId,
+        fileName: summaryLabel,
+        mode: 'upload',
+        targetLabel: `Folder z kodem: ${targetCol.name}`,
+        progress: 0,
+        status: 'active',
+        message: 'Zapisywanie bezpośrednio w folderze z kodem (bez Dysku Google)...',
+      },
+    ]);
+
+    void (async () => {
+      try {
+        const rootNodes: SharedCollectionItem[] = [];
+        const folderCache = new Map<string, SharedCollectionItem>();
+
+        const ensureExternalSubfolder = (segments: string[]): SharedCollectionItem | null => {
+          let parentChildren = rootNodes;
+          let pathAcc = '';
+          let currentFolder: SharedCollectionItem | null = null;
+          for (const seg of segments) {
+            const cleanSeg = seg.trim();
+            if (!cleanSeg) continue;
+            pathAcc = pathAcc ? `${pathAcc}/${cleanSeg}` : cleanSeg;
+            let existing = folderCache.get(pathAcc);
+            if (!existing) {
+              existing = {
+                id: `ext-dir-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                name: cleanSeg,
+                mimeType: FOLDER_MIME,
+                storageOrigin: 'external',
+                addedAt: Date.now(),
+                children: [],
+              };
+              folderCache.set(pathAcc, existing);
+              parentChildren.push(existing);
+            }
+            if (!existing.children) existing.children = [];
+            parentChildren = existing.children;
+            currentFolder = existing;
+          }
+          return currentFolder;
+        };
+
+        for (const folderRel of batch.emptyFolders) {
+          const segs = folderRel.split('/').filter(Boolean);
+          if (segs.length > 0) {
+            ensureExternalSubfolder(segs);
+          }
+        }
+
+        let uploadedBytesBefore = 0;
+        for (let idx = 0; idx < validEntries.length; idx += 1) {
+          const entry = validEntries[idx];
+          const relParts = (entry.relativePath || entry.file.name).split('/').filter(Boolean);
+          const folderParts = relParts.slice(0, -1);
+          const fileName = relParts[relParts.length - 1] || entry.file.name || 'Plik';
+          const extId = `ext-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`;
+
+          const savedMeta = await saveExternalFileToPublicRtdb(targetCol.code, entry.file, extId, {
+            onProgress: (ratio) => {
+              const currentLoaded = uploadedBytesBefore + entry.file.size * ratio;
+              const pct =
+                totalBytes > 0
+                  ? Math.min(99, Math.round((currentLoaded / totalBytes) * 100))
+                  : Math.round(((idx + ratio) / Math.max(1, validEntries.length)) * 100);
+              setTransfers((prev) =>
+                prev.map((t) =>
+                  t.id === transferId
+                    ? {
+                        ...t,
+                        progress: pct,
+                        message: `${idx + 1}/${validEntries.length}: ${fileName}`,
+                      }
+                    : t
+                )
+              );
+            },
+          });
+          uploadedBytesBefore += entry.file.size;
+
+          const fileNode: SharedCollectionItem = {
+            id: extId,
+            name: fileName,
+            mimeType: savedMeta.mimeType,
+            size: String(entry.file.size),
+            modifiedTime: new Date().toISOString(),
+            storageOrigin: 'external',
+            ...(savedMeta.chunkCount && savedMeta.chunkCount > 0
+              ? { chunkCount: savedMeta.chunkCount }
+              : {}),
+            addedAt: Date.now(),
+          };
+
+          const parentFolder =
+            folderParts.length > 0 ? ensureExternalSubfolder(folderParts) : null;
+          if (parentFolder) {
+            if (!parentFolder.children) parentFolder.children = [];
+            parentFolder.children.push(fileNode);
+          } else {
+            rootNodes.push(fileNode);
+          }
+        }
+
+        const latestTarget =
+          sharedCollectionsRef.current.find((c) => c.id === collectionId) || targetCol;
+        const { nextItems } = insertItemsIntoCollectionTree(
+          latestTarget.items,
+          rootNodes,
+          targetSubfolderId
+        );
+
+        const updated: SharedCollection = {
+          ...latestTarget,
+          updatedAt: Date.now(),
+          items: nextItems,
+        };
+
+        await saveSharedCollectionToRtdb(authUserUid, updated, rtdbUrl);
+        const nextList = sharedCollectionsRef.current.map((c) =>
+          c.id === updated.id ? updated : c
+        );
+        setSharedCollections(nextList);
+        await syncSharedCollectionsToServer(nextList, buildAccountTokenMap(), { forceEmpty: true });
+
+        setTransfers((prev) => prev.filter((t) => t.id !== transferId));
+        addToast({
+          type: 'success',
+          title: `Dodano do folderu „${updated.name}”`,
+          description: `Przechowywane wyłącznie w udostępnionym folderze (bez zapisu na Dysku Google) · ${validEntries.length} plik.`,
+        });
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Nie udało się zapisać plików w folderze z kodem.';
+        setTransfers((prev) =>
+          prev.map((t) => (t.id === transferId ? { ...t, status: 'error', message: msg } : t))
+        );
+        addToast({
+          type: 'error',
+          title: 'Błąd dodawania plików do folderu z kodem',
+          description: msg,
+        });
+      }
+    })();
   };
 
   const handleDownloadZipItems = async (itemsToZip: DriveFile[], zipName: string) => {
     if (itemsToZip.length === 0) return;
-    if (isBrowserOnlyDriveMode()) {
+
+    const currentCol =
+      unifiedNav === 'shared' && activeCollectionId
+        ? sharedCollectionsRef.current.find((c) => c.id === activeCollectionId) || null
+        : null;
+    const anyExternal = itemsToZip.some(
+      (f) => f.storageOrigin === 'external' || f.id.startsWith('ext-') || Boolean(f.sharedCollectionCode)
+    );
+    const zipCollection =
+      currentCol ||
+      (itemsToZip[0]?.sharedCollectionCode
+        ? sharedCollectionsRef.current.find(
+            (c) => normalizeShareCode(c.code) === normalizeShareCode(itemsToZip[0].sharedCollectionCode || '')
+          ) || null
+        : null);
+
+    const isCollectionZip = Boolean(zipCollection && (currentCol || anyExternal));
+    if (isBrowserOnlyDriveMode() && !isCollectionZip) {
       addToast({
         type: 'error',
         title: 'Pobieranie archiwum ZIP wymaga serwera aplikacji',
-        description: 'W trybie statycznym bez backendu pakowanie ZIP jest niedostępne.',
+        description: 'W trybie statycznym bez backendu pakowanie ZIP z Dysku jest niedostępne.',
+      });
+      return;
+    }
+
+    const cleanZipName = (zipName || formatDualDriveZipName()).trim();
+
+    if (isCollectionZip && zipCollection && !isBrowserOnlyDriveMode()) {
+      const pickedNodes = findCollectionItemsByIds(
+        zipCollection.items,
+        new Set(itemsToZip.map((it) => it.id))
+      );
+      const rootNodes: SharedCollectionItem[] =
+        pickedNodes.length > 0
+          ? pickedNodes
+          : itemsToZip.map((it) => ({
+              id: it.id,
+              name: it.name,
+              mimeType: it.mimeType,
+              size: it.size,
+              sourceAccountId: it.sourceAccountId,
+              shortcutDetails: it.shortcutDetails,
+              storageOrigin: it.storageOrigin,
+              addedAt: Date.now(),
+            }));
+      const idsParam = rootNodes.map((n) => n.id).join(',');
+      triggerSyncUrlDownload(
+        `/api/public/shared/${encodeURIComponent(
+          normalizeShareCode(zipCollection.code)
+        )}/zip?ids=${encodeURIComponent(idsParam)}&zipName=${encodeURIComponent(cleanZipName)}`,
+        `${cleanZipName}.zip`
+      );
+      addToast({
+        type: 'success',
+        title: 'Rozpoczęto pobieranie ZIP',
+        description: `${cleanZipName}.zip`,
       });
       return;
     }
 
     const transferId = `zip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const cleanZipName = (zipName || formatDualDriveZipName()).trim();
     setTransfers((prev) => [
       ...prev,
       {
@@ -5827,6 +6470,37 @@ function AuthenticatedApp() {
     ]);
 
     try {
+      if (isCollectionZip && zipCollection) {
+        const pickedNodes = findCollectionItemsByIds(
+          zipCollection.items,
+          new Set(itemsToZip.map((it) => it.id))
+        );
+        const rootNodes: SharedCollectionItem[] =
+          pickedNodes.length > 0
+            ? pickedNodes
+            : itemsToZip.map((it) => ({
+                id: it.id,
+                name: it.name,
+                mimeType: it.mimeType,
+                size: it.size,
+                sourceAccountId: it.sourceAccountId,
+                shortcutDetails: it.shortcutDetails,
+                storageOrigin: it.storageOrigin,
+                addedAt: Date.now(),
+              }));
+
+        const zipBlob = await buildPublicSharedZipBlob(zipCollection.code, rootNodes);
+        saveBlobOnDevice(zipBlob, `${cleanZipName}.zip`);
+
+        setTransfers((prev) => prev.filter((t) => t.id !== transferId));
+        addToast({
+          type: 'success',
+          title: 'Pobrano archiwum ZIP',
+          description: `${cleanZipName}.zip`,
+        });
+        return;
+      }
+
       const tokensByAccountId = buildAccountTokenMap();
       const defaultTok = getDefaultDriveOAuthToken()?.accessToken;
       if (defaultTok) {
@@ -5916,6 +6590,8 @@ function AuthenticatedApp() {
           sourceAccountName: it.sourceAccountName,
           sourceAccountEmail: it.sourceAccountEmail,
           shortcutDetails: it.shortcutDetails,
+          ...(it.storageOrigin ? { storageOrigin: it.storageOrigin } : {}),
+          sharedCollectionCode: activeCollectionObj.code,
         }))
       : unifiedNav === 'shared' && unifiedBreadcrumbs.length === 0
       ? sharedFiles
@@ -6078,18 +6754,6 @@ function AuthenticatedApp() {
           userEmail={authUser.email}
           needsDriveOAuth={unifiedNeedsOAuth}
           accountErrors={unifiedAccountErrors}
-          accountSteps={sequentialAccountSteps}
-          misownedFilesCount={visibleMisownedCount}
-          reconcileBusy={
-            reconcileState.phase === 'scanning' || reconcileState.phase === 'moving'
-          }
-          onOpenSequentialFix={() => {
-            setSequentialConnectError(null);
-            setSequentialFixModalOpen(true);
-          }}
-          onLoginSequentialStep={(step) => {
-            void handleLoginSequentialStep(step);
-          }}
           onConnectDriveOAuth={(requestedAccountId) => {
             const activeCrumb = unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1];
             const targetAccId =
@@ -6262,11 +6926,23 @@ function AuthenticatedApp() {
           onDuplicateItem={(file) => void handleDuplicateItem(file)}
           onShareItem={(file) => setShareTarget(file)}
           onShowFileInfo={(file) => setInfoTarget(file)}
-          onDeleteItem={(file) => setTrashModal([file])}
-          onBatchDeleteItems={(itemsToDelete) => {
-            if (itemsToDelete.length > 0) {
-              setTrashModal(itemsToDelete);
+          onDeleteItem={(file) => {
+            if (unifiedNav === 'shared' && activeCollectionObj && unifiedBreadcrumbs.length === 0) {
+              void handleRemoveItemsFromCollection(activeCollectionObj.id, [file.id]);
+              return;
             }
+            setTrashModal([file]);
+          }}
+          onBatchDeleteItems={(itemsToDelete) => {
+            if (itemsToDelete.length === 0) return;
+            if (unifiedNav === 'shared' && activeCollectionObj && unifiedBreadcrumbs.length === 0) {
+              void handleRemoveItemsFromCollection(
+                activeCollectionObj.id,
+                itemsToDelete.map((it) => it.id)
+              );
+              return;
+            }
+            setTrashModal(itemsToDelete);
           }}
           onTransferItems={(itemsToTransfer, targetAccountId, mode) => {
             const targetAcc = accounts.find((a) => a.id === targetAccountId);
@@ -6284,7 +6960,7 @@ function AuthenticatedApp() {
               targetFolderId: targetFolder.folderId,
               targetAccountId: targetFolder.accountId,
               targetLabel: targetFolder.folderName,
-              mode: 'move',
+              mode: targetFolder.mode || 'move',
             });
           }}
           onCopyLink={copyItemsLinks}
@@ -6362,6 +7038,18 @@ function AuthenticatedApp() {
           onSaveAccounts={handleSaveAccountsFromModal}
           onRefreshStatus={fetchStatus}
           onRefreshStorage={() => void refreshAccountsStorage()}
+          accountSteps={sequentialAccountSteps}
+          misownedFilesCount={visibleMisownedCount}
+          reconcileBusy={
+            reconcileState.phase === 'scanning' || reconcileState.phase === 'moving'
+          }
+          onOpenSequentialFix={() => {
+            setSequentialConnectError(null);
+            setSequentialFixModalOpen(true);
+          }}
+          onLoginSequentialStep={(step) => {
+            void handleLoginSequentialStep(step);
+          }}
           onTestFaceIdLock={() => {
             setSetupOpen(false);
             setIsBiometricLocked(true);
@@ -6842,6 +7530,7 @@ function AuthenticatedApp() {
         onDismissTransfer={dismissTransfer}
       />
       <OfflineIndicator />
+      <ReadyDownloadBanner />
     </div>
   );
 }

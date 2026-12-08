@@ -8,6 +8,7 @@ import {
   Link2,
   Loader2,
   RefreshCw,
+  Share2,
   X,
 } from 'lucide-react';
 import type { DriveFile, SharedCollection } from '../types/drive';
@@ -45,6 +46,7 @@ export function SharedCollectionFormModal({
   );
   const [copiedField, setCopiedField] = useState<'code' | 'link' | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const canNativeShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -64,6 +66,21 @@ export function SharedCollectionFormModal({
       }, 1800);
     } catch {
       // Ignore clipboard failure
+    }
+  };
+
+  const handleNativeShare = async () => {
+    if (!canNativeShare) return;
+    const formattedCode = formatShareCode(code);
+    const shareUrl = buildPublicSharedUrl(code);
+    try {
+      await navigator.share({
+        title: name.trim() || 'DualDrive · Udostępniony folder',
+        text: `Kod dostępu do folderu: ${formattedCode}`,
+        url: shareUrl,
+      });
+    } catch {
+      // User dismissed share sheet
     }
   };
 
@@ -95,9 +112,12 @@ export function SharedCollectionFormModal({
       role="dialog"
       aria-modal="true"
     >
-      <div className="w-full max-w-lg overflow-hidden rounded-t-2xl border border-[#E1E3E1] bg-white shadow-2xl sm:rounded-2xl">
-        <div className="flex items-center justify-between border-b border-[#E1E3E1] px-5 py-4">
-          <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex max-h-[92dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-3xl border border-[#E1E3E1] bg-white shadow-2xl sm:rounded-2xl">
+        <div className="flex justify-center pt-2.5 sm:hidden">
+          <div className="h-1 w-10 rounded-full bg-[#C4C7C5]" />
+        </div>
+        <div className="flex items-center justify-between border-b border-[#E1E3E1] px-4 py-3.5 sm:px-5 sm:py-4">
+          <div className="flex min-w-0 items-center gap-2.5">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#EDF2FA] text-[#0B57D0]">
               <FolderHeart className="h-5 w-5" />
             </div>
@@ -115,16 +135,16 @@ export function SharedCollectionFormModal({
             disabled={busy}
             onClick={onClose}
             aria-label="Zamknij"
-            className="rounded-full p-2 text-[#444746] hover:bg-[#F0F4F9] disabled:opacity-50"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#444746] hover:bg-[#F0F4F9] disabled:opacity-50 sm:h-9 sm:w-9"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4 p-5">
+        <form onSubmit={handleSubmit} className="space-y-4 overflow-y-auto p-4 sm:p-5">
           {mode === 'create' && preselectedItems.length > 0 && (
             <div className="rounded-xl border border-[#C2E7FF] bg-[#EDF2FA] px-3.5 py-2.5 text-xs text-[#001D35]">
-              Wybrane elementy do dodania od razu:{' '}
+              Wybrane elementy do zduplikowania:{' '}
               <span className="font-semibold tabular-nums">{preselectedItems.length}</span>
             </div>
           )}
@@ -143,7 +163,7 @@ export function SharedCollectionFormModal({
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="np. Zdjęcia ze ślubu · Galeria klienta"
-              className="mt-1.5 w-full rounded-xl border border-[#C4C7C5] bg-white px-3.5 py-2.5 text-[16px] sm:text-sm text-[#1F1F1F] placeholder-[#747775] focus:border-[#0B57D0] focus:outline-none"
+              className="mt-1.5 w-full rounded-xl border border-[#C4C7C5] bg-white px-3.5 py-2.5 text-[16px] text-[#1F1F1F] placeholder-[#747775] focus:border-[#0B57D0] focus:outline-none sm:text-sm"
             />
           </div>
 
@@ -160,7 +180,7 @@ export function SharedCollectionFormModal({
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="np. Pełna paczka zdjęć do pobrania w formacie ZIP"
-              className="mt-1.5 w-full rounded-xl border border-[#C4C7C5] bg-white px-3.5 py-2 text-[16px] sm:text-sm text-[#1F1F1F] placeholder-[#747775] focus:border-[#0B57D0] focus:outline-none"
+              className="mt-1.5 w-full rounded-xl border border-[#C4C7C5] bg-white px-3.5 py-2.5 text-[16px] text-[#1F1F1F] placeholder-[#747775] focus:border-[#0B57D0] focus:outline-none sm:py-2 sm:text-sm"
             />
           </div>
 
@@ -175,7 +195,7 @@ export function SharedCollectionFormModal({
               <button
                 type="button"
                 onClick={() => setCode(generateShareCode())}
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[#0B57D0] hover:bg-[#EDF2FA]"
+                className="inline-flex min-h-[36px] items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[#0B57D0] hover:bg-[#EDF2FA]"
               >
                 <RefreshCw className="h-3 w-3" />
                 Wygeneruj nowy kod
@@ -189,13 +209,13 @@ export function SharedCollectionFormModal({
                   type="text"
                   value={code}
                   onChange={(e) => setCode(e.target.value.toUpperCase())}
-                  className="w-full rounded-xl border border-[#C4C7C5] bg-[#F8FAFD] py-2.5 pl-9 pr-3 font-mono text-[16px] sm:text-sm font-semibold tracking-wider text-[#1F1F1F] uppercase tabular-nums focus:border-[#0B57D0] focus:bg-white focus:outline-none"
+                  className="w-full rounded-xl border border-[#C4C7C5] bg-[#F8FAFD] py-2.5 pl-9 pr-3 font-mono text-[16px] font-semibold tracking-wider text-[#1F1F1F] uppercase tabular-nums focus:border-[#0B57D0] focus:bg-white focus:outline-none sm:text-sm"
                 />
               </div>
               <button
                 type="button"
                 onClick={() => void handleCopy('code')}
-                className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-[#C4C7C5] bg-white px-3 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
+                className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-[#C4C7C5] bg-white px-3.5 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9] sm:h-10 sm:px-3"
               >
                 {copiedField === 'code' ? (
                   <>
@@ -213,25 +233,37 @@ export function SharedCollectionFormModal({
           </div>
 
           <div className="rounded-xl border border-[#E1E3E1] bg-[#F8FAFD] p-3 text-xs">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-medium text-[#444746]">Adres strony dla gości</span>
-              <button
-                type="button"
-                onClick={() => void handleCopy('link')}
-                className="inline-flex items-center gap-1 font-medium text-[#0B57D0] hover:underline"
-              >
-                {copiedField === 'link' ? (
-                  <>
-                    <Check className="h-3.5 w-3.5 text-[#188038]" />
-                    Skopiowano link
-                  </>
-                ) : (
-                  <>
-                    <Link2 className="h-3.5 w-3.5" />
-                    Kopiuj link bezpośredni
-                  </>
+              <div className="flex items-center gap-2">
+                {canNativeShare && (
+                  <button
+                    type="button"
+                    onClick={() => void handleNativeShare()}
+                    className="inline-flex min-h-[36px] items-center gap-1 rounded-full bg-[#EDF2FA] px-2.5 py-1 font-medium text-[#0B57D0] hover:bg-[#D3E3FD]"
+                  >
+                    <Share2 className="h-3.5 w-3.5" />
+                    <span>Udostępnij</span>
+                  </button>
                 )}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCopy('link')}
+                  className="inline-flex min-h-[36px] items-center gap-1 font-medium text-[#0B57D0] hover:underline"
+                >
+                  {copiedField === 'link' ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-[#188038]" />
+                      Skopiowano link
+                    </>
+                  ) : (
+                    <>
+                      <Link2 className="h-3.5 w-3.5" />
+                      Kopiuj link bezpośredni
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
             <p className="mt-1 truncate font-mono text-[11px] text-[#5F6368]">
               {formattedPreviewUrl}
@@ -245,14 +277,14 @@ export function SharedCollectionFormModal({
               type="button"
               disabled={busy}
               onClick={onClose}
-              className="rounded-full px-4 py-2 text-xs font-medium text-[#0B57D0] hover:bg-[#EDF2FA] disabled:opacity-50"
+              className="inline-flex h-11 items-center rounded-full px-4 text-xs font-medium text-[#0B57D0] hover:bg-[#EDF2FA] disabled:opacity-50 sm:h-10"
             >
               Anuluj
             </button>
             <button
               type="submit"
               disabled={busy}
-              className="inline-flex items-center gap-2 rounded-full bg-[#0B57D0] px-5 py-2 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-60"
+              className="inline-flex h-11 items-center gap-2 rounded-full bg-[#0B57D0] px-5 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-60 sm:h-10"
             >
               {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               {mode === 'create' ? 'Utwórz folder z kodem' : 'Zapisz zmiany'}
@@ -295,9 +327,12 @@ export function AddToSharedCollectionModal({
       role="dialog"
       aria-modal="true"
     >
-      <div className="w-full max-w-md overflow-hidden rounded-t-2xl border border-[#E1E3E1] bg-white shadow-2xl sm:rounded-2xl">
-        <div className="flex items-center justify-between border-b border-[#E1E3E1] px-5 py-4">
-          <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-t-3xl border border-[#E1E3E1] bg-white shadow-2xl sm:rounded-2xl">
+        <div className="flex justify-center pt-2.5 sm:hidden">
+          <div className="h-1 w-10 rounded-full bg-[#C4C7C5]" />
+        </div>
+        <div className="flex items-center justify-between border-b border-[#E1E3E1] px-4 py-3.5 sm:px-5 sm:py-4">
+          <div className="flex min-w-0 items-center gap-2.5">
             <FolderHeart className="h-5 w-5 shrink-0 text-[#0B57D0]" />
             <div className="min-w-0">
               <h3 className="truncate text-[15px] font-semibold text-[#1F1F1F]">
@@ -305,8 +340,8 @@ export function AddToSharedCollectionModal({
               </h3>
               <p className="truncate text-[11px] text-[#5F6368]">
                 {items.length === 1
-                  ? items[0].name
-                  : `Wybrane elementy: ${items.length}`}
+                  ? `${items[0].name} (utworzy się kopia w folderze)`
+                  : `Wybrane elementy: ${items.length} (utworzą się kopie)`}
               </p>
             </div>
           </div>
@@ -315,13 +350,13 @@ export function AddToSharedCollectionModal({
             disabled={busy}
             onClick={onClose}
             aria-label="Zamknij"
-            className="rounded-full p-2 text-[#444746] hover:bg-[#F0F4F9] disabled:opacity-50"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#444746] hover:bg-[#F0F4F9] disabled:opacity-50 sm:h-9 sm:w-9"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="p-4 space-y-3">
+        <div className="space-y-3 overflow-y-auto p-4">
           {collections.length > 0 ? (
             <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
               {collections.map((col) => (
@@ -330,7 +365,7 @@ export function AddToSharedCollectionModal({
                   type="button"
                   disabled={busy}
                   onClick={() => void onSelectCollection(col.id)}
-                  className="flex w-full items-center justify-between gap-3 rounded-xl border border-[#E1E3E1] bg-[#F8FAFD] px-3.5 py-3 text-left transition-colors hover:border-[#0B57D0] hover:bg-[#EDF2FA] disabled:opacity-50"
+                  className="flex min-h-[52px] w-full items-center justify-between gap-3 rounded-xl border border-[#E1E3E1] bg-[#F8FAFD] px-3.5 py-3 text-left transition-colors hover:border-[#0B57D0] hover:bg-[#EDF2FA] disabled:opacity-50"
                 >
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-[13px] font-semibold text-[#1F1F1F]">
@@ -362,7 +397,7 @@ export function AddToSharedCollectionModal({
             type="button"
             disabled={busy}
             onClick={onCreateNewForItems}
-            className="flex w-full items-center justify-center gap-2 rounded-full bg-[#0B57D0] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-60"
+            className="flex h-11 w-full items-center justify-center gap-2 rounded-full bg-[#0B57D0] px-4 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-60 sm:h-10"
           >
             <FolderPlus className="h-4 w-4" />
             <span>Utwórz nowy folder z kodem dla zaznaczonych</span>

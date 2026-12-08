@@ -1868,6 +1868,12 @@ function normalizeSharedCollectionItems(raw: unknown, depth = 0): SharedCollecti
           ? obj.addedAt
           : Date.now(),
       ...(obj.isolated === true ? { isolated: true } : {}),
+      ...(obj.storageOrigin === 'drive-copy' || obj.storageOrigin === 'external'
+        ? { storageOrigin: obj.storageOrigin }
+        : {}),
+      ...(typeof obj.chunkCount === 'number' && Number.isFinite(obj.chunkCount) && obj.chunkCount > 0
+        ? { chunkCount: Math.floor(obj.chunkCount) }
+        : {}),
       ...(children && children.length > 0 ? { children } : {}),
     });
   }
@@ -1883,6 +1889,12 @@ function sanitizeItemsForRtdb(items: SharedCollectionItem[]): Record<string, unk
       addedAt: item.addedAt || Date.now(),
     };
     if (item.isolated === true) clean.isolated = true;
+    if (item.storageOrigin === 'drive-copy' || item.storageOrigin === 'external') {
+      clean.storageOrigin = item.storageOrigin;
+    }
+    if (typeof item.chunkCount === 'number' && Number.isFinite(item.chunkCount) && item.chunkCount > 0) {
+      clean.chunkCount = Math.floor(item.chunkCount);
+    }
     if (item.size) clean.size = item.size;
     if (item.modifiedTime) clean.modifiedTime = item.modifiedTime;
     if (item.thumbnailLink) clean.thumbnailLink = item.thumbnailLink;
@@ -1913,6 +1925,12 @@ function sanitizePublicItemsForRtdb(items: SharedCollectionItem[]): Record<strin
       mimeType: item.mimeType || 'application/octet-stream',
       addedAt: item.addedAt || Date.now(),
     };
+    if (item.storageOrigin === 'drive-copy' || item.storageOrigin === 'external') {
+      clean.storageOrigin = item.storageOrigin;
+    }
+    if (typeof item.chunkCount === 'number' && Number.isFinite(item.chunkCount) && item.chunkCount > 0) {
+      clean.chunkCount = Math.floor(item.chunkCount);
+    }
     if (item.size) clean.size = item.size;
     if (item.modifiedTime) clean.modifiedTime = item.modifiedTime;
     if (item.thumbnailLink) clean.thumbnailLink = item.thumbnailLink;
@@ -1988,6 +2006,7 @@ export interface PublicSharedMediaEntry {
   mimeType: string;
   thumbDataUrl?: string;
   mediaDataUrl?: string;
+  chunkCount?: number;
   updatedAt: number;
 }
 
@@ -2016,6 +2035,7 @@ export async function publishSharedCollectionToPublicRtdb(
   if (prevNorm && prevNorm !== normalizedCode) {
     await remove(ref(publicDb, `dualdrive/publicShares/${prevNorm}`)).catch(() => {});
     await remove(ref(publicDb, `dualdrive/publicMedia/${prevNorm}`)).catch(() => {});
+    await remove(ref(publicDb, `dualdrive/publicMediaChunks/${prevNorm}`)).catch(() => {});
   }
 }
 
@@ -2057,6 +2077,7 @@ export async function removeSharedCollectionFromRtdb(
     const publicDb = getPublicRealtimeDb();
     await remove(ref(publicDb, `dualdrive/publicShares/${norm}`)).catch(() => {});
     await remove(ref(publicDb, `dualdrive/publicMedia/${norm}`)).catch(() => {});
+    await remove(ref(publicDb, `dualdrive/publicMediaChunks/${norm}`)).catch(() => {});
   }
 }
 
@@ -2089,8 +2110,50 @@ export async function savePublicSharedMediaToRtdb(
     mimeType: entry.mimeType || 'application/octet-stream',
     ...(entry.thumbDataUrl ? { thumbDataUrl: entry.thumbDataUrl } : {}),
     ...(entry.mediaDataUrl ? { mediaDataUrl: entry.mediaDataUrl } : {}),
+    ...(typeof entry.chunkCount === 'number' && entry.chunkCount > 0
+      ? { chunkCount: Math.floor(entry.chunkCount) }
+      : {}),
     updatedAt: entry.updatedAt || Date.now(),
   });
+}
+
+export async function savePublicSharedMediaChunkToRtdb(
+  rawCode: string,
+  itemId: string,
+  chunkIndex: number,
+  chunkData: string
+): Promise<void> {
+  const norm = normalizeShareCode(rawCode);
+  if (!norm || !itemId || chunkIndex < 0) return;
+  const publicDb = getPublicRealtimeDb();
+  await set(ref(publicDb, `dualdrive/publicMediaChunks/${norm}/${itemId}/${chunkIndex}`), chunkData);
+}
+
+export async function fetchPublicSharedMediaChunksFromRtdb(
+  rawCode: string,
+  itemId: string
+): Promise<string[] | null> {
+  const norm = normalizeShareCode(rawCode);
+  if (!norm || !itemId) return null;
+  try {
+    const publicDb = getPublicRealtimeDb();
+    const snap = await get(ref(publicDb, `dualdrive/publicMediaChunks/${norm}/${itemId}`));
+    if (!snap.exists()) return null;
+    const val = snap.val();
+    if (Array.isArray(val)) {
+      return val.filter((v): v is string => typeof v === 'string' && v.length > 0);
+    }
+    if (val && typeof val === 'object') {
+      const entries = Object.entries(val as Record<string, unknown>)
+        .map(([k, v]) => ({ idx: Number(k), val: typeof v === 'string' ? v : '' }))
+        .filter((e) => Number.isFinite(e.idx) && e.val.length > 0)
+        .sort((a, b) => a.idx - b.idx);
+      return entries.length > 0 ? entries.map((e) => e.val) : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export async function removePublicSharedMediaItemFromRtdb(
@@ -2101,6 +2164,26 @@ export async function removePublicSharedMediaItemFromRtdb(
   if (!norm || !itemId) return;
   const publicDb = getPublicRealtimeDb();
   await remove(ref(publicDb, `dualdrive/publicMedia/${norm}/${itemId}`)).catch(() => {});
+  await remove(ref(publicDb, `dualdrive/publicMediaChunks/${norm}/${itemId}`)).catch(() => {});
+}
+
+export async function removePublicSharedMediaTreeFromRtdb(
+  rawCode: string,
+  items: SharedCollectionItem[]
+): Promise<void> {
+  const norm = normalizeShareCode(rawCode);
+  if (!norm || !Array.isArray(items) || items.length === 0) return;
+  const ids: string[] = [];
+  const collect = (list: SharedCollectionItem[]) => {
+    for (const it of list) {
+      if (it.id) ids.push(it.id);
+      if (Array.isArray(it.children) && it.children.length > 0) {
+        collect(it.children);
+      }
+    }
+  };
+  collect(items);
+  await Promise.all(ids.map((id) => removePublicSharedMediaItemFromRtdb(norm, id)));
 }
 
 export async function fetchPublicSharedMediaItemFromRtdb(
@@ -2128,6 +2211,9 @@ export async function fetchPublicSharedMediaItemFromRtdb(
         : {}),
       ...(typeof raw.mediaDataUrl === 'string' && raw.mediaDataUrl
         ? { mediaDataUrl: raw.mediaDataUrl }
+        : {}),
+      ...(typeof raw.chunkCount === 'number' && Number.isFinite(raw.chunkCount) && raw.chunkCount > 0
+        ? { chunkCount: Math.floor(raw.chunkCount) }
         : {}),
       updatedAt:
         typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)

@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type { DriveFile } from '../types/drive';
-import { isBrowserOnlyDriveMode } from '../firebase';
+import { isBrowserOnlyDriveMode, normalizeShareCode } from '../firebase';
 import {
   downloadAuthorizedFile,
   getCachedThumbnailUrlForFile,
@@ -33,8 +33,11 @@ import {
   isHeicFile,
   isPreviewableImage,
   isPreviewablePdf,
+  isVideoFile,
 } from '../utils/formatters';
-import { prewarmHeicDecoder } from '../utils/heicDecoder';
+import { convertHeicBlobToJpeg, isRawHeicBlob, prewarmHeicDecoder } from '../utils/heicDecoder';
+import { saveBlobOnDevice, triggerSyncUrlDownload } from '../utils/mobileDownload';
+import { loadPublicMediaBlob } from '../utils/publicShareMedia';
 import { GoogleDriveAudioPlayer } from './GoogleDriveAudioPlayer';
 
 const AUTO_LOAD_ORIGINAL_MAX_BYTES = 15 * 1024 * 1024; // 15 MB
@@ -104,8 +107,9 @@ export function PreviewModal({
   const effectiveMime = getEffectiveMimeType(file.mimeType, file.shortcutDetails);
   const isImg = isPreviewableImage(effectiveMime, file.name);
   const isAudio = !isImg && isAudioFile(effectiveMime, file.name);
-  const isDocPdf = !isImg && !isAudio && isPreviewablePdf(effectiveMime);
-  const isUnsupportedPreview = !isImg && !isAudio && !isDocPdf;
+  const isVideo = !isImg && !isAudio && isVideoFile(effectiveMime, file.name);
+  const isDocPdf = !isImg && !isAudio && !isVideo && isPreviewablePdf(effectiveMime);
+  const isUnsupportedPreview = !isImg && !isAudio && !isVideo && !isDocPdf;
   const isHeic = isHeicFile(effectiveMime, file.name);
   const isNativeImg = isBrowserNativeImage(effectiveMime, file.name);
   const numericSize = Number(file.size) || 0;
@@ -113,8 +117,14 @@ export function PreviewModal({
     isImg && (isNativeImg || isHeic) && numericSize > AUTO_LOAD_ORIGINAL_MAX_BYTES;
   const shouldLoadOriginal =
     isAudio ||
+    isVideo ||
     isDocPdf ||
     (isImg && isNativeImg && (!isLargeOriginal || forceLoadOriginal || zoom > 1.1));
+
+  const isExternalShared = Boolean(
+    file.sharedCollectionCode && (file.storageOrigin === 'external' || file.id.startsWith('ext-'))
+  );
+  const extCodeNorm = file.sharedCollectionCode ? normalizeShareCode(file.sharedCollectionCode) : '';
 
   const {
     Icon: FileTypeIcon,
@@ -124,16 +134,102 @@ export function PreviewModal({
   const encodedId = encodeURIComponent(file.id);
   const browserOnly = isBrowserOnlyDriveMode();
   const directGoogleThumbUrl =
-    isImg && browserOnly && !directThumbFailed
+    !isExternalShared && isImg && browserOnly && !directThumbFailed
       ? getSafeGoogleThumbnailUrl(file.thumbnailLink, 2048)
       : null;
 
-  const cachedStage0 = isImg ? getCachedThumbnailUrlForFile(file.id) : null;
+  const cachedStage0 = !isExternalShared && isImg ? getCachedThumbnailUrlForFile(file.id) : null;
   const skipKnownFailedThumb =
     isHeic && hasThumbnailFailed(file.id) && !cachedStage0;
 
+  const [extThumbUrl, setExtThumbUrl] = useState<string | null>(null);
+  const [extMediaUrl, setExtMediaUrl] = useState<string | null>(null);
+  const [extMediaLoading, setExtMediaLoading] = useState(false);
+  const [extMediaError, setExtMediaError] = useState(false);
+
+  const serverExtStreamUrl =
+    isExternalShared && !browserOnly && extCodeNorm
+      ? `/api/public/shared/${encodeURIComponent(extCodeNorm)}/file/${encodedId}`
+      : null;
+
+  useEffect(() => {
+    if (!isExternalShared || !extCodeNorm || isUnsupportedPreview) {
+      setExtThumbUrl(null);
+      setExtMediaUrl(null);
+      setExtMediaLoading(false);
+      setExtMediaError(false);
+      return;
+    }
+    let cancelled = false;
+    let createdThumbUrl: string | null = null;
+    let createdMediaUrl: string | null = null;
+    setExtThumbUrl(null);
+    setExtMediaUrl(null);
+    setExtMediaError(false);
+
+    // For video in server mode, native <video> streams directly with Range support
+    if (isVideo && serverExtStreamUrl) {
+      setExtMediaUrl(serverExtStreamUrl);
+      setExtMediaLoading(false);
+      return;
+    }
+
+    setExtMediaLoading(true);
+    void (async () => {
+      try {
+        if (isImg) {
+          const thumbBlob = await loadPublicMediaBlob(extCodeNorm, file.id, {
+            preferThumb: true,
+            mimeType: effectiveMime,
+          });
+          if (thumbBlob && !cancelled) {
+            createdThumbUrl = URL.createObjectURL(thumbBlob);
+            setExtThumbUrl(createdThumbUrl);
+          }
+        }
+        let fullBlob = await loadPublicMediaBlob(extCodeNorm, file.id, {
+          preferThumb: false,
+          mimeType: effectiveMime,
+        });
+        if (!fullBlob) {
+          throw new Error('Brak pliku w pamięci folderu z kodem.');
+        }
+        if (await isRawHeicBlob(fullBlob, file.name, effectiveMime)) {
+          fullBlob = await convertHeicBlobToJpeg(fullBlob, {
+            quality: 0.9,
+            maxDimension: 2400,
+          });
+        }
+        if (cancelled) return;
+        createdMediaUrl = URL.createObjectURL(fullBlob);
+        setExtMediaUrl(createdMediaUrl);
+        setExtMediaLoading(false);
+      } catch {
+        if (cancelled) return;
+        setExtMediaLoading(false);
+        setExtMediaError(true);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (createdThumbUrl) URL.revokeObjectURL(createdThumbUrl);
+      if (createdMediaUrl) URL.revokeObjectURL(createdMediaUrl);
+    };
+  }, [
+    isExternalShared,
+    extCodeNorm,
+    file.id,
+    file.name,
+    effectiveMime,
+    isUnsupportedPreview,
+    isImg,
+    isVideo,
+    serverExtStreamUrl,
+  ]);
+
   const fastThumbUrl =
-    isImg && !directGoogleThumbUrl && !skipKnownFailedThumb
+    !isExternalShared && isImg && !directGoogleThumbUrl && !skipKnownFailedThumb
       ? `/api/drive/thumbnail/${encodedId}?size=2048`
       : null;
 
@@ -145,6 +241,7 @@ export function PreviewModal({
   });
 
   const fastThumbUnavailable =
+    isExternalShared ||
     Boolean(directGoogleThumbUrl ? directThumbFailed : false) ||
     skipKnownFailedThumb ||
     (!directGoogleThumbUrl && (fastMedia.error || fastImgFailed));
@@ -152,19 +249,24 @@ export function PreviewModal({
   const shouldLoadHeicOriginal =
     isHeic && (fastThumbUnavailable || forceLoadOriginal || (zoom > 1.1 && !isLargeOriginal));
 
-  const fullPreviewUrl = isUnsupportedPreview
-    ? null
-    : !isImg
-      ? `/api/drive/preview/${encodedId}`
-      : isHeic
-        ? shouldLoadHeicOriginal
-          ? `/api/drive/preview/${encodedId}`
-          : null
-        : isNativeImg && shouldLoadOriginal
-          ? `/api/drive/preview/${encodedId}`
-          : null;
+  const fullPreviewUrl =
+    isExternalShared || isUnsupportedPreview
+      ? null
+      : !isImg
+        ? `/api/drive/preview/${encodedId}`
+        : isHeic
+          ? shouldLoadHeicOriginal
+            ? `/api/drive/preview/${encodedId}`
+            : null
+          : isNativeImg && shouldLoadOriginal
+            ? `/api/drive/preview/${encodedId}`
+            : null;
 
-  const downloadUrl = `/api/drive/preview/${encodedId}?download=1`;
+  const hasDirectCollectionDownload = Boolean(file.sharedCollectionCode && extCodeNorm && !browserOnly);
+  const downloadUrl =
+    file.sharedCollectionCode && extCodeNorm
+      ? `/api/public/shared/${encodeURIComponent(extCodeNorm)}/file/${encodedId}?download=1`
+      : `/api/drive/preview/${encodedId}?download=1`;
 
   const fullMedia = useAuthorizedMediaUrl(fullPreviewUrl, {
     delayMs: isImg && !forceLoadOriginal && !fastThumbUnavailable && zoom <= 1 ? 180 : 0,
@@ -174,13 +276,18 @@ export function PreviewModal({
     maxDimension: forceLoadOriginal ? undefined : 2200,
   });
 
-  const fastLoaded =
-    Boolean(directGoogleThumbUrl && !directThumbFailed) ||
-    Boolean(fastMedia.objectUrl && !fastImgFailed) ||
-    Boolean(cachedStage0 && !stage0ImgFailed);
-  const fastError = fastThumbUnavailable;
-  const fullLoaded = Boolean(fullMedia.objectUrl && !fullImgFailed);
-  const fullError = fullMedia.error || fullImgFailed || (isAudio && audioPlaybackFailed);
+  const fastLoaded = isExternalShared
+    ? Boolean(extThumbUrl && !fastImgFailed)
+    : Boolean(directGoogleThumbUrl && !directThumbFailed) ||
+      Boolean(fastMedia.objectUrl && !fastImgFailed) ||
+      Boolean(cachedStage0 && !stage0ImgFailed);
+  const fastError = isExternalShared ? Boolean(extMediaError && !extThumbUrl) : fastThumbUnavailable;
+  const fullLoaded = isExternalShared
+    ? Boolean(extMediaUrl && !fullImgFailed)
+    : Boolean(fullMedia.objectUrl && !fullImgFailed);
+  const fullError = isExternalShared
+    ? extMediaError || fullImgFailed || (isAudio && audioPlaybackFailed)
+    : fullMedia.error || fullImgFailed || (isAudio && audioPlaybackFailed);
 
   useEffect(() => {
     if (isHeic) {
@@ -190,13 +297,14 @@ export function PreviewModal({
 
   // Prefetch adjacent photos (including pre-decoding adjacent HEIC when thumbnail isn't available)
   useEffect(() => {
-    if (!isImg || (!fastLoaded && !fullLoaded)) return;
+    if (isExternalShared || !isImg || (!fastLoaded && !fullLoaded)) return;
     const targets: Array<{ id?: string | null; item?: DriveFile | null }> = [
       { id: nextFile?.id || nextFileId, item: nextFile },
       { id: prevFile?.id || prevFileId, item: prevFile },
     ];
     for (const target of targets) {
       if (!target.id) continue;
+      if (target.item?.storageOrigin === 'external' || target.id.startsWith('ext-')) continue;
       const targetEnc = encodeURIComponent(target.id);
       const targetItem = target.item;
       const targetEffMime = targetItem
@@ -229,7 +337,7 @@ export function PreviewModal({
         });
       }
     }
-  }, [isImg, fastLoaded, fullLoaded, nextFileId, prevFileId, nextFile, prevFile, browserOnly]);
+  }, [isExternalShared, isImg, fastLoaded, fullLoaded, nextFileId, prevFileId, nextFile, prevFile, browserOnly]);
 
   // Lock background page scroll while lightbox is open
   useEffect(() => {
@@ -257,20 +365,49 @@ export function PreviewModal({
     setOpenMenu(null);
   }, [file.id]);
 
-  const handleTriggerDownload = useCallback(async () => {
+  const handleTriggerDownload = useCallback(() => {
     if (downloading) return;
-    setDownloading(true);
     setDownloadError(null);
-    try {
-      await downloadAuthorizedFile(downloadUrl, file.name);
-    } catch (err) {
-      setDownloadError(
-        err instanceof Error && err.message ? err.message : 'Nie udało się pobrać pliku.'
-      );
-    } finally {
-      setDownloading(false);
+
+    if (file.sharedCollectionCode && extCodeNorm && !browserOnly) {
+      triggerSyncUrlDownload(downloadUrl, file.name);
+      return;
     }
-  }, [downloading, downloadUrl, file.name]);
+
+    setDownloading(true);
+    void (async () => {
+      try {
+        if (isExternalShared && extCodeNorm) {
+          const blob = await loadPublicMediaBlob(extCodeNorm, file.id, {
+            preferThumb: false,
+            mimeType: effectiveMime,
+          });
+          if (blob) {
+            saveBlobOnDevice(blob, file.name);
+            return;
+          }
+          throw new Error('Brak pliku w pamięci.');
+        }
+        await downloadAuthorizedFile(downloadUrl, file.name);
+      } catch (err) {
+        setDownloadError(
+          err instanceof Error && err.message ? err.message : 'Nie udało się pobrać pliku.'
+        );
+      } finally {
+        setDownloading(false);
+      }
+    })();
+  }, [
+    downloading,
+    file.sharedCollectionCode,
+    isExternalShared,
+    extCodeNorm,
+    file.id,
+    file.name,
+    effectiveMime,
+    browserOnly,
+    downloadUrl,
+  ]);
 
   // Global mouse move / up listeners for smooth dragging
   useEffect(() => {
@@ -392,27 +529,37 @@ export function PreviewModal({
     cachedStage0,
   ]);
 
-  const activeImageSrc =
-    (!fullImgFailed && fullMedia.objectUrl) ||
-    (!fastImgFailed && fastMedia.objectUrl) ||
-    (!directThumbFailed && directGoogleThumbUrl) ||
-    (!stage0ImgFailed && cachedStage0) ||
-    null;
+  const resolvedObjectUrl = isExternalShared ? extMediaUrl : fullMedia.objectUrl;
+  const activeImageSrc = isExternalShared
+    ? (!fullImgFailed && extMediaUrl) || (!fastImgFailed && extThumbUrl) || null
+    : (!fullImgFailed && fullMedia.objectUrl) ||
+      (!fastImgFailed && fastMedia.objectUrl) ||
+      (!directThumbFailed && directGoogleThumbUrl) ||
+      (!stage0ImgFailed && cachedStage0) ||
+      null;
 
   const hasPreviewError = isUnsupportedPreview
     ? false
-    : isImg
-      ? !fullPreviewUrl
-        ? fastError && (!cachedStage0 || stage0ImgFailed) && (!directGoogleThumbUrl || directThumbFailed)
-        : fastError && fullError && (!cachedStage0 || stage0ImgFailed) && (!directGoogleThumbUrl || directThumbFailed)
-      : fullError;
+    : isExternalShared
+      ? isImg
+        ? !activeImageSrc && extMediaError && !extMediaLoading
+        : extMediaError
+      : isImg
+        ? !fullPreviewUrl
+          ? fastError && (!cachedStage0 || stage0ImgFailed) && (!directGoogleThumbUrl || directThumbFailed)
+          : fastError && fullError && (!cachedStage0 || stage0ImgFailed) && (!directGoogleThumbUrl || directThumbFailed)
+        : fullError;
 
   const showInitialSpinner =
     isUnsupportedPreview || isAudio
       ? false
-      : isImg
-        ? !fastLoaded && !fullLoaded && !hasPreviewError
-        : !fullLoaded && !fullError;
+      : isExternalShared
+        ? isImg
+          ? !activeImageSrc && !hasPreviewError
+          : !resolvedObjectUrl && !hasPreviewError
+        : isImg
+          ? !fastLoaded && !fullLoaded && !hasPreviewError
+          : !fullLoaded && !fullError;
 
   return (
     <div
@@ -430,7 +577,7 @@ export function PreviewModal({
             <button
               type="button"
               onClick={onClose}
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white/10 text-slate-200 transition-colors hover:bg-white/20 hover:text-white"
+              className="flex h-11 w-11 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-full bg-white/10 text-slate-200 transition-colors hover:bg-white/20 hover:text-white"
               aria-label="Zamknij podgląd"
               title="Zamknij (Esc)"
             >
@@ -478,18 +625,31 @@ export function PreviewModal({
                   </button>
                   {openMenu === 'file' && (
                     <div className="absolute left-0 top-full z-40 mt-1 w-48 rounded-lg border border-slate-700 bg-[#1E1F22] py-1.5 text-xs text-slate-200 shadow-2xl">
-                      <button
-                        type="button"
-                        disabled={downloading}
-                        onClick={() => {
-                          setOpenMenu(null);
-                          void handleTriggerDownload();
-                        }}
-                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10 disabled:opacity-50"
-                      >
-                        <Download className="h-3.5 w-3.5 text-slate-400" />
-                        {downloading ? 'Pobieranie...' : 'Pobierz'}
-                      </button>
+                      {hasDirectCollectionDownload ? (
+                        <a
+                          href={downloadUrl}
+                          download={file.name}
+                          rel="noopener"
+                          onClick={() => setOpenMenu(null)}
+                          className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10"
+                        >
+                          <Download className="h-3.5 w-3.5 text-slate-400" />
+                          Pobierz
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={downloading}
+                          onClick={() => {
+                            setOpenMenu(null);
+                            handleTriggerDownload();
+                          }}
+                          className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-white/10 disabled:opacity-50"
+                        >
+                          <Download className="h-3.5 w-3.5 text-slate-400" />
+                          {downloading ? 'Pobieranie...' : 'Pobierz'}
+                        </button>
+                      )}
                       {(isImg || isDocPdf) && (
                         <button
                           type="button"
@@ -610,20 +770,33 @@ export function PreviewModal({
               </button>
             )}
 
-            <button
-              type="button"
-              disabled={downloading}
-              onClick={() => void handleTriggerDownload()}
-              title="Pobierz"
-              aria-label="Pobierz"
-              className="flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-50"
-            >
-              {downloading ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
+            {hasDirectCollectionDownload ? (
+              <a
+                href={downloadUrl}
+                download={file.name}
+                rel="noopener"
+                title="Pobierz"
+                aria-label="Pobierz"
+                className="flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition-colors hover:bg-white/10 hover:text-white"
+              >
                 <Download className="h-4 w-4" />
-              )}
-            </button>
+              </a>
+            ) : (
+              <button
+                type="button"
+                disabled={downloading}
+                onClick={handleTriggerDownload}
+                title="Pobierz"
+                aria-label="Pobierz"
+                className="flex h-8 w-8 items-center justify-center rounded-full text-slate-200 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-50"
+              >
+                {downloading ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Download className="h-4 w-4" />
+                )}
+              </button>
+            )}
 
             {(isImg || isDocPdf) && (
               <button
@@ -714,7 +887,7 @@ export function PreviewModal({
           onClick={onPrev}
           title="Poprzedni plik (←)"
           aria-label="Poprzedni plik"
-          className="fixed left-2 sm:left-4 top-1/2 z-30 flex h-9 w-9 sm:h-11 sm:w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#1E1F22]/75 sm:bg-[#1E1F22]/90 text-slate-100 shadow-xl transition-colors hover:bg-[#2E3036] hover:text-white disabled:pointer-events-none disabled:opacity-20"
+          className="fixed left-2 sm:left-4 top-1/2 z-30 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#1E1F22]/75 sm:bg-[#1E1F22]/90 text-slate-100 shadow-xl transition-colors hover:bg-[#2E3036] hover:text-white disabled:pointer-events-none disabled:opacity-20"
         >
           <ChevronLeft className="h-5 w-5" />
         </button>
@@ -725,7 +898,7 @@ export function PreviewModal({
           onClick={onNext}
           title="Następny plik (→)"
           aria-label="Następny plik"
-          className="fixed right-2 sm:right-4 top-1/2 z-30 flex h-9 w-9 sm:h-11 sm:w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#1E1F22]/75 sm:bg-[#1E1F22]/90 text-slate-100 shadow-xl transition-colors hover:bg-[#2E3036] hover:text-white disabled:pointer-events-none disabled:opacity-20"
+          className="fixed right-2 sm:right-4 top-1/2 z-30 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#1E1F22]/75 sm:bg-[#1E1F22]/90 text-slate-100 shadow-xl transition-colors hover:bg-[#2E3036] hover:text-white disabled:pointer-events-none disabled:opacity-20"
         >
           <ChevronRight className="h-5 w-5" />
         </button>
@@ -783,11 +956,21 @@ export function PreviewModal({
           </div>
         ) : isAudio ? (
           <GoogleDriveAudioPlayer
-            src={fullMedia.objectUrl}
+            src={resolvedObjectUrl}
             fileName={file.name}
-            loading={!fullMedia.objectUrl && !fullError}
-            loadProgress={fullMedia.progress}
+            loading={!resolvedObjectUrl && !fullError}
+            loadProgress={isExternalShared ? null : fullMedia.progress}
             onError={() => setAudioPlaybackFailed(true)}
+          />
+        ) : isVideo && resolvedObjectUrl ? (
+          <video
+            key={resolvedObjectUrl}
+            src={resolvedObjectUrl}
+            controls
+            playsInline
+            preload="metadata"
+            onError={() => setAudioPlaybackFailed(true)}
+            className="max-h-[78dvh] max-w-[95vw] sm:max-h-[82dvh] sm:max-w-[86vw] rounded-xl bg-black shadow-2xl"
           />
         ) : isImg && activeImageSrc ? (
           <div
@@ -877,6 +1060,14 @@ export function PreviewModal({
               draggable={false}
               referrerPolicy={activeImageSrc === directGoogleThumbUrl ? 'no-referrer' : undefined}
               onError={() => {
+                if (isExternalShared) {
+                  if (extMediaUrl && activeImageSrc === extMediaUrl && !fullImgFailed) {
+                    setFullImgFailed(true);
+                  } else if (extThumbUrl && activeImageSrc === extThumbUrl && !fastImgFailed) {
+                    setFastImgFailed(true);
+                  }
+                  return;
+                }
                 if (fullMedia.objectUrl && activeImageSrc === fullMedia.objectUrl && !fullImgFailed) {
                   setFullImgFailed(true);
                 } else if (
@@ -899,9 +1090,9 @@ export function PreviewModal({
             />
             <div className="pointer-events-auto absolute inset-0" aria-hidden="true" />
           </div>
-        ) : fullMedia.objectUrl ? (
+        ) : resolvedObjectUrl ? (
           <iframe
-            src={fullMedia.objectUrl}
+            src={resolvedObjectUrl}
             title={file.name}
             className="h-full w-full max-w-5xl rounded border border-slate-800 bg-white shadow-2xl"
           />

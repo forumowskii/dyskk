@@ -638,7 +638,23 @@ function isSafeInlineMime(mimeType: string): boolean {
 }
 
 function sanitizeFilenameForHeader(name: string): string {
-  return name.replace(/[\r\n"\\]/g, '_');
+  const ascii = (name || 'plik')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\x20-\x7E]/g, '_')
+    .replace(/[\r\n"\\;]/g, '_')
+    .trim();
+  return ascii || 'plik';
+}
+
+function buildContentDisposition(disposition: 'inline' | 'attachment', rawName: string): string {
+  const cleanRaw = (rawName || 'plik').replace(/[\r\n]/g, '_');
+  const asciiFallback = sanitizeFilenameForHeader(cleanRaw);
+  const encodedUtf8 = encodeURIComponent(cleanRaw).replace(
+    /['()!*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
 }
 
 function formatServerDualDriveZipName(date: Date = new Date()): string {
@@ -2923,8 +2939,57 @@ async function startServer() {
       res.status(400).json({ error: 'Nieprawidłowe ID pliku.' });
       return;
     }
-
     const authUserUid = (req as Request & { authUser?: AuthenticatedUser }).authUser?.uid || 'anon';
+    await streamAuthenticatedDriveFile({
+      fileId,
+      forceDownload,
+      authUserUid,
+      candidates: getDriveCandidatesForReq(req),
+      saAuth: getAuthFromReq(req),
+      req,
+      res,
+    });
+  });
+
+  interface DriveDownloadTicket {
+    expiresAt: number;
+    saAuth: GoogleAuthClient | null;
+    kind: 'file' | 'zip';
+    fileId?: string;
+    fileCandidates?: DriveCandidate[];
+    zipFileName?: string;
+    zipItems?: Array<{
+      id: string;
+      name: string;
+      mimeType: string;
+      sourceAccountId?: string;
+      oauthToken?: string;
+      shortcutDetails?: { targetId?: string; targetMimeType?: string };
+      candidates: DriveCandidate[];
+    }>;
+  }
+
+  const driveDownloadTickets = new Map<string, DriveDownloadTicket>();
+
+  function pruneExpiredDownloadTickets() {
+    const now = Date.now();
+    for (const [key, ticket] of driveDownloadTickets.entries()) {
+      if (ticket.expiresAt < now) {
+        driveDownloadTickets.delete(key);
+      }
+    }
+  }
+
+  async function streamAuthenticatedDriveFile(params: {
+    fileId: string;
+    forceDownload: boolean;
+    authUserUid: string;
+    candidates: DriveCandidate[];
+    saAuth: GoogleAuthClient | null;
+    req: Request;
+    res: Response;
+  }): Promise<void> {
+    const { fileId, forceDownload, authUserUid, candidates, saAuth, req, res } = params;
     const previewCacheKey = `${authUserUid}:${fileId}`;
 
     if (!forceDownload) {
@@ -2933,7 +2998,7 @@ async function startServer() {
         res.setHeader('Content-Type', cachedPreview.contentType);
         res.setHeader(
           'Content-Disposition',
-          `inline; filename="${sanitizeFilenameForHeader(cachedPreview.fileName)}"`
+          buildContentDisposition('inline', cachedPreview.fileName)
         );
         res.setHeader('Content-Length', String(cachedPreview.buffer.length));
         res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -2942,9 +3007,6 @@ async function startServer() {
         return;
       }
     }
-
-    const candidates = getDriveCandidatesForReq(req);
-    const saAuth = getAuthFromReq(req);
     const upstreamAbort = new AbortController();
     req.on('close', () => {
       if (!res.writableEnded) {
@@ -3106,7 +3168,7 @@ async function startServer() {
       res.setHeader('Content-Type', headerMime);
       res.setHeader(
         'Content-Disposition',
-        `${disposition}; filename="${sanitizeFilenameForHeader(fileName)}"`
+        buildContentDisposition(disposition, fileName)
       );
       if (contentLengthHeader) {
         res.setHeader('Content-Length', contentLengthHeader);
@@ -3167,7 +3229,7 @@ async function startServer() {
         res.status(parsed.status).json({ error: parsed.message });
       }
     }
-  });
+  }
 
   // Compute recursive folder tree snapshot for Shared Collections & ZIP export
   interface ServerSharedItem {
@@ -3180,6 +3242,8 @@ async function startServer() {
     webViewLink?: string;
     sourceAccountId?: string;
     isolated?: boolean;
+    storageOrigin?: 'drive-copy' | 'external';
+    chunkCount?: number;
     shortcutDetails?: {
       targetId?: string;
       targetMimeType?: string;
@@ -3280,6 +3344,14 @@ async function startServer() {
           ? { sourceAccountId: obj.sourceAccountId.slice(0, 128) }
           : {}),
         ...(obj.isolated === true ? { isolated: true } : {}),
+        ...(obj.storageOrigin === 'drive-copy' || obj.storageOrigin === 'external'
+          ? { storageOrigin: obj.storageOrigin }
+          : {}),
+        ...(typeof obj.chunkCount === 'number' &&
+        Number.isFinite(obj.chunkCount) &&
+        obj.chunkCount > 0
+          ? { chunkCount: Math.floor(obj.chunkCount) }
+          : {}),
         ...(shortcutTargetId || shortcutTargetMimeType
           ? {
               shortcutDetails: {
@@ -3537,7 +3609,7 @@ async function startServer() {
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="${sanitizeFilenameForHeader(zipFileName)}"`
+      buildContentDisposition('attachment', zipFileName)
     );
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, no-store');
@@ -3720,6 +3792,48 @@ async function startServer() {
     return candidates;
   }
 
+  function sliceBufferWithRange(
+    buffer: Buffer,
+    contentType: string,
+    rangeHeader?: string
+  ): {
+    stream: Readable;
+    contentType: string;
+    contentLength: string;
+    contentRange?: string;
+    status: number;
+  } {
+    const total = buffer.length;
+    if (rangeHeader && rangeHeader.startsWith('bytes=') && total > 0) {
+      const rangeSpec = rangeHeader.slice(6).split(',')[0]?.trim() || '';
+      const [startStr, endStr] = rangeSpec.split('-');
+      let start = startStr ? Number(startStr) : 0;
+      let end = endStr ? Number(endStr) : total - 1;
+      if (!startStr && endStr) {
+        const suffixLen = Number(endStr);
+        start = Number.isFinite(suffixLen) ? Math.max(0, total - suffixLen) : 0;
+        end = total - 1;
+      }
+      if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < total) {
+        const clampedEnd = Math.min(total - 1, end);
+        const sliced = buffer.subarray(start, clampedEnd + 1);
+        return {
+          stream: Readable.from(sliced),
+          contentType,
+          contentLength: String(sliced.length),
+          contentRange: `bytes ${start}-${clampedEnd}/${total}`,
+          status: 206,
+        };
+      }
+    }
+    return {
+      stream: Readable.from(buffer),
+      contentType,
+      contentLength: String(total),
+      status: 200,
+    };
+  }
+
   async function fetchPublicMediaBufferFromRtdb(
     code: string,
     fileId: string,
@@ -3736,13 +3850,40 @@ async function startServer() {
       if (!resp.ok) return null;
       const raw = (await resp.json()) as Record<string, unknown> | null;
       if (!raw || typeof raw !== 'object') return null;
-      const dataUrl = preferThumb
-        ? (typeof raw.thumbDataUrl === 'string' && raw.thumbDataUrl) ||
-          (typeof raw.mediaDataUrl === 'string' && raw.mediaDataUrl) ||
-          ''
-        : (typeof raw.mediaDataUrl === 'string' && raw.mediaDataUrl) ||
+
+      let dataUrl = '';
+      if (preferThumb) {
+        dataUrl =
           (typeof raw.thumbDataUrl === 'string' && raw.thumbDataUrl) ||
+          (typeof raw.mediaDataUrl === 'string' && raw.mediaDataUrl) ||
           '';
+      } else {
+        dataUrl = typeof raw.mediaDataUrl === 'string' && raw.mediaDataUrl ? raw.mediaDataUrl : '';
+        if (!dataUrl && typeof raw.chunkCount === 'number' && raw.chunkCount > 0) {
+          const chunksResp = await fetch(
+            `${PUBLIC_FIREBASE_RTDB_URL}/dualdrive/publicMediaChunks/${encodeURIComponent(
+              norm
+            )}/${encodeURIComponent(fileId)}.json`
+          );
+          if (chunksResp.ok) {
+            const chunksRaw = (await chunksResp.json()) as unknown;
+            if (Array.isArray(chunksRaw)) {
+              dataUrl = chunksRaw.filter((c): c is string => typeof c === 'string').join('');
+            } else if (chunksRaw && typeof chunksRaw === 'object') {
+              dataUrl = Object.entries(chunksRaw as Record<string, unknown>)
+                .map(([k, v]) => ({ idx: Number(k), val: typeof v === 'string' ? v : '' }))
+                .filter((e) => Number.isFinite(e.idx) && e.val.length > 0)
+                .sort((a, b) => a.idx - b.idx)
+                .map((e) => e.val)
+                .join('');
+            }
+          }
+        }
+        if (!dataUrl && typeof raw.thumbDataUrl === 'string' && raw.thumbDataUrl) {
+          dataUrl = raw.thumbDataUrl;
+        }
+      }
+
       if (!dataUrl || !dataUrl.startsWith('data:')) return null;
       const commaIdx = dataUrl.indexOf(',');
       if (commaIdx === -1) return null;
@@ -3777,6 +3918,15 @@ async function startServer() {
     status?: number;
     exportExt?: string;
   }> {
+    const isExternalOnly = item.storageOrigin === 'external' || item.id.startsWith('ext-');
+    if (isExternalOnly) {
+      const rtdbMedia = await fetchPublicMediaBufferFromRtdb(collection.code, item.id, false);
+      if (rtdbMedia) {
+        return sliceBufferWithRange(rtdbMedia.buffer, rtdbMedia.contentType, rangeHeader);
+      }
+      throw new Error('Nie znaleziono pliku w pamięci udostępnionego folderu.');
+    }
+
     const targetId =
       item.mimeType === SHORTCUT_MIME &&
       item.shortcutDetails?.targetId &&
@@ -3865,11 +4015,7 @@ async function startServer() {
 
     const rtdbMedia = await fetchPublicMediaBufferFromRtdb(collection.code, item.id, false);
     if (rtdbMedia) {
-      return {
-        stream: Readable.from(rtdbMedia.buffer),
-        contentType: rtdbMedia.contentType,
-        contentLength: String(rtdbMedia.buffer.length),
-      };
+      return sliceBufferWithRange(rtdbMedia.buffer, rtdbMedia.contentType, rangeHeader);
     }
 
     throw new Error('Nie udało się odczytać pliku z Dysku Google.');
@@ -4087,6 +4233,250 @@ async function startServer() {
     }
   });
 
+  // Short-lived download tickets so iOS Safari & Android Chrome can use native browser downloads
+  app.post('/api/drive/download-ticket', requireDrive, (req: Request, res: Response) => {
+    pruneExpiredDownloadTickets();
+    const kind = req.body?.kind === 'zip' ? 'zip' : 'file';
+    const saAuth = getAuthFromReq(req);
+
+    if (kind === 'file') {
+      const fileId = typeof req.body?.fileId === 'string' ? req.body.fileId.trim() : '';
+      if (!isValidDriveId(fileId) || fileId === 'root') {
+        res.status(400).json({ error: 'Nieprawidłowe ID pliku.' });
+        return;
+      }
+      const ticketId = crypto.randomBytes(20).toString('hex');
+      driveDownloadTickets.set(ticketId, {
+        kind: 'file',
+        fileId,
+        fileCandidates: getDriveCandidatesForReq(req, sanitizeOAuthToken(req.body?.oauthToken)),
+        saAuth,
+        expiresAt: Date.now() + 180_000,
+      });
+      res.json({ ticketUrl: `/api/download-ticket/${ticketId}` });
+      return;
+    }
+
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    const tokensByAccountId =
+      req.body?.tokensByAccountId && typeof req.body.tokensByAccountId === 'object'
+        ? (req.body.tokensByAccountId as Record<string, unknown>)
+        : {};
+    const requestedZipName =
+      typeof req.body?.zipName === 'string' && req.body.zipName.trim()
+        ? req.body.zipName.trim().slice(0, 120)
+        : formatServerDualDriveZipName();
+    const zipFileName = requestedZipName.toLowerCase().endsWith('.zip')
+      ? requestedZipName
+      : `${requestedZipName}.zip`;
+
+    const zipItems: NonNullable<DriveDownloadTicket['zipItems']> = rawItems
+      .filter((x: unknown): x is Record<string, unknown> =>
+        Boolean(x && typeof x === 'object' && isValidDriveId((x as { id?: unknown }).id))
+      )
+      .slice(0, 200)
+      .map((x: Record<string, unknown>) => {
+        const sourceAccountId =
+          typeof x.sourceAccountId === 'string' ? x.sourceAccountId : undefined;
+        const explicitTok = typeof x.oauthToken === 'string' ? x.oauthToken : undefined;
+        const tokFromMap =
+          sourceAccountId && typeof tokensByAccountId[sourceAccountId] === 'string'
+            ? (tokensByAccountId[sourceAccountId] as string)
+            : null;
+        return {
+          id: String(x.id),
+          name: typeof x.name === 'string' && x.name.trim() ? x.name : 'plik',
+          mimeType: typeof x.mimeType === 'string' ? x.mimeType : 'application/octet-stream',
+          sourceAccountId,
+          oauthToken: explicitTok,
+          shortcutDetails:
+            x.shortcutDetails && typeof x.shortcutDetails === 'object'
+              ? (x.shortcutDetails as { targetId?: string; targetMimeType?: string })
+              : undefined,
+          candidates: getDriveCandidatesForReq(req, sanitizeOAuthToken(explicitTok) || tokFromMap),
+        };
+      });
+
+    if (zipItems.length === 0) {
+      res.status(400).json({ error: 'Brak elementów do spakowania w ZIP.' });
+      return;
+    }
+
+    const ticketId = crypto.randomBytes(20).toString('hex');
+    driveDownloadTickets.set(ticketId, {
+      kind: 'zip',
+      zipFileName,
+      zipItems,
+      saAuth,
+      expiresAt: Date.now() + 180_000,
+    });
+    res.json({ ticketUrl: `/api/download-ticket/${ticketId}` });
+  });
+
+  app.get('/api/download-ticket/:ticketId', async (req: Request, res: Response) => {
+    pruneExpiredDownloadTickets();
+    const ticketId = (req.params.ticketId || '').trim();
+    const ticket = driveDownloadTickets.get(ticketId);
+    if (!ticket || ticket.expiresAt < Date.now()) {
+      res.status(404).json({ error: 'Link pobierania wygasł. Spróbuj ponownie.' });
+      return;
+    }
+
+    if (ticket.kind === 'file' && ticket.fileId) {
+      await streamAuthenticatedDriveFile({
+        fileId: ticket.fileId,
+        forceDownload: true,
+        authUserUid: 'ticket',
+        candidates: ticket.fileCandidates || [],
+        saAuth: ticket.saAuth,
+        req,
+        res,
+      });
+      return;
+    }
+
+    const zipItems = ticket.zipItems || [];
+    const zipFileName = ticket.zipFileName || `${formatServerDualDriveZipName()}.zip`;
+    const entries: Array<{ archivePath: string; openStream: () => Promise<Readable> }> = [];
+    const MAX_ZIP_FILES = 1500;
+
+    const pushTicketFileEntry = (
+      fileId: string,
+      archivePath: string,
+      mimeType: string,
+      candidates: DriveCandidate[]
+    ) => {
+      if (entries.length >= MAX_ZIP_FILES) return;
+      const exportSpec = GOOGLE_EXPORT_MAP[mimeType];
+      const finalArchivePath =
+        exportSpec && !archivePath.toLowerCase().endsWith(exportSpec.extension)
+          ? `${archivePath}${exportSpec.extension}`
+          : archivePath;
+      entries.push({
+        archivePath: finalArchivePath,
+        openStream: async () => {
+          const { result } = await runDriveReadWithFallback(
+            candidates,
+            async ({ drive, oauthToken }) => {
+              if (exportSpec) {
+                const expRes = await drive.files.export(
+                  { fileId, mimeType: exportSpec.mimeType },
+                  { responseType: 'stream' }
+                );
+                return expRes.data as unknown as Readable;
+              }
+              const token =
+                oauthToken ||
+                (ticket.saAuth ? await getCachedGoogleAccessToken(ticket.saAuth) : null);
+              if (token) {
+                const upstream = await fetch(
+                  `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+                    fileId
+                  )}?alt=media&supportsAllDrives=true`,
+                  { headers: { Authorization: `Bearer ${token}` } }
+                );
+                if (!upstream.ok || !upstream.body) {
+                  const err = new Error(`HTTP ${upstream.status}`) as Error & { status?: number };
+                  err.status = upstream.status;
+                  throw err;
+                }
+                return Readable.fromWeb(
+                  upstream.body as unknown as import('stream/web').ReadableStream
+                );
+              }
+              const mediaRes = await drive.files.get(
+                { fileId, alt: 'media', supportsAllDrives: true },
+                { responseType: 'stream' }
+              );
+              return mediaRes.data as unknown as Readable;
+            }
+          );
+          return result;
+        },
+      });
+    };
+
+    const expandTicketFolder = async (
+      folderId: string,
+      prefixPath: string,
+      candidates: DriveCandidate[],
+      visited = new Set<string>()
+    ) => {
+      if (visited.has(folderId) || entries.length >= MAX_ZIP_FILES) return;
+      visited.add(folderId);
+      const { result: children } = await runDriveReadWithFallback(candidates, async ({ drive }) => {
+        const list: drive_v3.Schema$File[] = [];
+        let pageToken: string | undefined;
+        do {
+          const listRes = await listDriveFilesPage(
+            drive,
+            `'${folderId}' in parents and trashed = false`,
+            'nextPageToken, files(id, name, mimeType, shortcutDetails(targetId, targetMimeType))',
+            pageToken,
+            1000
+          );
+          list.push(...(listRes.data.files || []));
+          pageToken = listRes.data.nextPageToken || undefined;
+        } while (pageToken && list.length < MAX_ZIP_FILES);
+        return list;
+      });
+      for (const child of children) {
+        if (!child.id || entries.length >= MAX_ZIP_FILES) break;
+        const childMime =
+          child.mimeType === SHORTCUT_MIME && child.shortcutDetails?.targetMimeType
+            ? child.shortcutDetails.targetMimeType
+            : child.mimeType || 'application/octet-stream';
+        const childTargetId =
+          child.mimeType === SHORTCUT_MIME &&
+          child.shortcutDetails?.targetId &&
+          isValidDriveId(child.shortcutDetails.targetId)
+            ? child.shortcutDetails.targetId
+            : child.id;
+        const childName = sanitizeZipSegment(child.name || 'plik');
+        const childPath = prefixPath ? `${prefixPath}/${childName}` : childName;
+        if (childMime === FOLDER_MIME) {
+          await expandTicketFolder(childTargetId, childPath, candidates, visited);
+        } else {
+          pushTicketFileEntry(childTargetId, childPath, childMime, candidates);
+        }
+      }
+    };
+
+    try {
+      for (const item of zipItems) {
+        if (entries.length >= MAX_ZIP_FILES) break;
+        const effMime =
+          item.mimeType === SHORTCUT_MIME && item.shortcutDetails?.targetMimeType
+            ? item.shortcutDetails.targetMimeType
+            : item.mimeType || 'application/octet-stream';
+        const effId =
+          item.mimeType === SHORTCUT_MIME &&
+          item.shortcutDetails?.targetId &&
+          isValidDriveId(item.shortcutDetails.targetId)
+            ? item.shortcutDetails.targetId
+            : item.id;
+        const safeName = sanitizeZipSegment(item.name || 'plik');
+        if (effMime === FOLDER_MIME) {
+          await expandTicketFolder(effId, safeName, item.candidates);
+        } else {
+          pushTicketFileEntry(effId, safeName, effMime, item.candidates);
+        }
+      }
+      if (entries.length === 0) {
+        res.status(404).json({ error: 'Wybrane foldery są puste — brak plików do pobrania.' });
+        return;
+      }
+      await pipeZipEntriesToResponse(res, zipFileName, entries, req);
+    } catch (err) {
+      const parsed = extractDriveErrorMessage(err);
+      if (!res.headersSent) {
+        res.status(parsed.status).json({ error: parsed.message });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
   // Read owner's Shared Collections from server store (boot hydration fallback)
   app.get('/api/shared-collections/mine', requireAuth, (req: Request, res: Response) => {
     const authUser = (req as Request & { authUser?: AuthenticatedUser }).authUser;
@@ -4187,14 +4577,17 @@ async function startServer() {
 
   // Public unauthenticated API for /shared/:code (with Firebase RTDB publicShares fallback)
   async function resolvePublicCollectionAsync(
-    codeParam: string
+    codeParam: string,
+    forceRefresh = false
   ): Promise<ServerSharedCollection | null> {
     const norm = normalizeShareCodeServer(codeParam);
     if (!isValidShareCodeServer(norm)) return null;
-    const colId = sharedCodeToId.get(norm);
-    if (colId) {
-      const memHit = sharedCollectionsById.get(colId);
-      if (memHit) return memHit;
+    if (!forceRefresh) {
+      const colId = sharedCodeToId.get(norm);
+      if (colId) {
+        const memHit = sharedCollectionsById.get(colId);
+        if (memHit) return memHit;
+      }
     }
 
     // Fallback: look up public index in dedicated dysk-public Firebase Realtime Database
@@ -4308,6 +4701,20 @@ async function startServer() {
         : allowedItem.id;
 
     try {
+      if (allowedItem.storageOrigin === 'external' || allowedItem.id.startsWith('ext-')) {
+        const rtdbThumb = await fetchPublicMediaBufferFromRtdb(col.code, fileId, true);
+        if (rtdbThumb) {
+          setCachedThumbBuffer(cacheKey, rtdbThumb.buffer, rtdbThumb.contentType);
+          res.setHeader('Content-Type', rtdbThumb.contentType);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'public, max-age=1800');
+          res.send(rtdbThumb.buffer);
+          return;
+        }
+        res.status(404).end();
+        return;
+      }
+
       // 1) Try Google Drive public thumbnail endpoint
       const thumbCandidates: string[] = [];
       if (allowedItem.thumbnailLink && isTrustedGoogleThumbnailUrl(allowedItem.thumbnailLink)) {
@@ -4391,17 +4798,26 @@ async function startServer() {
   });
 
   app.get('/api/public/shared/:code/file/:fileId', async (req: Request, res: Response) => {
-    const col = await resolvePublicCollectionAsync(req.params.code || '');
+    const codeParam = req.params.code || '';
     const fileId = req.params.fileId;
     const forceDownload = req.query.download === '1';
     const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
 
-    if (!col || !isValidDriveId(fileId) || fileId === 'root') {
+    if (!isValidDriveId(fileId) || fileId === 'root') {
       res.status(404).json({ error: 'Nie znaleziono pliku w tym udostępnieniu.' });
       return;
     }
 
-    const allowedItem = findItemInCollection(col.items, fileId);
+    let col = await resolvePublicCollectionAsync(codeParam);
+    let allowedItem = col ? findItemInCollection(col.items, fileId) : null;
+    if (!allowedItem) {
+      col = await resolvePublicCollectionAsync(codeParam, true);
+      allowedItem = col ? findItemInCollection(col.items, fileId) : null;
+    }
+    if (!col) {
+      res.status(404).json({ error: 'Nie znaleziono pliku w tym udostępnieniu.' });
+      return;
+    }
     if (!allowedItem) {
       res.status(403).json({ error: 'Brak dostępu do tego pliku.' });
       return;
@@ -4437,7 +4853,7 @@ async function startServer() {
       res.setHeader('Content-Type', headerMime);
       res.setHeader(
         'Content-Disposition',
-        `${disposition}; filename="${sanitizeFilenameForHeader(outName)}"`
+        buildContentDisposition(disposition, outName)
       );
       if (opened.contentLength) {
         res.setHeader('Content-Length', opened.contentLength);
@@ -4462,12 +4878,7 @@ async function startServer() {
   });
 
   app.get('/api/public/shared/:code/zip', async (req: Request, res: Response) => {
-    const col = await resolvePublicCollectionAsync(req.params.code || '');
-    if (!col) {
-      res.status(404).json({ error: 'Nie znaleziono udostępnionego folderu.' });
-      return;
-    }
-
+    const codeParam = req.params.code || '';
     const folderIdParam =
       typeof req.query.folderId === 'string' ? req.query.folderId.trim() : '';
     const idsParam = typeof req.query.ids === 'string' ? req.query.ids.trim() : '';
@@ -4476,6 +4887,19 @@ async function startServer() {
     const requestedIds = idsParam
       ? new Set(idsParam.split(',').map((s) => s.trim()).filter(isValidDriveId))
       : null;
+
+    let col = await resolvePublicCollectionAsync(codeParam);
+    if (
+      col &&
+      ((folderIdParam && isValidDriveId(folderIdParam) && !findItemInCollection(col.items, folderIdParam)) ||
+        (requestedIds && requestedIds.size > 0 && Array.from(requestedIds).some((id) => !findItemInCollection(col!.items, id))))
+    ) {
+      col = (await resolvePublicCollectionAsync(codeParam, true)) || col;
+    }
+    if (!col) {
+      res.status(404).json({ error: 'Nie znaleziono udostępnionego folderu.' });
+      return;
+    }
 
     let rootItems: ServerSharedItem[] = col.items;
     let zipBaseName = requestedZipParam || formatServerDualDriveZipName();
@@ -4519,7 +4943,11 @@ async function startServer() {
 
         if (effMime === FOLDER_MIME) {
           let children = item.children;
-          if (!Array.isArray(children) || children.length === 0) {
+          if (
+            (!Array.isArray(children) || children.length === 0) &&
+            item.storageOrigin !== 'external' &&
+            !item.id.startsWith('ext-')
+          ) {
             const effId =
               item.mimeType === SHORTCUT_MIME &&
               item.shortcutDetails?.targetId &&

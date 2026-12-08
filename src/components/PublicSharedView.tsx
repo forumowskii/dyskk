@@ -12,6 +12,7 @@ import {
   LogOut,
   Minus,
   Plus,
+  Share2,
   X,
 } from 'lucide-react';
 import { AppLogo } from './AppLogo';
@@ -23,8 +24,7 @@ import {
 } from '../firebase';
 import {
   buildPublicSharedZipBlob,
-  dataUrlToBlob,
-  getCachedPublicMediaEntry,
+  loadPublicMediaBlob,
 } from '../utils/publicShareMedia';
 import type { PublicSharedCollection, SharedCollectionItem } from '../types/drive';
 import {
@@ -38,9 +38,17 @@ import {
   isHeicFile,
   isPreviewableImage,
   isPreviewablePdf,
+  isVideoFile,
 } from '../utils/formatters';
 import { convertHeicBlobToJpeg, isRawHeicBlob } from '../utils/heicDecoder';
+import { saveBlobOnDevice, triggerSyncUrlDownload } from '../utils/mobileDownload';
 import { GoogleDriveAudioPlayer } from './GoogleDriveAudioPlayer';
+import {
+  MultiFileDownloadModal,
+  ReadyDownloadBanner,
+  type NonZipDownloadTarget,
+} from './MultiFileDownloadModal';
+import { PWAInstallButton } from './PWAInstallButton';
 
 function extractCodeFromLocation(): string {
   if (typeof window === 'undefined') return '';
@@ -97,6 +105,21 @@ function countAllItems(items: SharedCollectionItem[]): { count: number; totalByt
     }
   }
   return { count, totalBytes };
+}
+
+function flattenCollectionFiles(items: SharedCollectionItem[]): SharedCollectionItem[] {
+  const result: SharedCollectionItem[] = [];
+  const walk = (nodes: SharedCollectionItem[]) => {
+    for (const node of nodes) {
+      if (isFolder(node.mimeType, node.shortcutDetails)) {
+        if (Array.isArray(node.children)) walk(node.children);
+      } else {
+        result.push(node);
+      }
+    }
+  };
+  walk(items);
+  return result;
 }
 
 function usePublicMediaBlob(
@@ -168,12 +191,16 @@ function usePublicMediaBlob(
         let blob: Blob | null = null;
 
         if (code && itemId) {
-          const cachedEntry = await getCachedPublicMediaEntry(code, itemId).catch(() => null);
-          const dataUrl = preferThumb
-            ? cachedEntry?.thumbDataUrl || cachedEntry?.mediaDataUrl
-            : cachedEntry?.mediaDataUrl || cachedEntry?.thumbDataUrl;
-          if (dataUrl) {
-            blob = dataUrlToBlob(dataUrl, mimeType);
+          blob = await loadPublicMediaBlob(code, itemId, {
+            preferThumb,
+            mimeType,
+          }).catch(() => null);
+          if (blob && (await isRawHeicBlob(blob, fileName, mimeType))) {
+            blob = await convertHeicBlobToJpeg(blob, {
+              quality: 0.88,
+              maxDimension,
+              signal: abortController.signal,
+            });
           }
         }
 
@@ -223,6 +250,7 @@ function PublicItemCard({
   onToggleSelect,
   onOpen,
   onDownloadZipFolder,
+  onDownloadFolderFiles,
   onDownloadFile,
 }: {
   code: string;
@@ -231,6 +259,7 @@ function PublicItemCard({
   onToggleSelect: () => void;
   onOpen: () => void;
   onDownloadZipFolder: () => void;
+  onDownloadFolderFiles: () => void;
   onDownloadFile: () => void;
 }) {
   const folder = isFolder(item.mimeType, item.shortcutDetails);
@@ -243,13 +272,14 @@ function PublicItemCard({
   );
 
   const browserOnly = isBrowserOnlyDriveMode();
+  const isExternal = item.storageOrigin === 'external' || item.id.startsWith('ext-');
   const normCode = normalizeShareCode(code);
   const thumbApiUrl =
     isImg && !browserOnly
       ? `/api/public/shared/${encodeURIComponent(normCode)}/thumb/${encodeURIComponent(item.id)}?size=480`
       : null;
   const fallbackThumbUrl =
-    isImg
+    isImg && !isExternal
       ? browserOnly
         ? getSafeGoogleThumbnailUrl(item.thumbnailLink, 480)
         : isHeicFile(effMime, item.name)
@@ -315,26 +345,41 @@ function PublicItemCard({
           </button>
         </div>
 
-        <div className="mt-3 flex items-center justify-between gap-2 border-t border-[#E1E3E1] pt-2.5">
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-1.5 border-t border-[#E1E3E1] pt-2.5">
           <button
             type="button"
             onClick={onOpen}
-            className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#EDF2FA] px-3 text-xs font-medium text-[#0B57D0] hover:bg-[#D3E3FD]"
+            className="inline-flex h-11 items-center gap-1.5 rounded-full bg-[#EDF2FA] px-3 text-xs font-medium text-[#0B57D0] hover:bg-[#D3E3FD] sm:h-9"
           >
             <FolderOpen className="h-3.5 w-3.5" />
             <span>Otwórz</span>
           </button>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onDownloadZipFolder();
-            }}
-            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
-          >
-            <Archive className="h-3.5 w-3.5 text-[#444746]" />
-            <span>ZIP</span>
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDownloadFolderFiles();
+              }}
+              title="Pobierz pliki z folderu bez ZIP"
+              className="inline-flex h-11 items-center gap-1 rounded-full border border-[#C4C7C5] bg-white px-3 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9] sm:h-9"
+            >
+              <Download className="h-3.5 w-3.5 text-[#0B57D0]" />
+              <span>Pliki</span>
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDownloadZipFolder();
+              }}
+              title="Pobierz folder jako archiwum ZIP"
+              className="inline-flex h-11 items-center gap-1 rounded-full border border-[#C4C7C5] bg-white px-3 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9] sm:h-9"
+            >
+              <Archive className="h-3.5 w-3.5 text-[#444746]" />
+              <span>ZIP</span>
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -392,22 +437,38 @@ function PublicItemCard({
         </button>
       </div>
 
-      <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+      <div className="flex items-center justify-between gap-1.5 px-3 py-2">
         <button type="button" onClick={onOpen} className="min-w-0 flex-1 text-left">
           <p className="truncate text-[13px] font-medium text-[#1F1F1F]">{item.name}</p>
           <p className="mt-0.5 text-[11px] text-[#5F6368] tabular-nums">
             {item.size ? formatBytes(item.size) : 'Plik'}
           </p>
         </button>
-        <button
-          type="button"
-          onClick={onDownloadFile}
-          title="Pobierz plik"
-          aria-label={`Pobierz ${item.name}`}
-          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#444746] hover:bg-[#E9EEF6] hover:text-[#0B57D0]"
-        >
-          <Download className="h-4 w-4" />
-        </button>
+        {!browserOnly && normCode ? (
+          <a
+            href={`/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(
+              item.id
+            )}?download=1`}
+            download={item.name}
+            rel="noopener"
+            onClick={(e) => e.stopPropagation()}
+            title="Pobierz plik"
+            aria-label={`Pobierz ${item.name}`}
+            className="flex h-11 w-11 -mr-1.5 shrink-0 items-center justify-center rounded-full text-[#444746] hover:bg-[#E9EEF6] hover:text-[#0B57D0] sm:mr-0 sm:h-9 sm:w-9"
+          >
+            <Download className="h-4 w-4" />
+          </a>
+        ) : (
+          <button
+            type="button"
+            onClick={onDownloadFile}
+            title="Pobierz plik"
+            aria-label={`Pobierz ${item.name}`}
+            className="flex h-11 w-11 -mr-1.5 shrink-0 items-center justify-center rounded-full text-[#444746] hover:bg-[#E9EEF6] hover:text-[#0B57D0] sm:mr-0 sm:h-9 sm:w-9"
+          >
+            <Download className="h-4 w-4" />
+          </button>
+        )}
       </div>
     </div>
   );
@@ -438,11 +499,14 @@ function PublicPreviewLightbox({
 }) {
   const [zoom, setZoom] = useState(1);
   const [audioStreamError, setAudioStreamError] = useState(false);
+  const [videoStreamError, setVideoStreamError] = useState(false);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const effMime = getEffectiveMimeType(item.mimeType, item.shortcutDetails);
   const isImg = isPreviewableImage(effMime, item.name);
   const isAudio = !isImg && isAudioFile(effMime, item.name);
-  const isPdf = !isImg && !isAudio && isPreviewablePdf(effMime);
-  const isUnsupported = !isImg && !isAudio && !isPdf;
+  const isVideo = !isImg && !isAudio && isVideoFile(effMime, item.name);
+  const isPdf = !isImg && !isAudio && !isVideo && isPreviewablePdf(effMime);
+  const isUnsupported = !isImg && !isAudio && !isVideo && !isPdf;
   const { Icon: FileIcon, label: fileTypeLabel } = getFileIconMeta(
     item.mimeType,
     item.name,
@@ -451,15 +515,25 @@ function PublicPreviewLightbox({
 
   const normCode = normalizeShareCode(code);
   const browserOnly = isBrowserOnlyDriveMode();
+  const isExternal = item.storageOrigin === 'external' || item.id.startsWith('ext-');
   const fileUrl = !browserOnly
     ? `/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(item.id)}`
     : null;
-  const thumbFallbackUrl =
-    isImg && !browserOnly
+  const directDownloadHref =
+    !browserOnly && normCode
+      ? `/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(
+          item.id
+        )}?download=1`
+      : null;
+  const thumbFallbackUrl = isImg
+    ? !browserOnly
       ? `/api/public/shared/${encodeURIComponent(normCode)}/thumb/${encodeURIComponent(item.id)}?size=2048`
-      : getSafeGoogleThumbnailUrl(item.thumbnailLink, 2048);
+      : !isExternal
+      ? getSafeGoogleThumbnailUrl(item.thumbnailLink, 2048)
+      : null
+    : null;
 
-  const shouldFetchBlob = isImg || isAudio || isPdf;
+  const shouldFetchBlob = isImg || isAudio || isPdf || (isVideo && browserOnly);
   const { objectUrl, loading, error } = usePublicMediaBlob(
     shouldFetchBlob ? fileUrl || thumbFallbackUrl : null,
     {
@@ -477,6 +551,7 @@ function PublicPreviewLightbox({
   useEffect(() => {
     setZoom(1);
     setAudioStreamError(false);
+    setVideoStreamError(false);
   }, [item.id]);
 
   useEffect(() => {
@@ -498,19 +573,21 @@ function PublicPreviewLightbox({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [hasPrev, hasNext, onPrev, onNext, onClose]);
 
+  const videoSrc = isVideo ? (browserOnly ? objectUrl : fileUrl || objectUrl) : null;
+
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-black/92 text-white"
+      className="fixed inset-0 z-50 flex flex-col bg-black/92 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] text-white"
       role="dialog"
       aria-modal="true"
     >
-      <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-white/10 px-4">
-        <div className="flex min-w-0 items-center gap-3">
+      <header className="flex min-h-[56px] shrink-0 items-center justify-between gap-2 border-b border-white/10 px-3 sm:px-4">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-3">
           <button
             type="button"
             onClick={onClose}
             aria-label="Zamknij podgląd"
-            className="flex h-9 w-9 items-center justify-center rounded-full text-white/85 hover:bg-white/10"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white/85 hover:bg-white/10 sm:h-9 sm:w-9"
           >
             <X className="h-5 w-5" />
           </button>
@@ -523,48 +600,79 @@ function PublicPreviewLightbox({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           {isImg && (
-            <div className="hidden sm:flex items-center gap-1 rounded-full bg-white/10 px-2 py-1">
+            <div className="flex items-center gap-0.5 rounded-full bg-white/10 px-1.5 py-0.5 sm:gap-1 sm:px-2 sm:py-1">
               <button
                 type="button"
                 onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
                 aria-label="Pomniejsz"
-                className="rounded-full p-1 hover:bg-white/10"
+                className="flex h-9 w-9 items-center justify-center rounded-full hover:bg-white/10 sm:h-7 sm:w-7"
               >
                 <Minus className="h-3.5 w-3.5" />
               </button>
-              <span className="min-w-[44px] text-center text-xs tabular-nums">
+              <span className="min-w-[38px] text-center text-[11px] tabular-nums sm:min-w-[44px] sm:text-xs">
                 {Math.round(zoom * 100)}%
               </span>
               <button
                 type="button"
                 onClick={() => setZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
                 aria-label="Powiększ"
-                className="rounded-full p-1 hover:bg-white/10"
+                className="flex h-9 w-9 items-center justify-center rounded-full hover:bg-white/10 sm:h-7 sm:w-7"
               >
                 <Plus className="h-3.5 w-3.5" />
               </button>
             </div>
           )}
-          <button
-            type="button"
-            onClick={onDownload}
-            className="inline-flex h-9 items-center gap-2 rounded-full bg-[#0B57D0] px-4 text-xs font-medium text-white hover:bg-[#1B6EF3]"
-          >
-            <Download className="h-4 w-4" />
-            <span>Pobierz</span>
-          </button>
+          {directDownloadHref ? (
+            <a
+              href={directDownloadHref}
+              download={item.name}
+              rel="noopener"
+              className="inline-flex h-11 items-center gap-2 rounded-full bg-[#0B57D0] px-3.5 text-xs font-medium text-white hover:bg-[#1B6EF3] sm:h-9 sm:px-4"
+            >
+              <Download className="h-4 w-4" />
+              <span className="hidden xs:inline sm:inline">Pobierz</span>
+            </a>
+          ) : (
+            <button
+              type="button"
+              onClick={onDownload}
+              className="inline-flex h-11 items-center gap-2 rounded-full bg-[#0B57D0] px-3.5 text-xs font-medium text-white hover:bg-[#1B6EF3] sm:h-9 sm:px-4"
+            >
+              <Download className="h-4 w-4" />
+              <span className="hidden xs:inline sm:inline">Pobierz</span>
+            </button>
+          )}
         </div>
       </header>
 
-      <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
+      <div
+        className="relative flex min-h-0 flex-1 items-center justify-center overflow-auto p-3 sm:p-4"
+        onTouchStart={(e) => {
+          if (zoom <= 1.05 && e.touches.length === 1) {
+            touchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+          } else {
+            touchStartRef.current = null;
+          }
+        }}
+        onTouchEnd={(e) => {
+          if (!touchStartRef.current || e.changedTouches.length !== 1) return;
+          const dx = e.changedTouches[0].clientX - touchStartRef.current.x;
+          const dy = e.changedTouches[0].clientY - touchStartRef.current.y;
+          touchStartRef.current = null;
+          if (Math.abs(dx) > 56 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+            if (dx > 0 && hasPrev) onPrev();
+            else if (dx < 0 && hasNext) onNext();
+          }
+        }}
+      >
         {hasPrev && (
           <button
             type="button"
             onClick={onPrev}
             aria-label="Poprzedni plik"
-            className="fixed left-3 top-1/2 z-10 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white hover:bg-black/80"
+            className="fixed left-2 top-1/2 z-10 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white hover:bg-black/80 sm:left-3"
           >
             <ChevronLeft className="h-6 w-6" />
           </button>
@@ -575,7 +683,7 @@ function PublicPreviewLightbox({
             type="button"
             onClick={onNext}
             aria-label="Następny plik"
-            className="fixed right-3 top-1/2 z-10 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white hover:bg-black/80"
+            className="fixed right-2 top-1/2 z-10 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white hover:bg-black/80 sm:right-3"
           >
             <ChevronRight className="h-6 w-6" />
           </button>
@@ -594,7 +702,7 @@ function PublicPreviewLightbox({
               <button
                 type="button"
                 onClick={onDownload}
-                className="inline-flex h-10 items-center gap-2 rounded-full bg-[#0B57D0] px-5 text-xs font-medium text-white hover:bg-[#1B6EF3]"
+                className="inline-flex h-11 items-center gap-2 rounded-full bg-[#0B57D0] px-5 text-xs font-medium text-white hover:bg-[#1B6EF3]"
               >
                 <Download className="h-4 w-4" />
                 <span>Pobierz plik</span>
@@ -621,7 +729,7 @@ function PublicPreviewLightbox({
               <button
                 type="button"
                 onClick={onDownload}
-                className="inline-flex h-10 items-center gap-2 rounded-full bg-[#0B57D0] px-5 text-xs font-medium text-white hover:bg-[#1B6EF3]"
+                className="inline-flex h-11 items-center gap-2 rounded-full bg-[#0B57D0] px-5 text-xs font-medium text-white hover:bg-[#1B6EF3]"
               >
                 <Download className="h-4 w-4" />
                 <span>Pobierz plik</span>
@@ -633,6 +741,36 @@ function PublicPreviewLightbox({
               fileName={item.name}
               loading={false}
               onError={() => setAudioStreamError(true)}
+            />
+          )
+        ) : isVideo ? (
+          browserOnly && loading ? (
+            <div className="flex flex-col items-center gap-3 text-white/80">
+              <Loader2 className="h-8 w-8 animate-spin" />
+              <span className="text-xs">Wczytywanie filmu...</span>
+            </div>
+          ) : videoStreamError || !videoSrc ? (
+            <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-white/15 bg-white/5 p-6 text-center">
+              <FileIcon className="h-12 w-12 text-white/75" />
+              <p className="text-sm font-medium">Nie można odtworzyć wideo</p>
+              <button
+                type="button"
+                onClick={onDownload}
+                className="inline-flex h-11 items-center gap-2 rounded-full bg-[#0B57D0] px-5 text-xs font-medium text-white hover:bg-[#1B6EF3]"
+              >
+                <Download className="h-4 w-4" />
+                <span>Pobierz plik</span>
+              </button>
+            </div>
+          ) : (
+            <video
+              key={item.id}
+              src={videoSrc}
+              controls
+              playsInline
+              preload="metadata"
+              onError={() => setVideoStreamError(true)}
+              className="max-h-[78dvh] max-w-[95vw] rounded-xl bg-black shadow-2xl"
             />
           )
         ) : isPdf && (objectUrl || fileUrl) ? (
@@ -652,7 +790,7 @@ function PublicPreviewLightbox({
             <button
               type="button"
               onClick={onDownload}
-              className="mt-1 inline-flex h-10 items-center gap-2 rounded-full bg-[#0B57D0] px-5 text-xs font-medium text-white hover:bg-[#1B6EF3]"
+              className="mt-1 inline-flex h-11 items-center gap-2 rounded-full bg-[#0B57D0] px-5 text-xs font-medium text-white hover:bg-[#1B6EF3]"
             >
               <Download className="h-4 w-4" />
               <span>Pobierz plik</span>
@@ -679,6 +817,10 @@ export function PublicSharedView() {
   const [previewItem, setPreviewItem] = useState<SharedCollectionItem | null>(null);
   const [zipBusy, setZipBusy] = useState<boolean>(false);
   const [zipError, setZipError] = useState<string | null>(null);
+  const [nonZipBatch, setNonZipBatch] = useState<{
+    title: string;
+    items: NonZipDownloadTarget[];
+  } | null>(null);
 
   const autoAttemptedRef = useRef(false);
 
@@ -786,33 +928,28 @@ export function PublicSharedView() {
     return null;
   };
 
-  const triggerZipDownload = async (opts?: { folderId?: string; ids?: string[]; label?: string }) => {
+  const triggerZipDownload = (opts?: { folderId?: string; ids?: string[]; label?: string }) => {
     if (!collection || !unlockedCode) return;
 
-    setZipBusy(true);
+    const normCode = normalizeShareCode(unlockedCode);
+    const zipBaseName = formatDualDriveZipName();
+    const zipFileName = `${zipBaseName}.zip`;
     setZipError(null);
-    try {
-      const zipBaseName = formatDualDriveZipName();
-      let blob: Blob | null = null;
 
-      if (!isBrowserOnlyDriveMode()) {
-        try {
-          const params = new URLSearchParams();
-          if (opts?.folderId) params.set('folderId', opts.folderId);
-          if (opts?.ids && opts.ids.length > 0) params.set('ids', opts.ids.join(','));
-          params.set('zipName', zipBaseName);
-          const qs = params.toString();
-          const url = `/api/public/shared/${encodeURIComponent(unlockedCode)}/zip${qs ? `?${qs}` : ''}`;
-          const res = await fetch(url);
-          if (res.ok) {
-            blob = await res.blob();
-          }
-        } catch {
-          // Fall back to client-side ZIP assembly from dysk-public cache
-        }
-      }
+    if (!isBrowserOnlyDriveMode()) {
+      const params = new URLSearchParams();
+      if (opts?.folderId) params.set('folderId', opts.folderId);
+      if (opts?.ids && opts.ids.length > 0) params.set('ids', opts.ids.join(','));
+      params.set('zipName', zipBaseName);
+      const qs = params.toString();
+      const url = `/api/public/shared/${encodeURIComponent(normCode)}/zip${qs ? `?${qs}` : ''}`;
+      triggerSyncUrlDownload(url, zipFileName);
+      return;
+    }
 
-      if (!blob) {
+    setZipBusy(true);
+    void (async () => {
+      try {
         let rootItems: SharedCollectionItem[] = collection.items;
         if (opts?.folderId) {
           const folder = findItemRecursive(collection.items, opts.folderId);
@@ -825,77 +962,136 @@ export function PublicSharedView() {
           }
           rootItems = picked;
         }
-        blob = await buildPublicSharedZipBlob(unlockedCode, rootItems);
+        const blob = await buildPublicSharedZipBlob(normCode, rootItems);
+        saveBlobOnDevice(blob, zipFileName);
+      } catch (err) {
+        setZipError(err instanceof Error ? err.message : 'Błąd pobierania archiwum ZIP.');
+      } finally {
+        setZipBusy(false);
       }
-
-      const zipFileName = `${zipBaseName}.zip`;
-      const blobUrl = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = blobUrl;
-      anchor.download = zipFileName;
-      document.body.appendChild(anchor);
-      anchor.click();
-      document.body.removeChild(anchor);
-      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 20000);
-    } catch (err) {
-      setZipError(err instanceof Error ? err.message : 'Błąd pobierania archiwum ZIP.');
-    } finally {
-      setZipBusy(false);
-    }
+    })();
   };
 
   const triggerSingleFileDownload = (item: SharedCollectionItem) => {
     if (!unlockedCode) return;
+    const normCode = normalizeShareCode(unlockedCode);
+    if (!isBrowserOnlyDriveMode()) {
+      triggerSyncUrlDownload(
+        `/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(
+          item.id
+        )}?download=1`,
+        item.name
+      );
+      return;
+    }
+
+    const isExternal = item.storageOrigin === 'external' || item.id.startsWith('ext-');
     void (async () => {
-      const cached = await getCachedPublicMediaEntry(unlockedCode, item.id).catch(() => null);
-      const dataUrl = cached?.mediaDataUrl || cached?.thumbDataUrl;
+      const rtdbBlob = await loadPublicMediaBlob(normCode, item.id, {
+        preferThumb: false,
+        mimeType: getEffectiveMimeType(item.mimeType, item.shortcutDetails),
+      }).catch(() => null);
 
-      if (!isBrowserOnlyDriveMode()) {
-        try {
-          const res = await fetch(
-            `/api/public/shared/${encodeURIComponent(unlockedCode)}/file/${encodeURIComponent(
-              item.id
-            )}?download=1`
-          );
-          if (res.ok) {
-            const blob = await res.blob();
-            const blobUrl = URL.createObjectURL(blob);
-            const anchor = document.createElement('a');
-            anchor.href = blobUrl;
-            anchor.download = item.name;
-            document.body.appendChild(anchor);
-            anchor.click();
-            document.body.removeChild(anchor);
-            window.setTimeout(() => URL.revokeObjectURL(blobUrl), 20000);
-            return;
-          }
-        } catch {
-          // Fall back to dysk-public cached blob below
-        }
-      }
-
-      if (dataUrl) {
-        const blob = dataUrlToBlob(dataUrl, item.mimeType);
-        const blobUrl = URL.createObjectURL(blob);
-        const anchor = document.createElement('a');
-        anchor.href = blobUrl;
-        anchor.download = item.name;
-        document.body.appendChild(anchor);
-        anchor.click();
-        document.body.removeChild(anchor);
-        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 20000);
+      if (rtdbBlob) {
+        saveBlobOnDevice(rtdbBlob, item.name);
         return;
       }
 
-      window.location.href = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(
-        item.shortcutDetails?.targetId || item.id
-      )}`;
+      if (!isExternal) {
+        window.location.assign(
+          `https://drive.google.com/uc?export=download&id=${encodeURIComponent(
+            item.shortcutDetails?.targetId || item.id
+          )}`
+        );
+      } else {
+        setZipError(`Nie udało się pobrać pliku „${item.name}” z pamięci udostępnionego folderu.`);
+      }
     })();
+  };
+
+  const triggerNonZipDownload = (opts?: { folderId?: string; ids?: string[]; title?: string }) => {
+    if (!collection || !unlockedCode) return;
+    const normCode = normalizeShareCode(unlockedCode);
+    let rootNodes: SharedCollectionItem[] = currentItems;
+    if (opts?.folderId) {
+      const folder = findItemRecursive(collection.items, opts.folderId);
+      rootNodes = folder ? [folder] : [];
+    } else if (opts?.ids && opts.ids.length > 0) {
+      const picked: SharedCollectionItem[] = [];
+      for (const id of opts.ids) {
+        const hit = findItemRecursive(collection.items, id);
+        if (hit) picked.push(hit);
+      }
+      rootNodes = picked;
+    }
+    const leafFiles = flattenCollectionFiles(rootNodes);
+    if (leafFiles.length === 0) {
+      setZipError('W wybranym zakresie nie ma żadnych plików do pobrania.');
+      return;
+    }
+    if (leafFiles.length === 1) {
+      triggerSingleFileDownload(leafFiles[0]);
+      return;
+    }
+    const browserOnly = isBrowserOnlyDriveMode();
+    const targets: NonZipDownloadTarget[] = leafFiles.map((file) => {
+      const mimeType = getEffectiveMimeType(file.mimeType, file.shortcutDetails);
+      return {
+        id: file.id,
+        name: file.name,
+        size: file.size,
+        mimeType,
+        directUrl: !browserOnly
+          ? `/api/public/shared/${encodeURIComponent(normCode)}/file/${encodeURIComponent(
+              file.id
+            )}?download=1`
+          : null,
+        loadBlob: () =>
+          loadPublicMediaBlob(normCode, file.id, {
+            preferThumb: false,
+            mimeType,
+          }),
+      };
+    });
+    const activeCrumb =
+      subfolderStack.length > 0 ? subfolderStack[subfolderStack.length - 1] : null;
+    setNonZipBatch({
+      title: opts?.title || (activeCrumb ? activeCrumb.name : collection.name),
+      items: targets,
+    });
+  };
+
+  const canNativeShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+
+  const handleShareCollectionLink = async () => {
+    if (!collection || !unlockedCode) return;
+    const formattedCode = formatShareCode(unlockedCode);
+    const shareUrl = `${window.location.origin}/shared?code=${encodeURIComponent(formattedCode)}`;
+    if (canNativeShare) {
+      try {
+        await navigator.share({
+          title: collection.name,
+          text: `Kod dostępu do folderu: ${formattedCode}`,
+          url: shareUrl,
+        });
+        return;
+      } catch {
+        // Ignore dismiss
+      }
+    }
+    try {
+      await navigator.clipboard?.writeText(shareUrl);
+    } catch {
+      // Ignore clipboard fallback errors
+    }
   };
 
   if (!collection) {
     return (
-      <div className="flex min-h-[100dvh] flex-col items-center justify-center bg-[#F8FAFD] px-4 py-8 text-[#1F1F1F]">
+      <div className="relative flex min-h-[100dvh] flex-col items-center justify-center bg-[#F8FAFD] px-4 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))] text-[#1F1F1F]">
+        <div className="absolute right-4 top-[max(1rem,env(safe-area-inset-top))]">
+          <PWAInstallButton compact />
+        </div>
         <div className="w-full max-w-md rounded-2xl border border-[#E1E3E1] bg-white p-6 shadow-[0_8px_30px_rgba(60,64,67,0.12)] sm:p-8">
           <div className="flex flex-col items-center text-center">
             <AppLogo className="h-12 w-12" />
@@ -903,7 +1099,7 @@ export function PublicSharedView() {
               Udostępniony folder
             </h1>
             <p className="mt-1.5 text-sm text-[#5F6368]">
-              Wpisz kod dostępu otrzymany od właściciela, aby przeglądać zdjęcia i pobierać pliki w archiwum ZIP.
+              Wpisz kod dostępu otrzymany od właściciela, aby przeglądać i pobierać pliki lub archiwa ZIP.
             </p>
           </div>
 
@@ -974,34 +1170,65 @@ export function PublicSharedView() {
 
   return (
     <div className="flex min-h-[100dvh] flex-col bg-[#F8FAFD] pb-[env(safe-area-inset-bottom)] text-[#1F1F1F]">
-      <header className="sticky top-0 z-30 border-b border-[#E1E3E1] bg-white/95 px-4 py-3 backdrop-blur-md sm:px-6">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-3">
-            <AppLogo className="h-9 w-9 shrink-0" />
-            <div className="min-w-0">
-              <h1 className="truncate text-base font-semibold text-[#1F1F1F] sm:text-lg">
-                {collection.name}
-              </h1>
-              <p className="text-xs text-[#5F6368] tabular-nums">
-                {summaryStats.count} {summaryStats.count === 1 ? 'plik' : 'plików'}
-                {summaryStats.totalBytes > 0 ? ` · ${formatBytes(summaryStats.totalBytes)}` : ''}
-                {collection.description ? ` · ${collection.description}` : ''}
-              </p>
+      <header className="sticky top-0 z-30 border-b border-[#E1E3E1] bg-white/95 px-4 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))] backdrop-blur-md sm:px-6">
+        <div className="mx-auto flex max-w-7xl flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+          <div className="flex min-w-0 items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-3">
+              <AppLogo className="h-9 w-9 shrink-0" />
+              <div className="min-w-0">
+                <h1 className="truncate text-base font-semibold text-[#1F1F1F] sm:text-lg">
+                  {collection.name}
+                </h1>
+                <p className="truncate text-xs text-[#5F6368] tabular-nums">
+                  {summaryStats.count} {summaryStats.count === 1 ? 'plik' : 'plików'}
+                  {summaryStats.totalBytes > 0 ? ` · ${formatBytes(summaryStats.totalBytes)}` : ''}
+                  {collection.description ? ` · ${collection.description}` : ''}
+                </p>
+              </div>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-2 overflow-x-auto pb-0.5 sm:overflow-visible sm:pb-0">
+            <PWAInstallButton compact />
+
+            {canNativeShare && (
+              <button
+                type="button"
+                onClick={() => void handleShareCollectionLink()}
+                className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3.5 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
+              >
+                <Share2 className="h-3.5 w-3.5 text-[#0B57D0]" />
+                <span>Udostępnij</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={currentItems.length === 0}
+              onClick={() =>
+                triggerNonZipDownload(
+                  activeFolderCrumb
+                    ? { folderId: activeFolderCrumb.id, title: activeFolderCrumb.name }
+                    : { title: collection.name }
+                )
+              }
+              className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3.5 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9] disabled:opacity-60"
+            >
+              <Download className="h-3.5 w-3.5 text-[#0B57D0]" />
+              <span>Pobierz pliki</span>
+            </button>
+
             <button
               type="button"
               disabled={zipBusy || collection.items.length === 0}
               onClick={() =>
-                void triggerZipDownload(
+                triggerZipDownload(
                   activeFolderCrumb
                     ? { folderId: activeFolderCrumb.id, label: activeFolderCrumb.name }
                     : { label: collection.name }
                 )
               }
-              className="inline-flex h-10 items-center gap-2 rounded-full bg-[#0B57D0] px-4 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-60"
+              className="inline-flex h-10 shrink-0 items-center gap-2 rounded-full bg-[#0B57D0] px-4 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-60"
             >
               {zipBusy ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -1009,7 +1236,7 @@ export function PublicSharedView() {
                 <Archive className="h-4 w-4" />
               )}
               <span>
-                {activeFolderCrumb ? 'Pobierz ten folder (.zip)' : 'Pobierz wszystko (.zip)'}
+                {activeFolderCrumb ? 'Pobierz folder (.zip)' : 'Pobierz wszystko (.zip)'}
               </span>
             </button>
 
@@ -1024,7 +1251,7 @@ export function PublicSharedView() {
                 setZipError(null);
                 syncCodeIntoAddressBar(null);
               }}
-              className="inline-flex h-10 items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3.5 text-xs font-medium text-[#444746] hover:bg-[#F0F4F9]"
+              className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3.5 text-xs font-medium text-[#444746] hover:bg-[#F0F4F9]"
             >
               <LogOut className="h-3.5 w-3.5" />
               <span>Wyjdź</span>
@@ -1033,7 +1260,11 @@ export function PublicSharedView() {
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-5 sm:px-6">
+      <main
+        className={`mx-auto w-full max-w-7xl flex-1 px-4 py-5 sm:px-6 ${
+          selectedIds.size > 0 ? 'pb-24 sm:pb-6' : ''
+        }`}
+      >
         {subfolderStack.length > 0 && (
           <nav
             aria-label="Ścieżka folderu"
@@ -1045,7 +1276,7 @@ export function PublicSharedView() {
                 setSubfolderStack([]);
                 setSelectedIds(new Set());
               }}
-              className="rounded-lg px-2 py-1 font-medium hover:bg-[#E9EEF6]"
+              className="min-h-[36px] rounded-lg px-2.5 py-1 font-medium hover:bg-[#E9EEF6]"
             >
               {collection.name}
             </button>
@@ -1058,7 +1289,7 @@ export function PublicSharedView() {
                     setSubfolderStack((prev) => prev.slice(0, idx + 1));
                     setSelectedIds(new Set());
                   }}
-                  className={`rounded-lg px-2 py-1 hover:bg-[#E9EEF6] ${
+                  className={`min-h-[36px] rounded-lg px-2.5 py-1 hover:bg-[#E9EEF6] ${
                     idx === subfolderStack.length - 1 ? 'font-semibold text-[#1F1F1F]' : ''
                   }`}
                 >
@@ -1084,7 +1315,7 @@ export function PublicSharedView() {
         )}
 
         {selectedIds.size > 0 && (
-          <div className="sticky top-[72px] z-20 mb-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#C2E7FF] bg-[#EDF2FA]/95 px-3.5 py-2.5 shadow-md backdrop-blur-md">
+          <div className="sticky top-[72px] z-20 mb-4 hidden flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#C2E7FF] bg-[#EDF2FA]/95 px-3.5 py-2.5 shadow-md backdrop-blur-md sm:flex">
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -1108,27 +1339,46 @@ export function PublicSharedView() {
               )}
             </div>
 
-            <button
-              type="button"
-              disabled={zipBusy}
-              onClick={() =>
-                void triggerZipDownload({
-                  ids: Array.from(selectedIds),
-                  label:
-                    selectedIds.size === 1
-                      ? sortedItems.find((i) => selectedIds.has(i.id))?.name || collection.name
-                      : `${collection.name}-wybrane`,
-                })
-              }
-              className="inline-flex h-9 items-center gap-2 rounded-full bg-[#0B57D0] px-4 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-60"
-            >
-              {zipBusy ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Archive className="h-3.5 w-3.5" />
-              )}
-              <span>Pobierz zaznaczone (.zip)</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  triggerNonZipDownload({
+                    ids: Array.from(selectedIds),
+                    title:
+                      selectedIds.size === 1
+                        ? sortedItems.find((i) => selectedIds.has(i.id))?.name || collection.name
+                        : `${collection.name} · wybrane`,
+                  })
+                }
+                className="inline-flex h-9 items-center gap-2 rounded-full border border-[#C4C7C5] bg-white px-4 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
+              >
+                <Download className="h-3.5 w-3.5 text-[#0B57D0]" />
+                <span>Pobierz pliki</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={zipBusy}
+                onClick={() =>
+                  triggerZipDownload({
+                    ids: Array.from(selectedIds),
+                    label:
+                      selectedIds.size === 1
+                        ? sortedItems.find((i) => selectedIds.has(i.id))?.name || collection.name
+                        : `${collection.name}-wybrane`,
+                  })
+                }
+                className="inline-flex h-9 items-center gap-2 rounded-full bg-[#0B57D0] px-4 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-60"
+              >
+                {zipBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Archive className="h-3.5 w-3.5" />
+                )}
+                <span>Pobierz zaznaczone (.zip)</span>
+              </button>
+            </div>
           </div>
         )}
 
@@ -1164,7 +1414,10 @@ export function PublicSharedView() {
                     }
                   }}
                   onDownloadZipFolder={() =>
-                    void triggerZipDownload({ folderId: item.id, label: item.name })
+                    triggerZipDownload({ folderId: item.id, label: item.name })
+                  }
+                  onDownloadFolderFiles={() =>
+                    triggerNonZipDownload({ folderId: item.id, title: item.name })
                   }
                   onDownloadFile={() => triggerSingleFileDownload(item)}
                 />
@@ -1173,6 +1426,76 @@ export function PublicSharedView() {
           </div>
         )}
       </main>
+
+      {selectedIds.size > 0 && (
+        <div className="fixed inset-x-0 bottom-0 z-30 flex items-center justify-between gap-2 border-t border-[#C2E7FF] bg-[#EDF2FA]/95 px-4 pt-2.5 pb-[max(0.65rem,env(safe-area-inset-bottom))] shadow-[0_-4px_20px_rgba(0,29,53,0.12)] backdrop-blur-md sm:hidden">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              aria-label="Odznacz wszystko"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#444746] hover:bg-black/10"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-[#001D35] tabular-nums">
+                Wybrano {selectedIds.size}
+              </p>
+              {selectedIds.size < sortedItems.length && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set(sortedItems.map((i) => i.id)))}
+                  className="text-[11px] font-medium text-[#0B57D0] underline"
+                >
+                  Zaznacz wszystkie ({sortedItems.length})
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                triggerNonZipDownload({
+                  ids: Array.from(selectedIds),
+                  title:
+                    selectedIds.size === 1
+                      ? sortedItems.find((i) => selectedIds.has(i.id))?.name || collection.name
+                      : `${collection.name} · wybrane`,
+                })
+              }
+              className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3.5 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
+            >
+              <Download className="h-4 w-4 text-[#0B57D0]" />
+              <span>Pliki</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={zipBusy}
+              onClick={() =>
+                triggerZipDownload({
+                  ids: Array.from(selectedIds),
+                  label:
+                    selectedIds.size === 1
+                      ? sortedItems.find((i) => selectedIds.has(i.id))?.name || collection.name
+                      : `${collection.name}-wybrane`,
+                })
+              }
+              className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-[#0B57D0] px-3.5 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-60"
+            >
+              {zipBusy ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Archive className="h-4 w-4" />
+              )}
+              <span>ZIP</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {previewItem && (
         <PublicPreviewLightbox
@@ -1194,6 +1517,16 @@ export function PublicSharedView() {
           onClose={() => setPreviewItem(null)}
         />
       )}
+
+      {nonZipBatch && (
+        <MultiFileDownloadModal
+          title={nonZipBatch.title}
+          items={nonZipBatch.items}
+          onClose={() => setNonZipBatch(null)}
+        />
+      )}
+
+      <ReadyDownloadBanner />
     </div>
   );
 }

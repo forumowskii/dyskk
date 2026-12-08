@@ -1,10 +1,12 @@
 import { zipSync } from 'fflate';
 import {
   authorizedFetch,
+  fetchPublicSharedMediaChunksFromRtdb,
   fetchPublicSharedMediaItemFromRtdb,
   getDriveOAuthTokenForAccount,
   getPublicSharedMediaKeys,
   normalizeShareCode,
+  savePublicSharedMediaChunkToRtdb,
   savePublicSharedMediaToRtdb,
   type PublicSharedMediaEntry,
 } from '../firebase';
@@ -14,10 +16,13 @@ import {
   getEffectiveMimeType,
   isFolder,
   isPreviewableImage,
+  isVideoFile,
 } from './formatters';
 import { convertHeicBlobToJpeg, isRawHeicBlob } from './heicDecoder';
 
 const MAX_RTDB_BINARY_BYTES = 5 * 1024 * 1024;
+export const MAX_EXTERNAL_SHARED_FILE_BYTES = 40 * 1024 * 1024;
+const CHUNK_CHAR_SIZE = 750_000;
 const DIRECT_IMAGE_MIMES = new Set([
   'image/jpeg',
   'image/jpg',
@@ -114,6 +119,154 @@ async function renderResizedJpegDataUrl(
   }
 }
 
+async function renderVideoPosterDataUrl(file: File, maxDimension = 480): Promise<string | undefined> {
+  if (typeof document === 'undefined') return undefined;
+  const objUrl = URL.createObjectURL(file);
+  try {
+    return await new Promise<string | undefined>((resolve) => {
+      const video = document.createElement('video');
+      video.preload = 'metadata';
+      video.muted = true;
+      video.playsInline = true;
+      let settled = false;
+      const done = (val?: string) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        video.src = '';
+        resolve(val);
+      };
+      const timer = window.setTimeout(() => done(undefined), 3500);
+      video.onloadeddata = () => {
+        const w = video.videoWidth || 0;
+        const h = video.videoHeight || 0;
+        if (w <= 0 || h <= 0) {
+          done(undefined);
+          return;
+        }
+        try {
+          const scale = Math.min(1, maxDimension / Math.max(w, h));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(w * scale));
+          canvas.height = Math.max(1, Math.round(h * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            done(undefined);
+            return;
+          }
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          done(canvas.toDataURL('image/jpeg', 0.78));
+        } catch {
+          done(undefined);
+        }
+      };
+      video.onerror = () => done(undefined);
+      video.src = objUrl;
+    });
+  } finally {
+    URL.revokeObjectURL(objUrl);
+  }
+}
+
+export function evictPublicMediaCache(rawCode: string, itemId?: string): void {
+  const norm = normalizeShareCode(rawCode);
+  if (!norm) return;
+  if (itemId) {
+    publicMediaMemoryCache.delete(`${norm}:${itemId}`);
+    return;
+  }
+  const prefix = `${norm}:`;
+  for (const key of Array.from(publicMediaMemoryCache.keys())) {
+    if (key.startsWith(prefix)) {
+      publicMediaMemoryCache.delete(key);
+    }
+  }
+}
+
+export async function saveExternalFileToPublicRtdb(
+  rawCode: string,
+  file: File,
+  itemId: string,
+  options?: {
+    onProgress?: (pct: number) => void;
+  }
+): Promise<{ chunkCount?: number; mimeType: string }> {
+  const norm = normalizeShareCode(rawCode);
+  if (!norm) {
+    throw new Error('Brak prawidłowego kodu udostępnienia.');
+  }
+  if (file.size > MAX_EXTERNAL_SHARED_FILE_BYTES) {
+    throw new Error(
+      `Plik „${file.name}” przekracza limit 40 MB dla plików spoza Dysku Google.`
+    );
+  }
+
+  const effMime = file.type || 'application/octet-stream';
+  options?.onProgress?.(10);
+
+  let thumbDataUrl: string | undefined;
+  if (isPreviewableImage(effMime, file.name)) {
+    try {
+      let thumbBlob: Blob = file;
+      if (await isRawHeicBlob(file, file.name, effMime)) {
+        thumbBlob = await convertHeicBlobToJpeg(file, {
+          quality: 0.85,
+          maxDimension: 1200,
+        });
+      }
+      thumbDataUrl = await renderResizedJpegDataUrl(thumbBlob, 480, 0.78);
+    } catch {
+      // Optional thumbnail failure shouldn't block file upload
+    }
+  } else if (isVideoFile(effMime, file.name)) {
+    thumbDataUrl = await renderVideoPosterDataUrl(file, 480).catch(() => undefined);
+  }
+
+  options?.onProgress?.(30);
+  const fullDataUrl = await blobToDataUrl(file);
+  options?.onProgress?.(45);
+
+  let entry: PublicSharedMediaEntry;
+  if (fullDataUrl.length <= CHUNK_CHAR_SIZE) {
+    entry = {
+      id: itemId,
+      name: file.name || 'Plik',
+      mimeType: effMime,
+      ...(thumbDataUrl ? { thumbDataUrl } : {}),
+      mediaDataUrl: fullDataUrl,
+      updatedAt: Date.now(),
+    };
+    await savePublicSharedMediaToRtdb(norm, entry);
+    options?.onProgress?.(100);
+  } else {
+    const chunks: string[] = [];
+    for (let offset = 0; offset < fullDataUrl.length; offset += CHUNK_CHAR_SIZE) {
+      chunks.push(fullDataUrl.slice(offset, offset + CHUNK_CHAR_SIZE));
+    }
+    for (let i = 0; i < chunks.length; i += 1) {
+      await savePublicSharedMediaChunkToRtdb(norm, itemId, i, chunks[i]);
+      const pct = 45 + Math.round(((i + 1) / chunks.length) * 48);
+      options?.onProgress?.(Math.min(93, pct));
+    }
+    entry = {
+      id: itemId,
+      name: file.name || 'Plik',
+      mimeType: effMime,
+      ...(thumbDataUrl ? { thumbDataUrl } : {}),
+      chunkCount: chunks.length,
+      updatedAt: Date.now(),
+    };
+    await savePublicSharedMediaToRtdb(norm, entry);
+    options?.onProgress?.(100);
+  }
+
+  publicMediaMemoryCache.set(`${norm}:${itemId}`, entry);
+  return {
+    chunkCount: entry.chunkCount,
+    mimeType: effMime,
+  };
+}
+
 export async function syncSharedCollectionPublicMedia(
   collection: SharedCollection,
   options?: {
@@ -128,7 +281,9 @@ export async function syncSharedCollectionPublicMedia(
   activeSyncKeys.add(syncKey);
 
   try {
-    const leaves = flattenLeafItems(collection.items || []);
+    const leaves = flattenLeafItems(collection.items || []).filter(
+      (item) => item.storageOrigin !== 'external' && !item.id.startsWith('ext-')
+    );
     if (leaves.length === 0) return;
 
     const existingKeys = await getPublicSharedMediaKeys(normCode);
@@ -197,14 +352,16 @@ export async function syncSharedCollectionPublicMedia(
           ? await blobToDataUrl(blob)
           : await renderResizedJpegDataUrl(blob, 2048, 0.85);
 
-        await savePublicSharedMediaToRtdb(normCode, {
+        const entry: PublicSharedMediaEntry = {
           id: item.id,
           name: item.name,
           mimeType: effMime,
           thumbDataUrl,
           mediaDataUrl,
           updatedAt: Date.now(),
-        });
+        };
+        await savePublicSharedMediaToRtdb(normCode, entry);
+        publicMediaMemoryCache.set(`${normCode}:${item.id}`, entry);
         return;
       }
 
@@ -236,13 +393,15 @@ export async function syncSharedCollectionPublicMedia(
 
       if (!fileBlob) return;
       const mediaDataUrl = await blobToDataUrl(fileBlob);
-      await savePublicSharedMediaToRtdb(normCode, {
+      const entry: PublicSharedMediaEntry = {
         id: item.id,
         name: item.name,
         mimeType: effMime,
         mediaDataUrl,
         updatedAt: Date.now(),
-      });
+      };
+      await savePublicSharedMediaToRtdb(normCode, entry);
+      publicMediaMemoryCache.set(`${normCode}:${item.id}`, entry);
     };
 
     await Promise.all(
@@ -289,6 +448,38 @@ export async function getCachedPublicMediaEntry(
 
   inflightPublicMediaReads.set(cacheKey, req);
   return req;
+}
+
+export async function loadPublicMediaBlob(
+  rawCode: string,
+  itemId: string,
+  options?: {
+    preferThumb?: boolean;
+    mimeType?: string;
+  }
+): Promise<Blob | null> {
+  const norm = normalizeShareCode(rawCode);
+  if (!norm || !itemId) return null;
+  const entry = await getCachedPublicMediaEntry(norm, itemId);
+  if (!entry) return null;
+
+  if (options?.preferThumb && entry.thumbDataUrl) {
+    return dataUrlToBlob(entry.thumbDataUrl, options?.mimeType || entry.mimeType);
+  }
+  if (entry.mediaDataUrl) {
+    return dataUrlToBlob(entry.mediaDataUrl, options?.mimeType || entry.mimeType);
+  }
+  if (entry.chunkCount && entry.chunkCount > 0) {
+    const chunks = await fetchPublicSharedMediaChunksFromRtdb(norm, itemId);
+    if (chunks && chunks.length > 0) {
+      const assembled = chunks.join('');
+      return dataUrlToBlob(assembled, options?.mimeType || entry.mimeType);
+    }
+  }
+  if (entry.thumbDataUrl) {
+    return dataUrlToBlob(entry.thumbDataUrl, options?.mimeType || entry.mimeType);
+  }
+  return null;
 }
 
 export function dataUrlToBlob(dataUrl: string, fallbackMime = 'application/octet-stream'): Blob {
@@ -367,12 +558,13 @@ export async function buildPublicSharedZipBlob(
       }
 
       let bytes: Uint8Array | null = null;
-      const cached = await getCachedPublicMediaEntry(norm, item.id);
-      const dataUrl = cached?.mediaDataUrl || cached?.thumbDataUrl;
-      if (dataUrl) {
-        const blob = dataUrlToBlob(dataUrl, item.mimeType);
-        bytes = new Uint8Array(await blob.arrayBuffer());
-      } else {
+      const rtdbBlob = await loadPublicMediaBlob(norm, item.id, {
+        preferThumb: false,
+        mimeType: item.mimeType,
+      }).catch(() => null);
+      if (rtdbBlob) {
+        bytes = new Uint8Array(await rtdbBlob.arrayBuffer());
+      } else if (item.storageOrigin !== 'external' && !item.id.startsWith('ext-')) {
         try {
           const res = await fetch(
             `/api/public/shared/${encodeURIComponent(norm)}/file/${encodeURIComponent(item.id)}?download=1`

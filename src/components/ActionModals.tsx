@@ -584,10 +584,17 @@ export function FileInfoModal({
     }
   };
 
+  const isExternalCollectionOnly =
+    file.storageOrigin === 'external' || file.id.startsWith('ext-');
+  const isDriveCopyCollectionItem =
+    file.storageOrigin === 'drive-copy' ||
+    (isVirtualCollectionItem && !isExternalCollectionOnly);
+
   const canSwitchFolderAccount =
     folder &&
     !isConfiguredRoot &&
     !isVirtualCollectionItem &&
+    !isExternalCollectionOnly &&
     Boolean(onChangeFolderAccount) &&
     Array.isArray(accountOptions) &&
     accountOptions.length > 1;
@@ -603,8 +610,11 @@ export function FileInfoModal({
       role="dialog"
       aria-modal="true"
     >
-      <div className="max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-[#E1E3E1] bg-white shadow-2xl sm:rounded-2xl">
-        <div className="flex items-center justify-between border-b border-[#E1E3E1] px-5 py-4">
+      <div className="max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-t-3xl border border-[#E1E3E1] bg-white shadow-2xl sm:rounded-2xl">
+        <div className="flex justify-center pt-2.5 sm:hidden" aria-hidden="true">
+          <div className="h-1 w-10 rounded-full bg-[#C4C7C5]" />
+        </div>
+        <div className="flex items-center justify-between border-b border-[#E1E3E1] px-5 py-3.5 sm:py-4">
           <div className="flex min-w-0 items-center gap-2.5">
             <Info className="h-5 w-5 shrink-0 text-[#0B57D0]" />
             <h3 className="truncate text-[15px] font-semibold text-[#1F1F1F]">
@@ -615,7 +625,7 @@ export function FileInfoModal({
             type="button"
             disabled={transferBusy}
             onClick={onClose}
-            className="rounded-full p-1.5 text-[#444746] hover:bg-[#F0F4F9] disabled:opacity-45"
+            className="flex h-10 w-10 items-center justify-center rounded-full text-[#444746] hover:bg-[#F0F4F9] disabled:opacity-45"
             aria-label="Zamknij okno"
           >
             <X className="h-4 w-4" />
@@ -642,7 +652,17 @@ export function FileInfoModal({
                 {folder ? 'Folder' : formatBytes(file.size)}
               </dd>
             </div>
-            {folder && !isVirtualCollectionItem && (
+            {(isExternalCollectionOnly || isDriveCopyCollectionItem) && (
+              <div className="flex items-start justify-between gap-4 border-b border-[#F0F4F9] pb-2">
+                <dt className="shrink-0 text-[#5F6368]">Przechowywanie</dt>
+                <dd className="min-w-0 text-right font-medium text-[#0B57D0]">
+                  {isExternalCollectionOnly
+                    ? 'Wyłącznie w folderze z kodem (brak na Dysku Google)'
+                    : 'Zduplikowana kopia w wydzielonym folderze z kodem'}
+                </dd>
+              </div>
+            )}
+            {folder && !isVirtualCollectionItem && !isExternalCollectionOnly && (
               <div className="flex items-start justify-between gap-4 border-b border-[#F0F4F9] pb-2">
                 <dt className="shrink-0 text-[#5F6368]">Ścieżka</dt>
                 <dd className="min-w-0 text-right font-mono text-[11px] font-medium text-[#1F1F1F] break-all">
@@ -663,18 +683,20 @@ export function FileInfoModal({
                 {formatDate(file.modifiedTime)}
               </dd>
             </div>
-            <div className="flex items-center justify-between gap-4 border-b border-[#F0F4F9] pb-2">
-              <dt className="text-[#5F6368]">Konto</dt>
-              <dd className="truncate font-medium text-[#1F1F1F]">
-                {folder && isSplitFolder && splitAccountLabels && splitAccountLabels.length > 1
-                  ? splitAccountLabels.join(' · ')
-                  : fileStorageAccountLabel ||
-                    file.sourceAccountEmail ||
-                    file.sourceAccountName ||
-                    'Dysk'}
-              </dd>
-            </div>
-            {splitAccountLabels && splitAccountLabels.length > 1 && (
+            {!isExternalCollectionOnly && (
+              <div className="flex items-center justify-between gap-4 border-b border-[#F0F4F9] pb-2">
+                <dt className="text-[#5F6368]">Konto</dt>
+                <dd className="truncate font-medium text-[#1F1F1F]">
+                  {folder && isSplitFolder && splitAccountLabels && splitAccountLabels.length > 1
+                    ? splitAccountLabels.join(' · ')
+                    : fileStorageAccountLabel ||
+                      file.sourceAccountEmail ||
+                      file.sourceAccountName ||
+                      'Dysk'}
+                </dd>
+              </div>
+            )}
+            {splitAccountLabels && splitAccountLabels.length > 1 && !isExternalCollectionOnly && (
               <div className="flex items-start justify-between gap-4 border-b border-[#F0F4F9] pb-2">
                 <dt className="shrink-0 text-[#5F6368]">Podział (Split)</dt>
                 <dd className="min-w-0 text-right font-medium text-[#0B57D0]">
@@ -700,10 +722,12 @@ export function FileInfoModal({
                 </dd>
               </div>
             )}
-            <div className="flex items-center justify-between gap-4 border-b border-[#F0F4F9] pb-2">
-              <dt className="text-[#5F6368]">Właściciel</dt>
-              <dd className="truncate font-medium text-[#1F1F1F]">{owner}</dd>
-            </div>
+            {!isExternalCollectionOnly && (
+              <div className="flex items-center justify-between gap-4 border-b border-[#F0F4F9] pb-2">
+                <dt className="text-[#5F6368]">Właściciel</dt>
+                <dd className="truncate font-medium text-[#1F1F1F]">{owner}</dd>
+              </div>
+            )}
             {file.sharedByEmail && (
               <div className="flex items-center justify-between gap-4 border-b border-[#F0F4F9] pb-2">
                 <dt className="text-[#5F6368]">Udostępnione przez</dt>
@@ -805,7 +829,7 @@ export function FileInfoModal({
                 onClick={() =>
                   void onChangeFolderAccount(selectedAccountId, { permanentDeleteSource })
                 }
-                className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#0B57D0] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0842A0] disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex min-h-[44px] sm:min-h-0 w-full items-center justify-center gap-2 rounded-full bg-[#0B57D0] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0842A0] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {transferBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 {transferBusy
@@ -818,20 +842,24 @@ export function FileInfoModal({
           )}
 
           <div className="flex items-center justify-between gap-2 border-t border-[#E1E3E1] pt-3.5">
-            <a
-              href={driveLink}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3.5 py-2 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-              Otwórz na Dysku Google
-            </a>
+            {!isExternalCollectionOnly ? (
+              <a
+                href={driveLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex min-h-[44px] sm:min-h-0 items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3.5 py-2 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Otwórz na Dysku Google
+              </a>
+            ) : (
+              <span className="text-[11px] text-[#5F6368]">Dostępne tylko przez kod</span>
+            )}
             <button
               type="button"
               disabled={transferBusy}
               onClick={onClose}
-              className="rounded-full bg-[#EDF2FA] px-5 py-2 text-xs font-medium text-[#0B57D0] hover:bg-[#D3E3FD] disabled:opacity-50"
+              className="min-h-[44px] sm:min-h-0 rounded-full bg-[#EDF2FA] px-5 py-2 text-xs font-medium text-[#0B57D0] hover:bg-[#D3E3FD] disabled:opacity-50"
             >
               Zamknij
             </button>

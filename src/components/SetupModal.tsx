@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowRightLeft,
   ArrowUp,
   Check,
   Copy,
@@ -11,6 +12,7 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  LogIn,
   LogOut,
   Plus,
   RefreshCw,
@@ -47,6 +49,8 @@ import { extractFolderIdFromInput, formatBytes } from '../utils/formatters';
 import { DriveApiHelpBanner, isDriveApiDisabledError } from './DriveApiHelpBanner';
 import { FirebaseAccessRequestsPanel } from './FirebaseAccessRequestsPanel';
 import { PWAInstallButton } from './PWAInstallButton';
+import { usePWAInstall } from '../hooks/usePWAInstall';
+import type { SequentialAccountStep } from './SequentialAccountFixModal';
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -66,6 +70,11 @@ interface SetupModalProps {
   onSaveAccounts: (accounts: DriveAccountConfig[]) => void;
   onRefreshStatus: () => Promise<void>;
   onRefreshStorage: () => void;
+  accountSteps?: SequentialAccountStep[];
+  misownedFilesCount?: number;
+  reconcileBusy?: boolean;
+  onOpenSequentialFix?: () => void;
+  onLoginSequentialStep?: (step: SequentialAccountStep) => void;
   onTestFaceIdLock?: () => void;
   onLogout: () => Promise<void>;
   onClose: () => void;
@@ -100,6 +109,11 @@ export function SetupModal({
   onSaveAccounts,
   onRefreshStatus,
   onRefreshStorage,
+  accountSteps = [],
+  misownedFilesCount = 0,
+  reconcileBusy = false,
+  onOpenSequentialFix,
+  onLoginSequentialStep,
   onTestFaceIdLock,
   onLogout,
   onClose,
@@ -136,6 +150,7 @@ export function SetupModal({
   const [biometricNotice, setBiometricNotice] = useState<string | null>(null);
   const [pinDraft, setPinDraft] = useState('');
   const [pinEditing, setPinEditing] = useState(false);
+  const { isInstallable, isInstalled, isIOS } = usePWAInstall();
 
   const pendingRequestsCount = accessRequests.filter(
     (r) => r.status === 'pending' && !approvedUids.has(r.uid)
@@ -562,7 +577,10 @@ export function SetupModal({
       role="dialog"
       aria-modal="true"
     >
-      <div className="flex max-h-[92dvh] w-full max-w-3xl flex-col overflow-hidden rounded-t-2xl border border-[#E1E3E1] bg-white shadow-2xl sm:rounded-2xl">
+      <div className="flex max-h-[92dvh] w-full max-w-3xl flex-col overflow-hidden rounded-t-3xl border border-[#E1E3E1] bg-white shadow-2xl sm:rounded-2xl">
+        <div className="flex justify-center pt-2.5 sm:hidden">
+          <div className="h-1 w-10 rounded-full bg-[#C4C7C5]" />
+        </div>
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[#E1E3E1] px-4 py-3.5 sm:px-5 sm:py-4">
           <div className="flex items-center gap-2.5">
@@ -574,7 +592,7 @@ export function SetupModal({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-full p-1.5 text-[#444746] transition-colors hover:bg-[#F0F4F9]"
+              className="flex h-11 w-11 items-center justify-center rounded-full text-[#444746] transition-colors hover:bg-[#F0F4F9] sm:h-9 sm:w-9"
               aria-label="Zamknij ustawienia"
             >
               <X className="h-4 w-4" />
@@ -731,6 +749,143 @@ export function SetupModal({
               {rtdbError}
             </div>
           )}
+
+          {(accountSteps.length > 0 || misownedFilesCount > 0) && (
+            <section
+              aria-label="Logowanie kont i porządkowanie plików"
+              className="rounded-xl border border-[#C2E7FF] bg-[#F8FAFD] p-3.5"
+            >
+              {(() => {
+                const pendingSteps = accountSteps.filter((s) => !s.connected);
+                const connectedCount = accountSteps.length - pendingSteps.length;
+                return (
+                  <>
+                    <div className="flex flex-wrap items-start justify-between gap-2.5">
+                      <div className="flex min-w-0 items-start gap-2.5">
+                        <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#E8F0FE] text-[#0B57D0]">
+                          <ArrowRightLeft className="h-4 w-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <h3 className="text-sm font-medium text-[#1F1F1F]">
+                            Zaloguj konta po kolei i przerzuć pliki
+                          </h3>
+                          <p className="mt-0.5 text-xs leading-relaxed text-[#5F6368]">
+                            Połączono {connectedCount} z {accountSteps.length} użytych kont.
+                            {misownedFilesCount > 0
+                              ? ` Wykryto ${misownedFilesCount} plików zapisanych na koncie innym niż docelowe.`
+                              : ' Po zalogowaniu aplikacja może automatycznie uporządkować pliki w ich ścieżkach.'}
+                          </p>
+                        </div>
+                      </div>
+
+                      {onOpenSequentialFix && (
+                        <button
+                          type="button"
+                          disabled={reconcileBusy}
+                          onClick={onOpenSequentialFix}
+                          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[#0B57D0] px-3.5 text-xs font-medium text-white hover:bg-[#0842A0] disabled:opacity-50"
+                        >
+                          {reconcileBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                          <span>
+                            {pendingSteps.length > 0
+                              ? `Zaloguj po kolei (${pendingSteps.length})`
+                              : 'Przerzuć pliki na właściwe konta'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+
+                    {accountSteps.length > 0 && (
+                      <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                        {accountSteps.map((step, idx) => {
+                          const isFirstPending = pendingSteps[0]?.key === step.key;
+                          if (step.connected) {
+                            return (
+                              <span
+                                key={step.key}
+                                className="inline-flex h-7 items-center gap-1 rounded-full border border-[#CEEAD6] bg-[#F4FBF6] px-2.5 text-[11px] font-medium text-[#137333]"
+                              >
+                                <Check className="h-3 w-3" />
+                                <span className="max-w-[200px] truncate">
+                                  #{idx + 1} {step.email || step.label}
+                                </span>
+                              </span>
+                            );
+                          }
+                          return (
+                            <button
+                              key={step.key}
+                              type="button"
+                              onClick={() => onLoginSequentialStep?.(step)}
+                              className={`inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-[11px] font-medium transition-colors ${
+                                isFirstPending
+                                  ? 'bg-[#0B57D0] text-white hover:bg-[#0842A0]'
+                                  : 'border border-[#A8C7FA] bg-white text-[#0B57D0] hover:bg-[#EDF2FA]'
+                              }`}
+                            >
+                              <LogIn className="h-3 w-3 shrink-0" />
+                              <span className="max-w-[200px] truncate">
+                                {idx + 1}. Zaloguj: {step.email || step.label}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </section>
+          )}
+
+          {/* PWA & Mobile App Settings Card */}
+          <section
+            aria-label="Aplikacja mobilna i PWA"
+            className="rounded-xl border border-[#E1E3E1] bg-[#F8FAFD] p-3.5"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#E8F0FE] text-[#0B57D0]">
+                  <Smartphone className="h-4 w-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-medium text-[#1F1F1F]">
+                      Aplikacja mobilna i PWA
+                    </h3>
+                    <span
+                      className={`text-[11px] font-medium ${
+                        isInstalled ? 'text-[#137333]' : 'text-[#5F6368]'
+                      }`}
+                    >
+                      {isInstalled
+                        ? 'Zainstalowana jako aplikacja'
+                        : isInstallable
+                        ? 'Gotowa do instalacji'
+                        : isIOS
+                        ? 'iPhone / iPad (Safari)'
+                        : 'Wersja przeglądarkowa'}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-xs leading-relaxed text-[#5F6368]">
+                    {isInstalled
+                      ? 'DualDrive działa w trybie pełnoekranowej aplikacji PWA z buforem offline i obsługą gestów dotykowych.'
+                      : isInstallable
+                      ? 'Zainstaluj DualDrive na ekranie głównym telefonu lub komputera, aby korzystać z szybkiego trybu pełnoekranowego.'
+                      : isIOS
+                      ? 'W Safari dotknij przycisku Udostępnij na dolnym pasku i wybierz „Dodaj do ekranu początkowego”.'
+                      : 'Otwórz adres aplikacji w Safari na iOS lub Chrome na Androidzie, aby zainstalować ją jako aplikację PWA na ekranie głównym.'}
+                  </p>
+                </div>
+              </div>
+
+              {!isInstalled && (isInstallable || isIOS) && (
+                <div className="w-full sm:w-auto sm:shrink-0">
+                  <PWAInstallButton />
+                </div>
+              )}
+            </div>
+          </section>
 
           {/* Mobile Face ID Lock Settings Card */}
           <section
