@@ -2281,6 +2281,19 @@ async function startServer() {
       });
 
       cacheFileMetaList([copyRes.data]);
+      const authUserUid = (req as Request & { authUser?: AuthenticatedUser }).authUser?.uid || 'anon';
+      if (copyRes.data.id) {
+        for (const thumbSize of [320, 480, 640, 1200, 2048]) {
+          const srcCachedThumb = getCachedThumbBuffer(`${authUserUid}:${fileId}:${thumbSize}`);
+          if (srcCachedThumb) {
+            setCachedThumbBuffer(
+              `${authUserUid}:${copyRes.data.id}:${thumbSize}`,
+              srcCachedThumb.buffer,
+              srcCachedThumb.contentType
+            );
+          }
+        }
+      }
       res.status(201).json({ file: copyRes.data });
     } catch (err) {
       const parsed = extractDriveErrorMessage(err);
@@ -4835,14 +4848,23 @@ async function startServer() {
   });
 
   app.get('/api/public/shared/:code/thumb/:fileId', async (req: Request, res: Response) => {
-    const col = await resolvePublicCollectionAsync(req.params.code || '');
+    const codeParam = req.params.code || '';
     const fileId = req.params.fileId;
-    if (!col || !isValidDriveId(fileId) || fileId === 'root') {
+    if (!isValidDriveId(fileId) || fileId === 'root') {
       res.status(404).end();
       return;
     }
 
-    const allowedItem = findItemInCollection(col.items, fileId);
+    let col = await resolvePublicCollectionAsync(codeParam);
+    let allowedItem = col ? findItemInCollection(col.items, fileId) : null;
+    if (!allowedItem) {
+      col = await resolvePublicCollectionAsync(codeParam, true);
+      allowedItem = col ? findItemInCollection(col.items, fileId) : null;
+    }
+    if (!col) {
+      res.status(404).end();
+      return;
+    }
     if (!allowedItem) {
       res.status(403).end();
       return;
@@ -4868,16 +4890,18 @@ async function startServer() {
         : allowedItem.id;
 
     try {
+      // 0) Fast pre-seeded JPEG thumbnail stored in dysk-public RTDB (external uploads & fresh drive-copy items)
+      const rtdbThumb = await fetchPublicMediaBufferFromRtdb(col.code, fileId, true);
+      if (rtdbThumb && rtdbThumb.buffer.length > 32) {
+        setCachedThumbBuffer(cacheKey, rtdbThumb.buffer, rtdbThumb.contentType);
+        res.setHeader('Content-Type', rtdbThumb.contentType);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'public, max-age=1800');
+        res.send(rtdbThumb.buffer);
+        return;
+      }
+
       if (allowedItem.storageOrigin === 'external' || allowedItem.id.startsWith('ext-')) {
-        const rtdbThumb = await fetchPublicMediaBufferFromRtdb(col.code, fileId, true);
-        if (rtdbThumb) {
-          setCachedThumbBuffer(cacheKey, rtdbThumb.buffer, rtdbThumb.contentType);
-          res.setHeader('Content-Type', rtdbThumb.contentType);
-          res.setHeader('X-Content-Type-Options', 'nosniff');
-          res.setHeader('Cache-Control', 'public, max-age=1800');
-          res.send(rtdbThumb.buffer);
-          return;
-        }
         res.status(404).end();
         return;
       }
@@ -4897,7 +4921,7 @@ async function startServer() {
           const cType = (resp.headers.get('content-type') || '').toLowerCase();
           if (cType.startsWith('image/') && cType !== 'image/svg+xml') {
             const buf = Buffer.from(await resp.arrayBuffer());
-            if (buf.length > 0) {
+            if (buf.length > 32) {
               setCachedThumbBuffer(cacheKey, buf, cType);
               res.setHeader('Content-Type', cType);
               res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -4929,11 +4953,13 @@ async function startServer() {
             const tType = (tResp.headers.get('content-type') || '').toLowerCase();
             if (tResp.ok && tType.startsWith('image/') && tType !== 'image/svg+xml') {
               const buf = Buffer.from(await tResp.arrayBuffer());
-              setCachedThumbBuffer(cacheKey, buf, tType);
-              res.setHeader('Content-Type', tType);
-              res.setHeader('X-Content-Type-Options', 'nosniff');
-              res.send(buf);
-              return;
+              if (buf.length > 32) {
+                setCachedThumbBuffer(cacheKey, buf, tType);
+                res.setHeader('Content-Type', tType);
+                res.setHeader('X-Content-Type-Options', 'nosniff');
+                res.send(buf);
+                return;
+              }
             }
           }
         } catch {
@@ -4941,21 +4967,27 @@ async function startServer() {
         }
       }
 
-      // 3) Fallback to cached preview stored in dysk-public RTDB
-      const rtdbThumb = await fetchPublicMediaBufferFromRtdb(col.code, fileId, true);
-      if (rtdbThumb) {
-        setCachedThumbBuffer(cacheKey, rtdbThumb.buffer, rtdbThumb.contentType);
-        res.setHeader('Content-Type', rtdbThumb.contentType);
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Cache-Control', 'public, max-age=1800');
-        res.send(rtdbThumb.buffer);
+      // 3) Fallback for native images & HEIC: stream original media for client decode/display
+      const opened = await openSharedItemStream(allowedItem, col);
+      const lowerContentType = (opened.contentType || '').toLowerCase();
+      if (
+        lowerContentType.includes('text/html') ||
+        lowerContentType.includes('application/json') ||
+        lowerContentType.includes('image/svg+xml')
+      ) {
+        opened.stream.destroy();
+        res.status(404).end();
         return;
       }
-
-      // 4) Fallback for native images & HEIC: stream original media for client decode/display
-      const opened = await openSharedItemStream(allowedItem, col);
       res.setHeader('Content-Type', opened.contentType);
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      opened.stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(404).end();
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
       opened.stream.pipe(res);
     } catch {
       if (!res.headersSent) {

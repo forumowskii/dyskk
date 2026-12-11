@@ -268,6 +268,134 @@ export async function saveExternalFileToPublicRtdb(
   };
 }
 
+export interface PublicThumbSeedPair {
+  sourceFileId: string;
+  targetItemId: string;
+  name: string;
+  mimeType: string;
+  token?: string | null;
+}
+
+export async function generateThumbnailDataUrlFromSource(
+  sourceFileId: string,
+  meta: { name?: string; mimeType?: string; token?: string | null }
+): Promise<string | null> {
+  if (!sourceFileId) return null;
+  const effMime = meta.mimeType || 'application/octet-stream';
+  if (!isPreviewableImage(effMime, meta.name || '')) {
+    return null;
+  }
+
+  let blob: Blob | null = null;
+  // 1) Fast path: use the already-indexed source Drive file's 480px JPEG thumbnail
+  try {
+    const thumbRes = await authorizedFetch(
+      `/api/drive/thumbnail/${encodeURIComponent(sourceFileId)}?size=480`,
+      { driveOAuthToken: meta.token ?? null }
+    );
+    if (thumbRes.ok) {
+      const candidate = await thumbRes.blob();
+      const cType = (candidate.type || '').toLowerCase();
+      if (
+        candidate.size > 32 &&
+        !cType.includes('text/html') &&
+        !cType.includes('application/json')
+      ) {
+        blob = candidate;
+      }
+    }
+  } catch {
+    // Fall back to source preview below
+  }
+
+  // 2) Fallback: decode original source preview (e.g. if source HEIC also lacks Drive thumbnail)
+  if (!blob) {
+    try {
+      const previewRes = await authorizedFetch(
+        `/api/drive/preview/${encodeURIComponent(sourceFileId)}`,
+        { driveOAuthToken: meta.token ?? null }
+      );
+      if (previewRes.ok) {
+        const candidate = await previewRes.blob();
+        const cType = (candidate.type || '').toLowerCase();
+        if (
+          candidate.size > 32 &&
+          candidate.size <= 25 * 1024 * 1024 &&
+          !cType.includes('text/html') &&
+          !cType.includes('application/json')
+        ) {
+          blob = candidate;
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  if (!blob) return null;
+
+  try {
+    if (await isRawHeicBlob(blob, meta.name, effMime)) {
+      blob = await convertHeicBlobToJpeg(blob, {
+        quality: 0.82,
+        maxDimension: 600,
+      });
+    }
+    const dataUrl = await renderResizedJpegDataUrl(blob, 480, 0.78);
+    return dataUrl.startsWith('data:image/') ? dataUrl : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function seedPublicCollectionThumbsFromSources(
+  rawCode: string,
+  pairs: PublicThumbSeedPair[]
+): Promise<void> {
+  const normCode = normalizeShareCode(rawCode);
+  if (!normCode || pairs.length === 0) return;
+
+  const previewPairs = pairs.filter((p) =>
+    isPreviewableImage(p.mimeType || 'application/octet-stream', p.name || '')
+  );
+  if (previewPairs.length === 0) return;
+
+  let cursor = 0;
+  const workerCount = Math.min(4, previewPairs.length);
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < previewPairs.length) {
+        const idx = cursor;
+        cursor += 1;
+        const pair = previewPairs[idx];
+        if (!pair || !pair.sourceFileId || !pair.targetItemId) continue;
+
+        try {
+          const thumbDataUrl = await generateThumbnailDataUrlFromSource(pair.sourceFileId, {
+            name: pair.name,
+            mimeType: pair.mimeType,
+            token: pair.token,
+          });
+          if (!thumbDataUrl) continue;
+
+          const entry: PublicSharedMediaEntry = {
+            id: pair.targetItemId,
+            name: pair.name || 'Plik',
+            mimeType: pair.mimeType || 'application/octet-stream',
+            thumbDataUrl,
+            updatedAt: Date.now(),
+          };
+          await savePublicSharedMediaToRtdb(normCode, entry);
+          publicMediaMemoryCache.set(`${normCode}:${pair.targetItemId}`, entry);
+        } catch {
+          // Non-fatal: server/client fallback still handles item rendering
+        }
+      }
+    })
+  );
+}
+
 export async function syncSharedCollectionPublicMedia(
   collection: SharedCollection,
   options?: {
@@ -292,7 +420,7 @@ export async function syncSharedCollectionPublicMedia(
     if (missing.length === 0) return;
 
     let cursor = 0;
-    const workerCount = Math.min(2, missing.length);
+    const workerCount = Math.min(4, missing.length);
 
     const processItem = async (item: SharedCollectionItem) => {
       const effId = getEffectiveDriveId(item);
@@ -305,30 +433,42 @@ export async function syncSharedCollectionPublicMedia(
       const isImage = isPreviewableImage(effMime, item.name);
       if (isImage) {
         let blob: Blob | null = null;
+        // 1) Try fast Drive thumbnail first (avoids downloading multi-MB originals for 30+ images)
         try {
-          const previewRes = await authorizedFetch(
-            `/api/drive/preview/${encodeURIComponent(effId)}`,
+          const thumbRes = await authorizedFetch(
+            `/api/drive/thumbnail/${encodeURIComponent(effId)}?size=1200`,
             { driveOAuthToken: token }
           );
-          if (previewRes.ok) {
-            const candidate = await previewRes.blob();
-            if (candidate.size > 0 && !candidate.type.includes('text/html')) {
+          if (thumbRes.ok) {
+            const candidate = await thumbRes.blob();
+            const cType = (candidate.type || '').toLowerCase();
+            if (
+              candidate.size > 32 &&
+              !cType.includes('text/html') &&
+              !cType.includes('application/json')
+            ) {
               blob = candidate;
             }
           }
         } catch {
-          // Fall back to thumbnail endpoint below
+          // Fall back to full preview below
         }
 
         if (!blob) {
           try {
-            const thumbRes = await authorizedFetch(
-              `/api/drive/thumbnail/${encodeURIComponent(effId)}?size=2048`,
+            const previewRes = await authorizedFetch(
+              `/api/drive/preview/${encodeURIComponent(effId)}`,
               { driveOAuthToken: token }
             );
-            if (thumbRes.ok) {
-              const candidate = await thumbRes.blob();
-              if (candidate.size > 0 && !candidate.type.includes('text/html')) {
+            if (previewRes.ok) {
+              const candidate = await previewRes.blob();
+              const cType = (candidate.type || '').toLowerCase();
+              if (
+                candidate.size > 32 &&
+                candidate.size <= 25 * 1024 * 1024 &&
+                !cType.includes('text/html') &&
+                !cType.includes('application/json')
+              ) {
                 blob = candidate;
               }
             }
@@ -341,8 +481,8 @@ export async function syncSharedCollectionPublicMedia(
 
         if (await isRawHeicBlob(blob, item.name, effMime)) {
           blob = await convertHeicBlobToJpeg(blob, {
-            quality: 0.88,
-            maxDimension: 2048,
+            quality: 0.85,
+            maxDimension: 1600,
           });
         }
 
@@ -351,7 +491,7 @@ export async function syncSharedCollectionPublicMedia(
           blob.size <= 1_800_000 && DIRECT_IMAGE_MIMES.has(blob.type.toLowerCase());
         const mediaDataUrl = canKeepOriginal
           ? await blobToDataUrl(blob)
-          : await renderResizedJpegDataUrl(blob, 2048, 0.85);
+          : await renderResizedJpegDataUrl(blob, 1600, 0.84);
 
         const entry: PublicSharedMediaEntry = {
           id: item.id,

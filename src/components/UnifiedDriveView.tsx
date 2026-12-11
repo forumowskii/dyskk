@@ -898,8 +898,30 @@ function UnifiedThumbnail({
     file.storageOrigin,
   ]);
 
+  const { objectUrl, loading, error } = useAuthorizedMediaUrl(
+    !isExternalShared &&
+      inView &&
+      !externalThumbUrl &&
+      !directThumbUrl &&
+      !skipKnownFailedThumb &&
+      !skipNonVisualThumb
+      ? `/api/drive/thumbnail/${encodeURIComponent(file.id)}?size=480`
+      : null,
+    { fileName: file.name, mimeType: effectiveMime, heicQuality: 0.78, maxDimension: 640 }
+  );
+
+  const canUseSharedRtdbThumb = Boolean(
+    file.sharedCollectionCode &&
+      !isMissing &&
+      !coverKind &&
+      inView &&
+      (isExternalShared ||
+        (isPreviewableImage(effectiveMime, file.name) &&
+          (!file.thumbnailLink || error || thumbImgFailed || directThumbFailed)))
+  );
+
   useEffect(() => {
-    if (!isExternalShared || !inView || !file.sharedCollectionCode || coverKind) {
+    if (!canUseSharedRtdbThumb || !file.sharedCollectionCode) {
       setExternalThumbUrl(null);
       setExternalThumbLoading(false);
       return;
@@ -934,23 +956,13 @@ function UnifiedThumbnail({
       cancelled = true;
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
-  }, [isExternalShared, inView, file.sharedCollectionCode, file.id, effectiveMime, coverKind]);
-
-  const { objectUrl, loading, error } = useAuthorizedMediaUrl(
-    !isExternalShared &&
-      inView &&
-      !directThumbUrl &&
-      !skipKnownFailedThumb &&
-      !skipNonVisualThumb
-      ? `/api/drive/thumbnail/${encodeURIComponent(file.id)}?size=480`
-      : null,
-    { fileName: file.name, mimeType: effectiveMime, heicQuality: 0.78, maxDimension: 640 }
-  );
+  }, [canUseSharedRtdbThumb, file.sharedCollectionCode, file.id, effectiveMime]);
 
   const numericSize = Number(file.size) || 0;
   const shouldDecodeHeicFallback =
     !isExternalShared &&
     inView &&
+    !externalThumbUrl &&
     heic &&
     (directThumbFailed || skipKnownFailedThumb || (!directThumbUrl && (error || thumbImgFailed))) &&
     numericSize <= 25 * 1024 * 1024;
@@ -962,18 +974,19 @@ function UnifiedThumbnail({
 
   const activeThumbUrl = coverKind
     ? null
-    : isExternalShared
-    ? !thumbImgFailed
-      ? externalThumbUrl
-      : null
-    : directThumbUrl || (!thumbImgFailed && objectUrl) || heicFallback.objectUrl;
+    : (!thumbImgFailed && externalThumbUrl) ||
+      directThumbUrl ||
+      (!thumbImgFailed && objectUrl) ||
+      heicFallback.objectUrl;
   const isWaiting = coverKind
     ? !inView || coverSnapshot === undefined
     : isExternalShared
     ? !inView || externalThumbLoading
-    : (!inView && !skipNonVisualThumb) ||
-      (!directThumbUrl && !skipNonVisualThumb && loading) ||
-      (shouldDecodeHeicFallback && heicFallback.loading);
+    : !activeThumbUrl &&
+      ((!inView && !skipNonVisualThumb) ||
+        externalThumbLoading ||
+        (!directThumbUrl && !skipNonVisualThumb && loading) ||
+        (shouldDecodeHeicFallback && heicFallback.loading));
 
   const { Icon, colorClass, label } = getFileIconMeta(
     file.mimeType,

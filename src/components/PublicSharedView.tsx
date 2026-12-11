@@ -12,7 +12,6 @@ import {
   LogOut,
   Minus,
   Plus,
-  Share2,
   X,
 } from 'lucide-react';
 import { AppLogo } from './AppLogo';
@@ -59,7 +58,6 @@ import {
   ReadyDownloadBanner,
   type NonZipDownloadTarget,
 } from './MultiFileDownloadModal';
-import { PWAInstallButton } from './PWAInstallButton';
 import {
   ArchiveExplorerView,
   CoverSnapshotCard,
@@ -189,18 +187,50 @@ function usePublicMediaBlob(
     setError(false);
     setObjectUrl(null);
 
-    const loadUrl = async (fetchUrl: string) => {
-      const res = await fetch(fetchUrl, { signal: abortController.signal });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      let blob = await res.blob();
-      if (await isRawHeicBlob(blob, fileName, mimeType)) {
-        blob = await convertHeicBlobToJpeg(blob, {
+    const normalizeLoadedBlob = async (rawBlob: Blob): Promise<Blob> => {
+      if (rawBlob.size < 16) {
+        throw new Error('Pusty plik podglądu.');
+      }
+      const lowerType = (rawBlob.type || '').toLowerCase();
+      if (
+        lowerType.includes('text/html') ||
+        lowerType.includes('application/json') ||
+        lowerType.includes('image/svg+xml')
+      ) {
+        throw new Error('Nieprawidłowy format odpowiedzi.');
+      }
+      const headText = await rawBlob
+        .slice(0, 32)
+        .text()
+        .catch(() => '');
+      const trimmedHead = headText.trimStart().toLowerCase();
+      if (
+        trimmedHead.startsWith('<!doctype') ||
+        trimmedHead.startsWith('<html') ||
+        trimmedHead.startsWith('{"error"')
+      ) {
+        throw new Error('Otrzymano dokument zamiast pliku multimedialnego.');
+      }
+
+      if (await isRawHeicBlob(rawBlob, fileName, mimeType)) {
+        const converted = await convertHeicBlobToJpeg(rawBlob, {
           quality: 0.88,
           maxDimension,
           signal: abortController.signal,
         });
+        if (converted.size < 16) {
+          throw new Error('Nie udało się zdekodować obrazu HEIC.');
+        }
+        return converted;
       }
-      return blob;
+      return rawBlob;
+    };
+
+    const loadUrl = async (fetchUrl: string) => {
+      const res = await fetch(fetchUrl, { signal: abortController.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const rawBlob = await res.blob();
+      return normalizeLoadedBlob(rawBlob);
     };
 
     void (async () => {
@@ -208,16 +238,12 @@ function usePublicMediaBlob(
         let blob: Blob | null = null;
 
         if (code && itemId) {
-          blob = await loadPublicMediaBlob(code, itemId, {
+          const rtdbRaw = await loadPublicMediaBlob(code, itemId, {
             preferThumb,
             mimeType,
           }).catch(() => null);
-          if (blob && (await isRawHeicBlob(blob, fileName, mimeType))) {
-            blob = await convertHeicBlobToJpeg(blob, {
-              quality: 0.88,
-              maxDimension,
-              signal: abortController.signal,
-            });
+          if (rtdbRaw) {
+            blob = await normalizeLoadedBlob(rtdbRaw).catch(() => null);
           }
         }
 
@@ -231,6 +257,8 @@ function usePublicMediaBlob(
               throw firstErr;
             }
           }
+        } else if (!blob && fallbackUrl) {
+          blob = await loadUrl(fallbackUrl);
         }
 
         if (!blob) {
@@ -306,6 +334,7 @@ function PublicItemCard({
     [item.id, item.name, item.mimeType, item.size, item.shortcutDetails, normCode, item.storageOrigin]
   );
   const coverKind = !folder ? getCoverKindForItem(coverDescriptor) : null;
+  const needsLazyPreview = !folder && (Boolean(coverKind) || isImg);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const [cardInView, setCardInView] = useState<boolean>(() =>
     Boolean(coverKind && getCachedCoverSnapshot(coverDescriptor) !== undefined)
@@ -313,9 +342,10 @@ function PublicItemCard({
   const [coverSnapshot, setCoverSnapshot] = useState<CoverSnapshotData | null | undefined>(() =>
     coverKind ? getCachedCoverSnapshot(coverDescriptor) : null
   );
+  const [imgFailed, setImgFailed] = useState<boolean>(false);
 
   useEffect(() => {
-    if (!coverKind || cardInView) return;
+    if (!needsLazyPreview || cardInView) return;
     const el = cardRef.current;
     if (!el || typeof IntersectionObserver === 'undefined') {
       setCardInView(true);
@@ -332,7 +362,7 @@ function PublicItemCard({
     );
     obs.observe(el);
     return () => obs.disconnect();
-  }, [coverKind, cardInView, item.id]);
+  }, [needsLazyPreview, cardInView, item.id]);
 
   useEffect(() => {
     if (!coverKind) {
@@ -372,7 +402,7 @@ function PublicItemCard({
       : null;
 
   const { objectUrl, loading, error } = usePublicMediaBlob(thumbApiUrl, {
-    enabled: isImg,
+    enabled: isImg && cardInView,
     code: normCode,
     itemId: item.id,
     preferThumb: true,
@@ -381,6 +411,10 @@ function PublicItemCard({
     maxDimension: 600,
     fallbackUrl: fallbackThumbUrl,
   });
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [objectUrl]);
 
   if (folder) {
     const childCount = Array.isArray(item.children) ? item.children.length : 0;
@@ -487,14 +521,16 @@ function PublicItemCard({
         >
           {coverSnapshot ? (
             <CoverSnapshotCard snapshot={coverSnapshot} variant="compact" />
-          ) : isImg && objectUrl && !error ? (
+          ) : isImg && objectUrl && !error && !imgFailed ? (
             <img
               src={objectUrl}
               alt={item.name}
+              onError={() => setImgFailed(true)}
               className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
               loading="lazy"
             />
-          ) : (isImg && loading) || (coverKind && (!cardInView || coverSnapshot === undefined)) ? (
+          ) : (isImg && (!cardInView || loading)) ||
+            (coverKind && (!cardInView || coverSnapshot === undefined)) ? (
             <Loader2 className="h-6 w-6 animate-spin text-[#5F6368]" />
           ) : (
             <div className="flex flex-col items-center justify-center gap-1.5 px-3 text-center">
@@ -1185,37 +1221,9 @@ export function PublicSharedView() {
     });
   };
 
-  const canNativeShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
-
-  const handleShareCollectionLink = async () => {
-    if (!collection || !unlockedCode) return;
-    const formattedCode = formatShareCode(unlockedCode);
-    const shareUrl = `${window.location.origin}/shared?code=${encodeURIComponent(formattedCode)}`;
-    if (canNativeShare) {
-      try {
-        await navigator.share({
-          title: collection.name,
-          text: `Kod dostępu do folderu: ${formattedCode}`,
-          url: shareUrl,
-        });
-        return;
-      } catch {
-        // Ignore dismiss
-      }
-    }
-    try {
-      await navigator.clipboard?.writeText(shareUrl);
-    } catch {
-      // Ignore clipboard fallback errors
-    }
-  };
-
   if (!collection) {
     return (
       <div className="relative flex min-h-[100dvh] flex-col items-center justify-center bg-[#F8FAFD] px-4 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))] text-[#1F1F1F]">
-        <div className="absolute right-4 top-[max(1rem,env(safe-area-inset-top))]">
-          <PWAInstallButton compact />
-        </div>
         <div className="w-full max-w-md rounded-2xl border border-[#E1E3E1] bg-white p-6 shadow-[0_8px_30px_rgba(60,64,67,0.12)] sm:p-8">
           <div className="flex flex-col items-center text-center">
             <AppLogo className="h-12 w-12" />
@@ -1313,19 +1321,6 @@ export function PublicSharedView() {
           </div>
 
           <div className="flex items-center gap-2 overflow-x-auto pb-0.5 sm:overflow-visible sm:pb-0">
-            <PWAInstallButton compact />
-
-            {canNativeShare && (
-              <button
-                type="button"
-                onClick={() => void handleShareCollectionLink()}
-                className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3.5 text-xs font-medium text-[#1F1F1F] hover:bg-[#F0F4F9]"
-              >
-                <Share2 className="h-3.5 w-3.5 text-[#0B57D0]" />
-                <span>Udostępnij</span>
-              </button>
-            )}
-
             <button
               type="button"
               disabled={currentItems.length === 0}

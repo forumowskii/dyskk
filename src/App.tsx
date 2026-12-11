@@ -107,7 +107,9 @@ import {
   fetchPublicSharedZipBlob,
   MAX_EXTERNAL_SHARED_FILE_BYTES,
   saveExternalFileToPublicRtdb,
+  seedPublicCollectionThumbsFromSources,
   syncSharedCollectionPublicMedia,
+  type PublicThumbSeedPair,
 } from './utils/publicShareMedia';
 import type { AuthUserSummary, UserAccessEvaluation } from './firebase';
 import type {
@@ -5962,8 +5964,13 @@ function AuthenticatedApp() {
     driveToken: string,
     collectionMeta: { id: string; name: string; code: string },
     depth = 0
-  ): Promise<{ node: SharedCollectionItem; createdIds: string[] }> => {
+  ): Promise<{
+    node: SharedCollectionItem;
+    createdIds: string[];
+    thumbSeeds: PublicThumbSeedPair[];
+  }> => {
     const createdIds: string[] = [];
+    const thumbSeeds: PublicThumbSeedPair[] = [];
     const effId = getEffectiveDriveId(item);
     const acc = accountsRef.current.find((a) => a.id === accountId);
 
@@ -5979,6 +5986,7 @@ function AuthenticatedApp() {
           addedAt: Date.now(),
         },
         createdIds,
+        thumbSeeds,
       };
     }
 
@@ -6007,8 +6015,18 @@ function AuthenticatedApp() {
       createdIds.push(copied.id);
       isolatedCollectionItemIdsRef.current.add(copied.id);
 
+      const resolvedName = copied.name || item.name || 'Plik';
+      const resolvedMime = copied.mimeType || item.mimeType || 'application/octet-stream';
+      thumbSeeds.push({
+        sourceFileId: effId,
+        targetItemId: copied.id,
+        name: resolvedName,
+        mimeType: resolvedMime,
+        token: driveToken,
+      });
+
       if (!isBrowserOnlyDriveMode()) {
-        void authorizedFetch('/api/drive/share', {
+        await authorizedFetch('/api/drive/share', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           driveOAuthToken: driveToken,
@@ -6024,8 +6042,8 @@ function AuthenticatedApp() {
       return {
         node: {
           id: copied.id,
-          name: copied.name || item.name || 'Plik',
-          mimeType: copied.mimeType || item.mimeType || 'application/octet-stream',
+          name: resolvedName,
+          mimeType: resolvedMime,
           ...((copied.size || item.size) ? { size: copied.size || item.size } : {}),
           ...((copied.modifiedTime || item.modifiedTime)
             ? { modifiedTime: copied.modifiedTime || item.modifiedTime }
@@ -6047,6 +6065,7 @@ function AuthenticatedApp() {
           addedAt: Date.now(),
         },
         createdIds,
+        thumbSeeds,
       };
     }
 
@@ -6074,7 +6093,7 @@ function AuthenticatedApp() {
     isolatedCollectionItemIdsRef.current.add(newFolderId);
 
     if (!isBrowserOnlyDriveMode()) {
-      void authorizedFetch('/api/drive/share', {
+      await authorizedFetch('/api/drive/share', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         driveOAuthToken: driveToken,
@@ -6130,6 +6149,7 @@ function AuthenticatedApp() {
           );
           childrenNodes.push(subRes.node);
           createdIds.push(...subRes.createdIds);
+          thumbSeeds.push(...subRes.thumbSeeds);
         }
       }
     }
@@ -6155,6 +6175,7 @@ function AuthenticatedApp() {
         ...(childrenNodes.length > 0 ? { children: childrenNodes } : {}),
       },
       createdIds,
+      thumbSeeds,
     };
   };
 
@@ -6164,6 +6185,7 @@ function AuthenticatedApp() {
     tokenOverrideByAccount?: Record<string, string>
   ): Promise<SharedCollectionItem[]> => {
     const out: SharedCollectionItem[] = [];
+    const allThumbSeeds: PublicThumbSeedPair[] = [];
     const seen = new Set<string>();
     const validAccs = accountsRef.current.filter((a) => a.folderId.trim().length > 0);
     const defaultAccId = validAccs[0]?.id || '';
@@ -6211,7 +6233,7 @@ function AuthenticatedApp() {
         collectionMeta
       );
 
-      const { node } = await duplicateDriveItemTreeIntoHiddenFolder(
+      const { node, thumbSeeds } = await duplicateDriveItemTreeIntoHiddenFolder(
         f,
         containerFolderId,
         accId,
@@ -6219,6 +6241,14 @@ function AuthenticatedApp() {
         collectionMeta
       );
       out.push(node);
+      allThumbSeeds.push(...thumbSeeds);
+    }
+
+    if (allThumbSeeds.length > 0) {
+      await seedPublicCollectionThumbsFromSources(collectionMeta.code, allThumbSeeds).catch(
+        () => {}
+      );
+      evictPublicMediaCache(collectionMeta.code);
     }
     return out;
   };
