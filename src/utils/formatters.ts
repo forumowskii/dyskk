@@ -248,6 +248,157 @@ export function isVideoFile(mimeType?: string, fileName?: string): boolean {
   return false;
 }
 
+const CSV_EXTENSIONS = ['.csv', '.tsv'];
+const TEXT_EXTENSIONS = [
+  '.txt',
+  '.log',
+  '.md',
+  '.markdown',
+  '.json',
+  '.jsonl',
+  '.xml',
+  '.yaml',
+  '.yml',
+  '.ini',
+  '.cfg',
+  '.conf',
+  '.env',
+  '.sql',
+  '.js',
+  '.ts',
+  '.tsx',
+  '.jsx',
+  '.css',
+  '.html',
+  '.htm',
+  '.py',
+  '.java',
+  '.c',
+  '.cpp',
+  '.h',
+  '.sh',
+  '.bat',
+  '.ps1',
+  '.srt',
+  '.vtt',
+  '.nfo',
+  '.readme',
+];
+
+const ARCHIVE_INSPECTABLE_EXTENSIONS = [
+  '.zip',
+  '.rar',
+  '.tar',
+  '.tar.gz',
+  '.tgz',
+  '.gz',
+  '.gzip',
+  '.cbz',
+  '.cbr',
+];
+
+export function isCsvFile(mimeType?: string, fileName?: string): boolean {
+  const lowerMime = (mimeType || '').toLowerCase().split(';')[0].trim();
+  const lowerName = (fileName || '').toLowerCase().trim();
+  if (
+    lowerMime === 'text/csv' ||
+    lowerMime === 'application/csv' ||
+    lowerMime === 'text/tab-separated-values' ||
+    lowerMime === 'text/tsv'
+  ) {
+    return true;
+  }
+  if (lowerName && CSV_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
+    return true;
+  }
+  return false;
+}
+
+export function isArchiveInspectable(mimeType?: string, fileName?: string): boolean {
+  const lowerMime = (mimeType || '').toLowerCase().split(';')[0].trim();
+  const lowerName = (fileName || '').toLowerCase().trim();
+  if (
+    lowerMime === 'application/zip' ||
+    lowerMime === 'application/x-zip-compressed' ||
+    lowerMime === 'application/x-rar-compressed' ||
+    lowerMime === 'application/vnd.rar' ||
+    lowerMime === 'application/x-rar' ||
+    lowerMime === 'application/x-tar' ||
+    lowerMime === 'application/gzip' ||
+    lowerMime === 'application/x-gzip'
+  ) {
+    return true;
+  }
+  if (lowerName && ARCHIVE_INSPECTABLE_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
+    return true;
+  }
+  return false;
+}
+
+export function isTextPreviewFile(mimeType?: string, fileName?: string): boolean {
+  if (
+    isCsvFile(mimeType, fileName) ||
+    isPreviewableImage(mimeType || '', fileName) ||
+    isAudioFile(mimeType, fileName) ||
+    isVideoFile(mimeType, fileName) ||
+    isArchiveFile(mimeType, fileName)
+  ) {
+    return false;
+  }
+  const lowerMime = (mimeType || '').toLowerCase().split(';')[0].trim();
+  if (isPreviewablePdf(lowerMime) || lowerMime === FOLDER_MIME) {
+    return false;
+  }
+  if (
+    lowerMime.startsWith('text/') ||
+    lowerMime === 'application/json' ||
+    lowerMime === 'application/xml' ||
+    lowerMime === 'application/javascript' ||
+    lowerMime === 'application/typescript' ||
+    lowerMime === 'application/x-yaml' ||
+    lowerMime === 'application/x-sh'
+  ) {
+    return true;
+  }
+  if (fileName) {
+    const lowerName = fileName.toLowerCase().trim();
+    return TEXT_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+  }
+  return false;
+}
+
+export function inferMimeFromFileName(fileName?: string): string {
+  const lower = (fileName || '').toLowerCase().trim();
+  if (!lower) return 'application/octet-stream';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.heic')) return 'image/heic';
+  if (lower.endsWith('.heif')) return 'image/heif';
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.csv')) return 'text/csv';
+  if (lower.endsWith('.tsv')) return 'text/tab-separated-values';
+  if (lower.endsWith('.txt') || lower.endsWith('.log') || lower.endsWith('.nfo')) return 'text/plain';
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'text/markdown';
+  if (lower.endsWith('.json') || lower.endsWith('.jsonl')) return 'application/json';
+  if (lower.endsWith('.xml')) return 'application/xml';
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html';
+  if (lower.endsWith('.mp4') || lower.endsWith('.m4v')) return 'video/mp4';
+  if (lower.endsWith('.mov')) return 'video/quicktime';
+  if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.zip') || lower.endsWith('.cbz')) return 'application/zip';
+  if (lower.endsWith('.rar') || lower.endsWith('.cbr')) return 'application/vnd.rar';
+  if (lower.endsWith('.tar')) return 'application/x-tar';
+  if (lower.endsWith('.gz') || lower.endsWith('.tgz')) return 'application/gzip';
+  const audioMime = inferAudioMimeType(lower);
+  if (audioMime) return audioMime;
+  if (TEXT_EXTENSIONS.some((ext) => lower.endsWith(ext))) return 'text/plain';
+  return 'application/octet-stream';
+}
+
 export function isArchiveFile(mimeType?: string, fileName?: string): boolean {
   const lowerMime = (mimeType || '').toLowerCase().split(';')[0].trim();
   if (
@@ -286,7 +437,10 @@ export function isPreviewable(
     isPreviewableImage(eff, fileName) ||
     isPreviewablePdf(eff) ||
     isAudioFile(eff, fileName) ||
-    isVideoFile(eff, fileName)
+    isVideoFile(eff, fileName) ||
+    isCsvFile(eff, fileName) ||
+    isTextPreviewFile(eff, fileName) ||
+    isArchiveFile(eff, fileName)
   );
 }
 
@@ -323,11 +477,13 @@ export function getFileIconMeta(
   if (effMime === 'application/pdf') {
     return { Icon: FileText, colorClass: 'text-[#D93025]', label: 'PDF' };
   }
+  if (isCsvFile(effMime, fileName)) {
+    return { Icon: FileSpreadsheet, colorClass: 'text-[#188038]', label: 'CSV' };
+  }
   if (
     effMime === 'application/vnd.google-apps.spreadsheet' ||
     effMime.includes('spreadsheet') ||
-    effMime.includes('excel') ||
-    effMime === 'text/csv'
+    effMime.includes('excel')
   ) {
     return { Icon: FileSpreadsheet, colorClass: 'text-[#188038]', label: 'Arkusz' };
   }
@@ -337,6 +493,33 @@ export function getFileIconMeta(
     effMime.includes('powerpoint')
   ) {
     return { Icon: Presentation, colorClass: 'text-[#F29900]', label: 'Prezentacja' };
+  }
+  if (isArchiveFile(effMime, fileName)) {
+    const lowerName = (fileName || '').toLowerCase();
+    const archLabel =
+      lowerName.endsWith('.rar') || lowerName.endsWith('.cbr') || effMime.includes('rar')
+        ? 'RAR'
+        : lowerName.endsWith('.zip') || lowerName.endsWith('.cbz') || effMime.includes('zip')
+        ? 'ZIP'
+        : lowerName.endsWith('.7z')
+        ? '7Z'
+        : lowerName.endsWith('.tar.gz') || lowerName.endsWith('.tgz')
+        ? 'TAR.GZ'
+        : lowerName.endsWith('.tar')
+        ? 'TAR'
+        : 'Archiwum';
+    return { Icon: FileArchive, colorClass: 'text-[#E37400]', label: archLabel };
+  }
+  if (isTextPreviewFile(effMime, fileName)) {
+    const lowerName = (fileName || '').toLowerCase();
+    const txtLabel = lowerName.endsWith('.md') || lowerName.endsWith('.markdown')
+      ? 'Markdown'
+      : lowerName.endsWith('.json') || lowerName.endsWith('.jsonl')
+      ? 'JSON'
+      : lowerName.endsWith('.log')
+      ? 'LOG'
+      : 'TXT';
+    return { Icon: FileText, colorClass: 'text-[#1A73E8]', label: txtLabel };
   }
   if (
     effMime === 'application/vnd.google-apps.document' ||
@@ -350,9 +533,6 @@ export function getFileIconMeta(
   }
   if (isAudioFile(effMime, fileName)) {
     return { Icon: FileAudio, colorClass: 'text-[#00897B]', label: 'Audio' };
-  }
-  if (isArchiveFile(effMime, fileName)) {
-    return { Icon: FileArchive, colorClass: 'text-[#E37400]', label: 'Archiwum' };
   }
   if (
     effMime.includes('json') ||

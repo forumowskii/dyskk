@@ -1665,10 +1665,10 @@ async function startServer() {
           } catch (err) {
             if (!firstError) firstError = err;
             const parsedAccErr = extractDriveErrorMessage(err);
-            const accHasOwnToken = Boolean(sanitizeOAuthToken(acc.oauthToken));
+            const hasReadCandidate = candidates.length > 0;
             const needsOAuthForAcc =
               isDriveOAuthErrorStatus(parsedAccErr.status, parsedAccErr.message) ||
-              (!accHasOwnToken && (parsedAccErr.status === 403 || parsedAccErr.status === 404));
+              (!hasReadCandidate && (parsedAccErr.status === 403 || parsedAccErr.status === 404));
             if (!accountErrors[acc.id]) {
               accountErrors[acc.id] = {
                 status: parsedAccErr.status,

@@ -28,17 +28,26 @@ import {
   getEffectiveMimeType,
   getFileIconMeta,
   getSafeGoogleThumbnailUrl,
+  isArchiveFile,
   isAudioFile,
   isBrowserNativeImage,
+  isCsvFile,
   isHeicFile,
   isPreviewableImage,
   isPreviewablePdf,
+  isTextPreviewFile,
   isVideoFile,
 } from '../utils/formatters';
+import { fetchRawFileBlobForItem } from '../utils/contentPreview';
 import { convertHeicBlobToJpeg, isRawHeicBlob, prewarmHeicDecoder } from '../utils/heicDecoder';
 import { saveBlobOnDevice } from '../utils/mobileDownload';
 import { fetchPublicSharedFileBlob, loadPublicMediaBlob } from '../utils/publicShareMedia';
 import { GoogleDriveAudioPlayer } from './GoogleDriveAudioPlayer';
+import {
+  ArchiveExplorerView,
+  CsvPreviewView,
+  TextPreviewView,
+} from './RichFileContentViews';
 
 const AUTO_LOAD_ORIGINAL_MAX_BYTES = 15 * 1024 * 1024; // 15 MB
 
@@ -103,13 +112,28 @@ export function PreviewModal({
   const [audioPlaybackFailed, setAudioPlaybackFailed] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [richBlob, setRichBlob] = useState<Blob | null>(null);
+  const [richLoading, setRichLoading] = useState(false);
+  const [richError, setRichError] = useState<string | null>(null);
 
   const effectiveMime = getEffectiveMimeType(file.mimeType, file.shortcutDetails);
   const isImg = isPreviewableImage(effectiveMime, file.name);
   const isAudio = !isImg && isAudioFile(effectiveMime, file.name);
   const isVideo = !isImg && !isAudio && isVideoFile(effectiveMime, file.name);
   const isDocPdf = !isImg && !isAudio && !isVideo && isPreviewablePdf(effectiveMime);
-  const isUnsupportedPreview = !isImg && !isAudio && !isVideo && !isDocPdf;
+  const isCsv = !isImg && !isAudio && !isVideo && !isDocPdf && isCsvFile(effectiveMime, file.name);
+  const isArchive =
+    !isImg && !isAudio && !isVideo && !isDocPdf && !isCsv && isArchiveFile(effectiveMime, file.name);
+  const isText =
+    !isImg &&
+    !isAudio &&
+    !isVideo &&
+    !isDocPdf &&
+    !isCsv &&
+    !isArchive &&
+    isTextPreviewFile(effectiveMime, file.name);
+  const isRichBlobMode = isCsv || isArchive || isText;
+  const isUnsupportedPreview = !isImg && !isAudio && !isVideo && !isDocPdf && !isRichBlobMode;
   const isHeic = isHeicFile(effectiveMime, file.name);
   const isNativeImg = isBrowserNativeImage(effectiveMime, file.name);
   const numericSize = Number(file.size) || 0;
@@ -153,7 +177,51 @@ export function PreviewModal({
       : null;
 
   useEffect(() => {
-    if (!isExternalShared || !extCodeNorm || isUnsupportedPreview) {
+    if (!isRichBlobMode) {
+      setRichBlob(null);
+      setRichLoading(false);
+      setRichError(null);
+      return;
+    }
+    let cancelled = false;
+    setRichBlob(null);
+    setRichLoading(true);
+    setRichError(null);
+    void fetchRawFileBlobForItem({
+      id: file.id,
+      name: file.name,
+      mimeType: file.mimeType,
+      size: file.size,
+      shortcutDetails: file.shortcutDetails,
+      sharedCollectionCode: file.sharedCollectionCode,
+      storageOrigin: file.storageOrigin,
+    })
+      .then((blob) => {
+        if (cancelled) return;
+        setRichBlob(blob);
+        setRichLoading(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setRichError(err instanceof Error ? err.message : 'Nie udało się wczytać pliku.');
+        setRichLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isRichBlobMode,
+    file.id,
+    file.name,
+    file.mimeType,
+    file.size,
+    file.shortcutDetails,
+    file.sharedCollectionCode,
+    file.storageOrigin,
+  ]);
+
+  useEffect(() => {
+    if (!isExternalShared || !extCodeNorm || isUnsupportedPreview || isRichBlobMode) {
       setExtThumbUrl(null);
       setExtMediaUrl(null);
       setExtMediaLoading(false);
@@ -250,7 +318,7 @@ export function PreviewModal({
     isHeic && (fastThumbUnavailable || forceLoadOriginal || (zoom > 1.1 && !isLargeOriginal));
 
   const fullPreviewUrl =
-    isExternalShared || isUnsupportedPreview
+    isExternalShared || isUnsupportedPreview || isRichBlobMode
       ? null
       : !isImg
         ? `/api/drive/preview/${encodedId}`
@@ -420,7 +488,10 @@ export function PreviewModal({
         }
       } else if (
         (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
-        (e.target as HTMLElement | null)?.closest?.('[data-audio-scrubber="true"]')
+        ((e.target as HTMLElement | null)?.closest?.('[data-audio-scrubber="true"]') ||
+          ['INPUT', 'TEXTAREA', 'SELECT'].includes(
+            (e.target as HTMLElement | null)?.tagName || ''
+          ))
       ) {
         return;
       } else if (e.key === 'ArrowLeft' && hasPrev) {
@@ -517,26 +588,30 @@ export function PreviewModal({
 
   const hasPreviewError = isUnsupportedPreview
     ? false
-    : isExternalShared
-      ? isImg
-        ? !activeImageSrc && extMediaError && !extMediaLoading
-        : extMediaError
-      : isImg
-        ? !fullPreviewUrl
-          ? fastError && (!cachedStage0 || stage0ImgFailed) && (!directGoogleThumbUrl || directThumbFailed)
-          : fastError && fullError && (!cachedStage0 || stage0ImgFailed) && (!directGoogleThumbUrl || directThumbFailed)
-        : fullError;
+    : isRichBlobMode
+      ? Boolean(richError)
+      : isExternalShared
+        ? isImg
+          ? !activeImageSrc && extMediaError && !extMediaLoading
+          : extMediaError
+        : isImg
+          ? !fullPreviewUrl
+            ? fastError && (!cachedStage0 || stage0ImgFailed) && (!directGoogleThumbUrl || directThumbFailed)
+            : fastError && fullError && (!cachedStage0 || stage0ImgFailed) && (!directGoogleThumbUrl || directThumbFailed)
+          : fullError;
 
   const showInitialSpinner =
     isUnsupportedPreview || isAudio
       ? false
-      : isExternalShared
-        ? isImg
-          ? !activeImageSrc && !hasPreviewError
-          : !resolvedObjectUrl && !hasPreviewError
-        : isImg
-          ? !fastLoaded && !fullLoaded && !hasPreviewError
-          : !fullLoaded && !fullError;
+      : isRichBlobMode
+        ? richLoading && !hasPreviewError
+        : isExternalShared
+          ? isImg
+            ? !activeImageSrc && !hasPreviewError
+            : !resolvedObjectUrl && !hasPreviewError
+          : isImg
+            ? !fastLoaded && !fullLoaded && !hasPreviewError
+            : !fullLoaded && !fullError;
 
   return (
     <div
@@ -1041,6 +1116,26 @@ export function PreviewModal({
             />
             <div className="pointer-events-auto absolute inset-0" aria-hidden="true" />
           </div>
+        ) : isRichBlobMode && richBlob ? (
+          isArchive ? (
+            <ArchiveExplorerView
+              blob={richBlob}
+              fileName={file.name}
+              onDownloadArchive={handleTriggerDownload}
+            />
+          ) : isCsv ? (
+            <CsvPreviewView
+              blob={richBlob}
+              fileName={file.name}
+              onDownload={handleTriggerDownload}
+            />
+          ) : (
+            <TextPreviewView
+              blob={richBlob}
+              fileName={file.name}
+              onDownload={handleTriggerDownload}
+            />
+          )
         ) : resolvedObjectUrl ? (
           <iframe
             src={resolvedObjectUrl}

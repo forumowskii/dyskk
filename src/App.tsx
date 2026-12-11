@@ -940,15 +940,14 @@ function AuthenticatedApp() {
               return { accountId: targetAccId, files: [] };
             }
             if (!res.ok) {
-              const isBrowserAuthMissing =
-                !targetAccInfo.explicitToken &&
-                (res.status === 403 ||
-                  (statusRef.current?.mode === 'browser-oauth' && res.status === 404) ||
-                  !targetAccInfo.token);
+              const hasViewingToken =
+                statusRef.current?.mode !== 'browser-oauth'
+                  ? !statusRef.current?.oauthRequired
+                  : Boolean(targetAccInfo.token || getDefaultDriveOAuthToken());
               const isOAuth =
                 data.code === 'DRIVE_OAUTH_REQUIRED' ||
                 res.status === 401 ||
-                isBrowserAuthMissing;
+                !hasViewingToken;
               if ((res.status === 401 || data.code === 'DRIVE_OAUTH_REQUIRED') && targetAccInfo.token) {
                 invalidateDriveOAuthToken(targetAccInfo.token);
               }
@@ -1120,6 +1119,10 @@ function AuthenticatedApp() {
         if (reqSeq !== unifiedFetchSeqRef.current) return;
 
         let hasAnyOAuthAccountError = false;
+        const hasViewingToken =
+          statusRef.current?.mode !== 'browser-oauth'
+            ? !statusRef.current?.oauthRequired
+            : Boolean(getDefaultDriveOAuthToken() || getAllConnectedDriveOAuthTokens().length > 0);
         if (data.accountErrors && typeof data.accountErrors === 'object') {
           const mappedErrors: Record<string, { needsOAuth?: boolean; error?: string }> = {};
           for (const [accId, info] of Object.entries(data.accountErrors)) {
@@ -1128,7 +1131,7 @@ function AuthenticatedApp() {
             const isOAuth =
               info.code === 'DRIVE_OAUTH_REQUIRED' ||
               info.status === 401 ||
-              (!accInfo.explicitToken && (info.status === 403 || info.status === 404));
+              !hasViewingToken;
             if (isOAuth) {
               hasAnyOAuthAccountError = true;
             }
@@ -1679,12 +1682,9 @@ function AuthenticatedApp() {
     const validAccs = accountsRef.current.filter((a) => a.folderId.trim().length > 0);
     const acc = accountsRef.current.find((a) => a.id === accountId) || null;
     const primaryUserEmailNorm = (authUser?.email || '').trim().toLowerCase();
-    const primaryAcc =
-      (primaryUserEmailNorm
-        ? validAccs.find((a) => a.email.trim().toLowerCase() === primaryUserEmailNorm)
-        : null) ||
-      validAccs[0] ||
-      null;
+    const primaryAcc = primaryUserEmailNorm
+      ? validAccs.find((a) => a.email.trim().toLowerCase() === primaryUserEmailNorm) || null
+      : null;
     const isPrimaryAccount = Boolean(
       !acc ||
         (primaryAcc && acc.id === primaryAcc.id) ||
@@ -6752,15 +6752,16 @@ function AuthenticatedApp() {
           }
           accountErrors={unifiedAccountErrors}
           onConnectDriveOAuth={(requestedAccountId) => {
-            const activeCrumb = unifiedBreadcrumbs[unifiedBreadcrumbs.length - 1];
-            const targetAccId =
-              requestedAccountId ||
-              activeCrumb?.accountId ||
-              (unifiedAccountFilter !== 'all' ? unifiedAccountFilter : '');
-            const matchedAcc = accounts.find((a) => a.id === targetAccId) || null;
-            const firstAcc = accounts.find((a) => a.folderId.trim().length > 0) || accounts[0];
-            const effectiveAcc = matchedAcc || firstAcc;
-            const hintEmail = matchedAcc?.email || firstAcc?.email || authUserEmail || '';
+            const primaryEmailNorm = (authUserEmail || '').trim().toLowerCase();
+            const matchedAcc = requestedAccountId
+              ? accounts.find((a) => a.id === requestedAccountId) || null
+              : null;
+            const primaryAcc =
+              (primaryEmailNorm
+                ? accounts.find((a) => a.email.trim().toLowerCase() === primaryEmailNorm)
+                : null) || null;
+            const effectiveAcc = matchedAcc || primaryAcc;
+            const hintEmail = matchedAcc?.email || authUserEmail || primaryAcc?.email || '';
             void connectDriveAccountOAuth(effectiveAcc?.id || undefined, hintEmail)
               .then((entry) => {
                 if (effectiveAcc?.id && !effectiveAcc.email.trim() && entry.email) {
@@ -6778,10 +6779,10 @@ function AuthenticatedApp() {
                 setOAuthConnectError(translated);
                 setPendingOAuthAction({
                   accountId: effectiveAcc?.id || '',
-                  accountName: effectiveAcc?.name || 'Konto Google Drive',
+                  accountName: effectiveAcc?.name || 'Konto główne Google Drive',
                   accountEmail: hintEmail,
-                  actionSummary: 'Potwierdź dostęp do Dysku Google w tej karcie',
-                  requireExactAccount: Boolean(matchedAcc?.email),
+                  actionSummary: 'Zaloguj konto główne, aby przeglądać pliki i foldery',
+                  requireExactAccount: Boolean(hintEmail),
                   retry: () => {
                     void fetchStatus();
                     void fetchUnifiedFiles();

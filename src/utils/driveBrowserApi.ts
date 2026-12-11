@@ -841,8 +841,7 @@ export async function handleBrowserDriveApi(
                 ? (err as { status: number }).status
                 : 500;
             const errMsg = err instanceof Error ? err.message : 'Błąd wczytywania konta.';
-            const needsOAuthForAcc =
-              errStatus === 401 || (!hasExplicitToken && (errStatus === 403 || errStatus === 404));
+            const needsOAuthForAcc = errStatus === 401;
             if (acc.id && !accountErrors[acc.id]) {
               accountErrors[acc.id] = {
                 status: errStatus,

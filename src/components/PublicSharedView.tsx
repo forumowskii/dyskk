@@ -34,13 +34,23 @@ import {
   getEffectiveMimeType,
   getFileIconMeta,
   getSafeGoogleThumbnailUrl,
+  isArchiveFile,
   isAudioFile,
+  isCsvFile,
   isFolder,
   isHeicFile,
   isPreviewableImage,
   isPreviewablePdf,
+  isTextPreviewFile,
   isVideoFile,
 } from '../utils/formatters';
+import {
+  fetchCoverSnapshotForItem,
+  fetchRawFileBlobForItem,
+  getCachedCoverSnapshot,
+  getCoverKindForItem,
+  type CoverSnapshotData,
+} from '../utils/contentPreview';
 import { convertHeicBlobToJpeg, isRawHeicBlob } from '../utils/heicDecoder';
 import { saveBlobOnDevice } from '../utils/mobileDownload';
 import { GoogleDriveAudioPlayer } from './GoogleDriveAudioPlayer';
@@ -50,6 +60,12 @@ import {
   type NonZipDownloadTarget,
 } from './MultiFileDownloadModal';
 import { PWAInstallButton } from './PWAInstallButton';
+import {
+  ArchiveExplorerView,
+  CoverSnapshotCard,
+  CsvPreviewView,
+  TextPreviewView,
+} from './RichFileContentViews';
 
 function extractCodeFromLocation(): string {
   if (typeof window === 'undefined') return '';
@@ -277,6 +293,71 @@ function PublicItemCard({
   const browserOnly = isBrowserOnlyDriveMode();
   const isExternal = item.storageOrigin === 'external' || item.id.startsWith('ext-');
   const normCode = normalizeShareCode(code);
+  const coverDescriptor = useMemo(
+    () => ({
+      id: item.id,
+      name: item.name,
+      mimeType: item.mimeType,
+      size: item.size,
+      shortcutDetails: item.shortcutDetails,
+      sharedCollectionCode: normCode,
+      storageOrigin: item.storageOrigin,
+    }),
+    [item.id, item.name, item.mimeType, item.size, item.shortcutDetails, normCode, item.storageOrigin]
+  );
+  const coverKind = !folder ? getCoverKindForItem(coverDescriptor) : null;
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const [cardInView, setCardInView] = useState<boolean>(() =>
+    Boolean(coverKind && getCachedCoverSnapshot(coverDescriptor) !== undefined)
+  );
+  const [coverSnapshot, setCoverSnapshot] = useState<CoverSnapshotData | null | undefined>(() =>
+    coverKind ? getCachedCoverSnapshot(coverDescriptor) : null
+  );
+
+  useEffect(() => {
+    if (!coverKind || cardInView) return;
+    const el = cardRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setCardInView(true);
+      return;
+    }
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setCardInView(true);
+          obs.disconnect();
+        }
+      },
+      { rootMargin: '250px' }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [coverKind, cardInView, item.id]);
+
+  useEffect(() => {
+    if (!coverKind) {
+      setCoverSnapshot(null);
+      return;
+    }
+    const cached = getCachedCoverSnapshot(coverDescriptor);
+    if (cached !== undefined) {
+      setCoverSnapshot(cached);
+      return;
+    }
+    if (!cardInView) {
+      setCoverSnapshot(undefined);
+      return;
+    }
+    let cancelled = false;
+    setCoverSnapshot(undefined);
+    void fetchCoverSnapshotForItem(coverDescriptor).then((snap) => {
+      if (!cancelled) setCoverSnapshot(snap);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [coverKind, cardInView, coverDescriptor]);
+
   const thumbApiUrl =
     isImg && !browserOnly
       ? `/api/public/shared/${encodeURIComponent(normCode)}/thumb/${encodeURIComponent(item.id)}?size=480`
@@ -390,6 +471,7 @@ function PublicItemCard({
 
   return (
     <div
+      ref={cardRef}
       className={`group relative flex flex-col overflow-hidden rounded-2xl border transition-colors ${
         selected
           ? 'border-[#0B57D0] bg-[#EDF2FA]'
@@ -403,14 +485,16 @@ function PublicItemCard({
           className="flex h-full w-full items-center justify-center focus:outline-none"
           aria-label={`Podgląd ${item.name}`}
         >
-          {isImg && objectUrl && !error ? (
+          {coverSnapshot ? (
+            <CoverSnapshotCard snapshot={coverSnapshot} variant="compact" />
+          ) : isImg && objectUrl && !error ? (
             <img
               src={objectUrl}
               alt={item.name}
               className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
               loading="lazy"
             />
-          ) : isImg && loading ? (
+          ) : (isImg && loading) || (coverKind && (!cardInView || coverSnapshot === undefined)) ? (
             <Loader2 className="h-6 w-6 animate-spin text-[#5F6368]" />
           ) : (
             <div className="flex flex-col items-center justify-center gap-1.5 px-3 text-center">
@@ -495,13 +579,28 @@ function PublicPreviewLightbox({
   const [zoom, setZoom] = useState(1);
   const [audioStreamError, setAudioStreamError] = useState(false);
   const [videoStreamError, setVideoStreamError] = useState(false);
+  const [richBlob, setRichBlob] = useState<Blob | null>(null);
+  const [richLoading, setRichLoading] = useState(false);
+  const [richError, setRichError] = useState<string | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const effMime = getEffectiveMimeType(item.mimeType, item.shortcutDetails);
   const isImg = isPreviewableImage(effMime, item.name);
   const isAudio = !isImg && isAudioFile(effMime, item.name);
   const isVideo = !isImg && !isAudio && isVideoFile(effMime, item.name);
   const isPdf = !isImg && !isAudio && !isVideo && isPreviewablePdf(effMime);
-  const isUnsupported = !isImg && !isAudio && !isVideo && !isPdf;
+  const isCsv = !isImg && !isAudio && !isVideo && !isPdf && isCsvFile(effMime, item.name);
+  const isArchive =
+    !isImg && !isAudio && !isVideo && !isPdf && !isCsv && isArchiveFile(effMime, item.name);
+  const isText =
+    !isImg &&
+    !isAudio &&
+    !isVideo &&
+    !isPdf &&
+    !isCsv &&
+    !isArchive &&
+    isTextPreviewFile(effMime, item.name);
+  const isRichBlobMode = isCsv || isArchive || isText;
+  const isUnsupported = !isImg && !isAudio && !isVideo && !isPdf && !isRichBlobMode;
   const { Icon: FileIcon, label: fileTypeLabel } = getFileIconMeta(
     item.mimeType,
     item.name,
@@ -522,7 +621,7 @@ function PublicPreviewLightbox({
       : null
     : null;
 
-  const shouldFetchBlob = isImg || isAudio || isPdf || (isVideo && browserOnly);
+  const shouldFetchBlob = !isRichBlobMode && (isImg || isAudio || isPdf || (isVideo && browserOnly));
   const { objectUrl, loading, error } = usePublicMediaBlob(
     shouldFetchBlob ? fileUrl || thumbFallbackUrl : null,
     {
@@ -544,12 +643,59 @@ function PublicPreviewLightbox({
   }, [item.id]);
 
   useEffect(() => {
+    if (!isRichBlobMode) {
+      setRichBlob(null);
+      setRichLoading(false);
+      setRichError(null);
+      return;
+    }
+    let cancelled = false;
+    setRichBlob(null);
+    setRichLoading(true);
+    setRichError(null);
+    void fetchRawFileBlobForItem({
+      id: item.id,
+      name: item.name,
+      mimeType: item.mimeType,
+      size: item.size,
+      shortcutDetails: item.shortcutDetails,
+      sharedCollectionCode: normCode,
+      storageOrigin: item.storageOrigin,
+    })
+      .then((blob) => {
+        if (cancelled) return;
+        setRichBlob(blob);
+        setRichLoading(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setRichError(err instanceof Error ? err.message : 'Nie udało się wczytać pliku.');
+        setRichLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isRichBlobMode,
+    item.id,
+    item.name,
+    item.mimeType,
+    item.size,
+    item.shortcutDetails,
+    normCode,
+    item.storageOrigin,
+  ]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onClose();
       } else if (
         (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
-        (e.target as HTMLElement | null)?.closest?.('[data-audio-scrubber="true"]')
+        ((e.target as HTMLElement | null)?.closest?.('[data-audio-scrubber="true"]') ||
+          ['INPUT', 'TEXTAREA', 'SELECT'].includes(
+            (e.target as HTMLElement | null)?.tagName || ''
+          ))
       ) {
         return;
       } else if (e.key === 'ArrowLeft' && hasPrev) {
@@ -756,6 +902,36 @@ function PublicPreviewLightbox({
             title={item.name}
             className="h-full w-full max-w-5xl rounded-xl bg-white"
           />
+        ) : isRichBlobMode ? (
+          richLoading ? (
+            <div className="flex flex-col items-center gap-3 text-white/80">
+              <Loader2 className="h-8 w-8 animate-spin" />
+              <span className="text-xs">Wczytywanie zawartości pliku...</span>
+            </div>
+          ) : richError || !richBlob ? (
+            <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-white/15 bg-white/5 p-6 text-center">
+              <FileIcon className="h-12 w-12 text-white/75" />
+              <p className="text-sm font-medium">{richError || 'Nie udało się otworzyć pliku'}</p>
+              <button
+                type="button"
+                onClick={onDownload}
+                className="inline-flex h-11 items-center gap-2 rounded-full bg-[#0B57D0] px-5 text-xs font-medium text-white hover:bg-[#1B6EF3]"
+              >
+                <Download className="h-4 w-4" />
+                <span>Pobierz plik</span>
+              </button>
+            </div>
+          ) : isArchive ? (
+            <ArchiveExplorerView
+              blob={richBlob}
+              fileName={item.name}
+              onDownloadArchive={onDownload}
+            />
+          ) : isCsv ? (
+            <CsvPreviewView blob={richBlob} fileName={item.name} onDownload={onDownload} />
+          ) : (
+            <TextPreviewView blob={richBlob} fileName={item.name} onDownload={onDownload} />
+          )
         ) : isUnsupported || (!objectUrl && !fileUrl) ? (
           <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-white/15 bg-white/5 p-7 text-center">
             <FileIcon className="h-12 w-12 text-white/80" />

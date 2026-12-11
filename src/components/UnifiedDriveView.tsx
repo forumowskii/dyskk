@@ -96,7 +96,14 @@ import {
   type NonZipDownloadTarget,
 } from './MultiFileDownloadModal';
 import { PWAInstallButton } from './PWAInstallButton';
+import { CoverSnapshotCard } from './RichFileContentViews';
 import { buildPublicSharedUrl } from './SharedCollectionModal';
+import {
+  fetchCoverSnapshotForItem,
+  getCachedCoverSnapshot,
+  getCoverKindForItem,
+  type CoverSnapshotData,
+} from '../utils/contentPreview';
 import { saveBlobOnDevice } from '../utils/mobileDownload';
 
 export interface UnifiedBreadcrumb extends BreadcrumbItem {
@@ -842,14 +849,54 @@ function UnifiedThumbnail({
       : null;
 
   const effectiveMime = getEffectiveMimeType(file.mimeType, file.shortcutDetails);
+  const coverKind = getCoverKindForItem(file);
+  const [coverSnapshot, setCoverSnapshot] = useState<CoverSnapshotData | null | undefined>(() =>
+    coverKind ? getCachedCoverSnapshot(file) : null
+  );
   const heic = isHeicFile(effectiveMime, file.name);
   const skipKnownFailedThumb = heic && hasThumbnailFailed(file.id);
   const skipNonVisualThumb =
-    !file.thumbnailLink &&
-    (isAudioFile(effectiveMime, file.name) || isArchiveFile(effectiveMime, file.name));
+    Boolean(coverKind) ||
+    (!file.thumbnailLink &&
+      (isAudioFile(effectiveMime, file.name) || isArchiveFile(effectiveMime, file.name)));
 
   useEffect(() => {
-    if (!isExternalShared || !inView || !file.sharedCollectionCode) {
+    if (!coverKind) {
+      setCoverSnapshot(null);
+      return;
+    }
+    const cached = getCachedCoverSnapshot(file);
+    if (cached !== undefined) {
+      setCoverSnapshot(cached);
+      return;
+    }
+    if (!inView) {
+      setCoverSnapshot(undefined);
+      return;
+    }
+    let cancelled = false;
+    setCoverSnapshot(undefined);
+    void fetchCoverSnapshotForItem(file).then((snap) => {
+      if (!cancelled) {
+        setCoverSnapshot(snap);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    coverKind,
+    inView,
+    file.id,
+    file.name,
+    file.mimeType,
+    file.size,
+    file.sharedCollectionCode,
+    file.storageOrigin,
+  ]);
+
+  useEffect(() => {
+    if (!isExternalShared || !inView || !file.sharedCollectionCode || coverKind) {
       setExternalThumbUrl(null);
       setExternalThumbLoading(false);
       return;
@@ -884,7 +931,7 @@ function UnifiedThumbnail({
       cancelled = true;
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
-  }, [isExternalShared, inView, file.sharedCollectionCode, file.id, effectiveMime]);
+  }, [isExternalShared, inView, file.sharedCollectionCode, file.id, effectiveMime, coverKind]);
 
   const { objectUrl, loading, error } = useAuthorizedMediaUrl(
     !isExternalShared &&
@@ -910,12 +957,16 @@ function UnifiedThumbnail({
     { fileName: file.name, mimeType: effectiveMime, heicQuality: 0.78, maxDimension: 640 }
   );
 
-  const activeThumbUrl = isExternalShared
+  const activeThumbUrl = coverKind
+    ? null
+    : isExternalShared
     ? !thumbImgFailed
       ? externalThumbUrl
       : null
     : directThumbUrl || (!thumbImgFailed && objectUrl) || heicFallback.objectUrl;
-  const isWaiting = isExternalShared
+  const isWaiting = coverKind
+    ? !inView || coverSnapshot === undefined
+    : isExternalShared
     ? !inView || externalThumbLoading
     : (!inView && !skipNonVisualThumb) ||
       (!directThumbUrl && !skipNonVisualThumb && loading) ||
@@ -932,7 +983,9 @@ function UnifiedThumbnail({
       ref={containerRef}
       className="group/thumb relative flex h-32 sm:h-40 w-full items-center justify-center overflow-hidden rounded-lg border border-[#E1E3E1]/60 bg-white"
     >
-      {activeThumbUrl ? (
+      {coverSnapshot ? (
+        <CoverSnapshotCard snapshot={coverSnapshot} variant="compact" />
+      ) : activeThumbUrl ? (
         <img
           src={activeThumbUrl}
           alt={file.name}
@@ -1566,27 +1619,14 @@ export function UnifiedDriveView({
     ? accountErrors[targetAccountIdForView]
     : undefined;
 
-  const targetSplitOAuthAccount = useMemo(() => {
-    if (!currentCrumb?.extraTargets?.length) return null;
-    for (const t of currentCrumb.extraTargets) {
-      if (t.accountId && accountErrors[t.accountId]?.needsOAuth) {
-        return accounts.find((a) => a.id === t.accountId) || null;
-      }
-    }
-    return null;
-  }, [currentCrumb, accountErrors, accounts]);
+  const primaryEmailNorm = (userEmail || '').trim().toLowerCase();
+  const primaryConfiguredAcc = useMemo(() => {
+    if (!primaryEmailNorm) return null;
+    return accounts.find((a) => a.email.trim().toLowerCase() === primaryEmailNorm) || null;
+  }, [accounts, primaryEmailNorm]);
 
-  const selectedDriveAcc = useMemo(() => {
-    if (targetAccountIdForView) {
-      return accounts.find((a) => a.id === targetAccountIdForView) || null;
-    }
-    if (targetSplitOAuthAccount) return targetSplitOAuthAccount;
-    if (oauthMissingAccounts.length > 0) return oauthMissingAccounts[0];
-    return validAccounts[0] || null;
-  }, [targetAccountIdForView, accounts, targetSplitOAuthAccount, oauthMissingAccounts, validAccounts]);
-
-  const connectButtonAccountId = selectedDriveAcc?.id || undefined;
-  const connectButtonEmail = selectedDriveAcc?.email || userEmail || '';
+  const connectButtonAccountId = primaryConfiguredAcc?.id || undefined;
+  const connectButtonEmail = userEmail || primaryConfiguredAcc?.email || '';
 
   const splitGroupByFolderId = useMemo(() => {
     const map = new Map<string, SplitFolderGroup>();
@@ -2284,20 +2324,6 @@ export function UnifiedDriveView({
     }, delayMs);
   };
 
-  const openFolderDuringDrag = (folder: DriveFile) => {
-    if (isInsideCollection && activeCollection) {
-      const list = currentCollectionFolder
-        ? currentCollectionFolder.children || []
-        : activeCollection.items;
-      const matched = list.find((c) => c.id === folder.id);
-      if (matched) {
-        setCollectionSubfolderStack((prev) => [...prev, matched]);
-        return;
-      }
-    }
-    onNavigateFolder(folder);
-  };
-
   const isInternalDragActive = (e?: React.DragEvent): boolean => {
     if (draggingItemsRef.current.length > 0) return true;
     if (e?.dataTransfer?.types) {
@@ -2606,11 +2632,6 @@ export function UnifiedDriveView({
                       if (dragTargetAccountId !== acc.id) {
                         setDragTargetAccountId(acc.id);
                       }
-                      scheduleDragHoverNav(`acc-nav-${acc.id}`, 650, () => {
-                        setDragTargetAccountId(null);
-                        onChangeNav('drive');
-                        onSelectAccountFilter(acc.id);
-                      });
                     }}
                     onDragLeave={(e) => {
                       e.stopPropagation();
@@ -2620,7 +2641,6 @@ export function UnifiedDriveView({
                       if (dragTargetAccountId === acc.id) {
                         setDragTargetAccountId(null);
                       }
-                      cancelDragHoverNav(`acc-nav-${acc.id}`);
                     }}
                     onDrop={(e) => {
                       if (!isInternalDragActive(e)) return;
@@ -2980,11 +3000,6 @@ export function UnifiedDriveView({
                       if (dragTargetAccountId !== acc.id) {
                         setDragTargetAccountId(acc.id);
                       }
-                      scheduleDragHoverNav(`quick-acc-${acc.id}`, 650, () => {
-                        setDragTargetAccountId(null);
-                        onChangeNav('drive');
-                        onSelectAccountFilter(acc.id);
-                      });
                     }}
                     onDragLeave={(e) => {
                       e.stopPropagation();
@@ -2994,7 +3009,6 @@ export function UnifiedDriveView({
                       if (dragTargetAccountId === acc.id) {
                         setDragTargetAccountId(null);
                       }
-                      cancelDragHoverNav(`quick-acc-${acc.id}`);
                     }}
                     onDrop={(e) => {
                       if (!isInternalDragActive(e)) return;
@@ -4328,41 +4342,25 @@ export function UnifiedDriveView({
                 <Cloud className="h-7 w-7 text-[#0B57D0]" />
               </div>
               <p className="mt-4 text-[16px] font-medium text-[#1F1F1F]">
-                Potwierdź dostęp do Dysku Google w tej karcie
+                Połącz konto główne, aby przeglądać pliki
               </p>
               <p className="mt-1.5 max-w-md text-[13px] text-[#5F6368]">
-                {oauthMissingAccounts.length > 1 && !targetAccountIdForView
-                  ? 'Sesja dostępu do Google Drive wygasła lub nie została jeszcze połączona dla wybranych kont. Połącz je poniżej, aby wczytać pliki.'
-                  : connectButtonEmail
-                  ? `Konto ${connectButtonEmail} wymaga połączenia. Kliknij poniżej, aby wczytać pliki i foldery.`
-                  : 'Kliknij poniżej, aby wczytać pliki z Twojego konta Google.'}
+                {connectButtonEmail
+                  ? `Do przeglądania i pobierania plików ze wszystkich podpiętych folderów wystarczy połączenie z kontem głównym (${connectButtonEmail}). Pozostałe konta zalogujesz dopiero przy zapisie lub kopiowaniu na wybrany inny dysk.`
+                  : 'Do przeglądania i pobierania plików ze wszystkich podpiętych folderów wystarczy połączenie z kontem głównym Google. Pozostałe konta zalogujesz dopiero przy zapisie na inny dysk.'}
               </p>
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                {onConnectDriveOAuth &&
-                  (oauthMissingAccounts.length > 1 && !targetAccountIdForView ? (
-                    oauthMissingAccounts.map((acc) => (
-                      <button
-                        key={acc.id}
-                        type="button"
-                        onClick={() => onConnectDriveOAuth(acc.id)}
-                        className="rounded-full bg-[#0B57D0] px-4 py-2 text-[13px] font-medium text-white hover:bg-[#0842A0]"
-                      >
-                        {acc.email?.trim()
-                          ? `Połącz ${acc.email.trim()}`
-                          : `Połącz ${acc.name}`}
-                      </button>
-                    ))
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => onConnectDriveOAuth(connectButtonAccountId)}
-                      className="rounded-full bg-[#0B57D0] px-5 py-2 text-[13px] font-medium text-white hover:bg-[#0842A0]"
-                    >
-                      {connectButtonEmail
-                        ? `Kontynuuj jako ${connectButtonEmail}`
-                        : 'Kontynuuj z kontem Google'}
-                    </button>
-                  ))}
+                {onConnectDriveOAuth && (
+                  <button
+                    type="button"
+                    onClick={() => onConnectDriveOAuth(connectButtonAccountId)}
+                    className="rounded-full bg-[#0B57D0] px-5 py-2 text-[13px] font-medium text-white hover:bg-[#0842A0]"
+                  >
+                    {connectButtonEmail
+                      ? `Kontynuuj jako ${connectButtonEmail}`
+                      : 'Kontynuuj z kontem głównym'}
+                  </button>
+                )}
               </div>
             </div>
           ) : activeNav === 'storage' ? (
@@ -4576,23 +4574,18 @@ export function UnifiedDriveView({
                     <div className="flex min-w-0 items-center gap-2">
                       <Cloud className="h-4 w-4 shrink-0 text-[#B06000]" />
                       <span className="font-medium text-[#5F4B00]">
-                        {oauthMissingAccounts.length === 1
-                          ? `Konto ${oauthMissingAccounts[0].email?.trim() || oauthMissingAccounts[0].name} wymaga ponownego połączenia z Dyskiem Google, aby wyświetlić jego pliki.`
-                          : `Część kont (${oauthMissingAccounts.length}) wymaga ponownego połączenia z Dyskiem Google, aby wyświetlić ich pliki.`}
+                        {connectButtonEmail
+                          ? `Sesja dostępu konta głównego (${connectButtonEmail}) wygasła — połącz je ponownie, aby odświeżyć wszystkie pliki.`
+                          : 'Sesja dostępu konta głównego Google Drive wygasła — połącz je ponownie, aby odświeżyć pliki.'}
                       </span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {oauthMissingAccounts.map((acc) => (
-                        <button
-                          key={acc.id}
-                          type="button"
-                          onClick={() => onConnectDriveOAuth(acc.id)}
-                          className="rounded-full bg-[#0B57D0] px-3 py-1 text-[11px] font-medium text-white hover:bg-[#0842A0]"
-                        >
-                          {acc.email?.trim() ? `Połącz ${acc.email.trim()}` : `Połącz ${acc.name}`}
-                        </button>
-                      ))}
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onConnectDriveOAuth(connectButtonAccountId)}
+                      className="rounded-full bg-[#0B57D0] px-3.5 py-1.5 text-[11px] font-medium text-white hover:bg-[#0842A0]"
+                    >
+                      {connectButtonEmail ? `Połącz ${connectButtonEmail}` : 'Połącz konto główne'}
+                    </button>
                   </div>
                 )}
               {viewMode === 'grid' ? (
@@ -4642,10 +4635,6 @@ export function UnifiedDriveView({
                                 accountId: accId,
                               });
                             }
-                            scheduleDragHoverNav(`folder-${folder.id}`, 650, () => {
-                              setDragTargetFolder(null);
-                              openFolderDuringDrag(folder);
-                            });
                             return;
                           }
                           setIsDraggingOver(true);
@@ -4668,7 +4657,6 @@ export function UnifiedDriveView({
                           if (dragTargetFolder?.id === folder.id) {
                             setDragTargetFolder(null);
                           }
-                          cancelDragHoverNav(`folder-${folder.id}`);
                         }}
                         onDrop={(e) => {
                           e.preventDefault();
@@ -5032,10 +5020,6 @@ export function UnifiedDriveView({
                                     accountId: accId,
                                   });
                                 }
-                                scheduleDragHoverNav(`folder-${item.id}`, 650, () => {
-                                  setDragTargetFolder(null);
-                                  openFolderDuringDrag(item);
-                                });
                                 return;
                               }
                               setIsDraggingOver(true);
@@ -5062,7 +5046,6 @@ export function UnifiedDriveView({
                               if (dragTargetFolder?.id === item.id) {
                                 setDragTargetFolder(null);
                               }
-                              cancelDragHoverNav(`folder-${item.id}`);
                             }
                           : undefined
                       }
@@ -5323,8 +5306,8 @@ export function UnifiedDriveView({
         {draggingItemIds.size > 0 && (
           <div className="pointer-events-none fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 z-40 max-w-[92vw] -translate-x-1/2 truncate rounded-full bg-[#001D35]/90 px-4 py-2 text-xs font-medium text-white shadow-lg backdrop-blur-xs">
             {hoverNavTargetKey
-              ? `Przeciągasz (${draggingItemIds.size}) · Otwieranie docelowego miejsca...`
-              : `Przeciągasz ${draggingItemIds.size} elem. · Przytrzymaj nad ścieżką lub folderem, aby wejść · Alt = kopiuj`}
+              ? `Przeciągasz (${draggingItemIds.size}) · Przechodzenie do folderu ze ścieżki...`
+              : `Przeciągasz ${draggingItemIds.size} elem. · Upuść na folder, aby przenieść (Alt = kopiuj) · Najedź na ścieżkę, aby wrócić`}
           </div>
         )}
       </section>
