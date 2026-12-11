@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AlertCircle,
   Archive,
   ArrowDown,
   ArrowUp,
@@ -135,6 +136,7 @@ interface UnifiedDriveViewProps {
   files: DriveFile[];
   sharedFiles: DriveFile[];
   starredFiles?: DriveFile[];
+  missingStarredIds?: Set<string>;
   sharedCollections?: SharedCollection[];
   hiddenItemIds?: Set<string>;
   splitFolders?: SplitFolderGroup[];
@@ -211,8 +213,6 @@ interface UnifiedDriveViewProps {
   ) => void;
   onFetchFolderStats?: (folderId: string, accountId?: string) => Promise<FolderStatsResponse | null>;
   onFolderPrepareProgress?: (state: { active: boolean; label?: string; message?: string }) => void;
-  onOpenSavedFolder: (folder: SavedFolderRecord) => void;
-  onRemoveSavedFolder: (folderId: string) => void;
 }
 
 type TypeFilter = 'all' | 'folders' | 'images' | 'pdf' | 'docs' | 'video';
@@ -806,15 +806,17 @@ function ItemContextMenu({
 
 function UnifiedThumbnail({
   file,
+  isMissing = false,
 }: {
   file: DriveFile;
+  isMissing?: boolean;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const isExternalShared = Boolean(
     file.sharedCollectionCode && (file.storageOrigin === 'external' || file.id.startsWith('ext-'))
   );
   const [inView, setInView] = useState<boolean>(() =>
-    isExternalShared ? false : Boolean(getCachedThumbnailUrlForFile(file.id))
+    isMissing || isExternalShared ? false : Boolean(getCachedThumbnailUrlForFile(file.id))
   );
 
   useEffect(() => {
@@ -844,18 +846,19 @@ function UnifiedThumbnail({
 
   const browserOnly = isBrowserOnlyDriveMode();
   const directThumbUrl =
-    !isExternalShared && inView && browserOnly && !directThumbFailed
+    !isMissing && !isExternalShared && inView && browserOnly && !directThumbFailed
       ? getSafeGoogleThumbnailUrl(file.thumbnailLink, 480)
       : null;
 
   const effectiveMime = getEffectiveMimeType(file.mimeType, file.shortcutDetails);
-  const coverKind = getCoverKindForItem(file);
+  const coverKind = isMissing ? null : getCoverKindForItem(file);
   const [coverSnapshot, setCoverSnapshot] = useState<CoverSnapshotData | null | undefined>(() =>
     coverKind ? getCachedCoverSnapshot(file) : null
   );
   const heic = isHeicFile(effectiveMime, file.name);
   const skipKnownFailedThumb = heic && hasThumbnailFailed(file.id);
   const skipNonVisualThumb =
+    isMissing ||
     Boolean(coverKind) ||
     (!file.thumbnailLink &&
       (isAudioFile(effectiveMime, file.name) || isArchiveFile(effectiveMime, file.name)));
@@ -983,7 +986,14 @@ function UnifiedThumbnail({
       ref={containerRef}
       className="group/thumb relative flex h-32 sm:h-40 w-full items-center justify-center overflow-hidden rounded-lg border border-[#E1E3E1]/60 bg-white"
     >
-      {coverSnapshot ? (
+      {isMissing ? (
+        <div className="flex flex-col items-center justify-center gap-1.5 p-3 text-center">
+          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[#FCE8E6]">
+            <AlertCircle className="h-6 w-6 text-[#D93025]" />
+          </div>
+          <span className="text-[11px] font-medium text-[#B3261E]">Plik niedostępny</span>
+        </div>
+      ) : coverSnapshot ? (
         <CoverSnapshotCard snapshot={coverSnapshot} variant="compact" />
       ) : activeThumbUrl ? (
         <img
@@ -1271,6 +1281,7 @@ export function UnifiedDriveView({
   files,
   sharedFiles,
   starredFiles = [],
+  missingStarredIds,
   sharedCollections = [],
   hiddenItemIds,
   splitFolders = [],
@@ -1321,8 +1332,6 @@ export function UnifiedDriveView({
   onSaveAndCalculateFolder,
   onFetchFolderStats,
   onFolderPrepareProgress,
-  onOpenSavedFolder,
-  onRemoveSavedFolder,
 }: UnifiedDriveViewProps) {
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
   const [sortBy, setSortBy] = useState<SortKey>('name');
@@ -2708,28 +2717,7 @@ export function UnifiedDriveView({
             wykorzystano {formatBytes(storageTotals.used)} z{' '}
             {formatBytes(storageTotals.limit)}
           </p>
-          {storageTotals.buffer > 0 && (
-            <p className="mt-0.5 text-[11px] leading-snug text-[#5F6368]">
-              Bufor: {formatBytes(storageTotals.buffer)} · Wolne: {formatBytes(storageTotals.free)}
-            </p>
-          )}
         </div>
-
-        {/* Bottom quick status pill */}
-        {validAccounts.length > 0 && (
-          <div className="mt-3 px-3.5">
-            <button
-              type="button"
-              onClick={onRefreshStorage}
-              disabled={storageLoading}
-              className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-[12px] text-[#444746] hover:bg-[#E9EEF6]"
-              title="Przelicz wolne miejsce na kontach"
-            >
-              <span>Połączone konta ({validAccounts.length})</span>
-              <RefreshCw className={`h-3.5 w-3.5 ${storageLoading ? 'animate-spin' : ''}`} />
-            </button>
-          </div>
-        )}
 
         <div className="mt-3 px-3.5">
           <PWAInstallButton />
@@ -4466,7 +4454,7 @@ export function UnifiedDriveView({
                 />
               ))}
             </div>
-          ) : filteredFiles.length === 0 && !(isStarredRoot && savedFolders.length > 0) ? (
+          ) : filteredFiles.length === 0 ? (
             isSharedRoot && sharedCollections.length > 0 ? (
               <div className="rounded-xl border border-dashed border-[#E1E3E1] px-4 py-6 text-center text-xs text-[#5F6368]">
                 Brak dodatkowych plików udostępnionych bezpośrednio na Twój adres e-mail.
@@ -4712,6 +4700,10 @@ export function UnifiedDriveView({
                               <span className="block truncate text-[10px] text-[#0B57D0]">
                                 Od: {folder.sharedByEmail}
                               </span>
+                            ) : isStarredRoot && missingStarredIds?.has(folder.id) ? (
+                              <span className="block truncate text-[10px] font-medium text-[#B3261E]">
+                                Niedostępny na Dysku
+                              </span>
                             ) : null}
                           </div>
                         </div>
@@ -4814,11 +4806,15 @@ export function UnifiedDriveView({
                               >
                                 {item.name}
                               </span>
-                              {item.sharedByEmail && (
+                              {item.sharedByEmail ? (
                                 <span className="block truncate text-[10px] text-[#0B57D0]">
                                   Od: {item.sharedByEmail}
                                 </span>
-                              )}
+                              ) : isStarredRoot && missingStarredIds?.has(item.id) ? (
+                                <span className="block truncate text-[10px] font-medium text-[#B3261E]">
+                                  Niedostępny na Dysku
+                                </span>
+                              ) : null}
                             </div>
                           </div>
 
@@ -4875,7 +4871,10 @@ export function UnifiedDriveView({
                           </div>
                         </div>
 
-                        <UnifiedThumbnail file={item} />
+                        <UnifiedThumbnail
+                          file={item}
+                          isMissing={Boolean(isStarredRoot && missingStarredIds?.has(item.id))}
+                        />
                       </div>
                     );
                   })}
@@ -5106,11 +5105,15 @@ export function UnifiedDriveView({
                             >
                               {item.name}
                             </span>
-                            {item.sharedByEmail && (
+                            {item.sharedByEmail ? (
                               <span className="block truncate text-[10px] text-[#0B57D0]">
                                 Od: {item.sharedByEmail}
                               </span>
-                            )}
+                            ) : isStarredRoot && missingStarredIds?.has(item.id) ? (
+                              <span className="block truncate text-[10px] font-medium text-[#B3261E]">
+                                Niedostępny na Dysku
+                              </span>
+                            ) : null}
                           </div>
                         </div>
                       </td>
@@ -5232,75 +5235,6 @@ export function UnifiedDriveView({
             </div>
           )}
 
-          {/* Obliczone foldery section at bottom of Oznaczone gwiazdką */}
-          {isStarredRoot && savedFolders.length > 0 && (
-            <div className="mt-8 space-y-2.5">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-[#5F6368]">
-                Obliczone foldery ({savedFolders.length})
-              </h3>
-              <div className="divide-y divide-[#E1E3E1] rounded-xl border border-[#E1E3E1]">
-                {savedFolders.map((folder) => {
-                  const isCalculating = calculatingFolderId === folder.id;
-                  return (
-                    <div
-                      key={folder.id}
-                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-[13px] hover:bg-[#F0F4F9]"
-                    >
-                      <div className="flex min-w-0 flex-1 items-center gap-3">
-                        <Folder className="h-5 w-5 shrink-0 fill-[#444746] text-[#444746]" />
-                        <div className="min-w-0">
-                          <p className="truncate font-medium text-[#1F1F1F]">{folder.name}</p>
-                          <p className="truncate text-[12px] text-[#5F6368]">
-                            {formatBytes(folder.totalBytes)} · {folder.fileCount} pl. ·{' '}
-                            {folder.folderCount} fold.
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => onOpenSavedFolder(folder)}
-                          className="inline-flex items-center gap-1.5 rounded-full border border-[#C4C7C5] bg-white px-3 py-1 text-[12px] font-medium text-[#1F1F1F] hover:bg-[#E9EEF6]"
-                        >
-                          <FolderOpen className="h-3.5 w-3.5" />
-                          Otwórz
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isCalculating}
-                          onClick={() =>
-                            onSaveAndCalculateFolder(
-                              folder.id,
-                              folder.name,
-                              folder.parentId,
-                              folder.pathLabel,
-                              folder.accountId
-                            )
-                          }
-                          aria-label="Przelicz"
-                          className="rounded-full p-1.5 text-[#444746] hover:bg-[#E1E5EA]"
-                        >
-                          {isCalculating ? (
-                            <Loader2 className="h-4 w-4 animate-spin" />
-                          ) : (
-                            <RefreshCw className="h-4 w-4" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onRemoveSavedFolder(folder.id)}
-                          aria-label="Usuń z obliczonych"
-                          className="rounded-full p-1.5 text-[#444746] hover:bg-[#FCE8E6] hover:text-[#D93025]"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
         </div>
 
         {draggingItemIds.size > 0 && (

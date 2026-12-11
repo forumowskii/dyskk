@@ -1463,10 +1463,17 @@ export function subscribeStarredFromRtdb(
 export async function saveStarredToRtdb(
   uid: string,
   file: DriveFile,
-  databaseUrl?: string
+  databaseUrl?: string,
+  preservedStarredAt?: number
 ): Promise<void> {
   if (!file.id) return;
   const { db } = getRealtimeDb(databaseUrl);
+  const effectiveStarredAt =
+    typeof preservedStarredAt === 'number' && Number.isFinite(preservedStarredAt) && preservedStarredAt > 0
+      ? preservedStarredAt
+      : typeof file.starredAt === 'number' && Number.isFinite(file.starredAt) && file.starredAt > 0
+      ? file.starredAt
+      : Date.now();
   const record = {
     id: file.id,
     name: file.name || 'Plik',
@@ -1475,11 +1482,12 @@ export async function saveStarredToRtdb(
     ...(file.modifiedTime ? { modifiedTime: file.modifiedTime } : {}),
     ...(file.webViewLink ? { webViewLink: file.webViewLink } : {}),
     ...(file.thumbnailLink ? { thumbnailLink: file.thumbnailLink } : {}),
+    ...(file.shortcutDetails?.targetId ? { shortcutDetails: file.shortcutDetails } : {}),
     ...(Array.isArray(file.parents) && file.parents.length > 0 ? { parents: file.parents } : {}),
     ...(file.sourceAccountId ? { sourceAccountId: file.sourceAccountId } : {}),
     ...(file.sourceAccountName ? { sourceAccountName: file.sourceAccountName } : {}),
     ...(file.sourceAccountEmail ? { sourceAccountEmail: file.sourceAccountEmail } : {}),
-    starredAt: Date.now(),
+    starredAt: effectiveStarredAt,
   };
   await set(ref(db, `dualdrive/users/${uid}/starred/${file.id}`), record);
 }
@@ -1492,6 +1500,20 @@ export async function removeStarredFromRtdb(
   if (!fileId) return;
   const { db } = getRealtimeDb(databaseUrl);
   await remove(ref(db, `dualdrive/users/${uid}/starred/${fileId}`));
+}
+
+export async function migrateStarredFileInRtdb(
+  uid: string,
+  oldFileId: string,
+  nextFile: DriveFile,
+  databaseUrl?: string,
+  preservedStarredAt?: number
+): Promise<void> {
+  if (!uid || !nextFile.id) return;
+  await saveStarredToRtdb(uid, nextFile, databaseUrl, preservedStarredAt);
+  if (oldFileId && oldFileId !== nextFile.id) {
+    await removeStarredFromRtdb(uid, oldFileId, databaseUrl);
+  }
 }
 
 export interface UserAccessEvaluation {

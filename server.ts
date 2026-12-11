@@ -1104,7 +1104,7 @@ async function startServer() {
         drive.files.get({
           fileId,
           fields:
-            'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), driveId, shortcutDetails(targetId, targetMimeType), capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren)',
+            'id, name, mimeType, size, modifiedTime, parents, trashed, owners(displayName, emailAddress), webViewLink, thumbnailLink, driveId, shortcutDetails(targetId, targetMimeType), capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren)',
           supportsAllDrives: true,
         })
       );
@@ -1267,6 +1267,154 @@ async function startServer() {
           : {}),
       });
     }
+  });
+
+  // Verify starred files and relocate any moved/trashed items to their active Drive copy
+  app.post('/api/drive/verify-starred', requireDrive, async (req: Request, res: Response) => {
+    const rawItems: unknown[] = Array.isArray(req.body?.items) ? req.body.items : [];
+    const itemsToCheck = rawItems
+      .filter(
+        (it: unknown): it is { id: string; name?: string; mimeType?: string; size?: string } =>
+          Boolean(it && typeof it === 'object' && typeof (it as { id?: unknown }).id === 'string')
+      )
+      .slice(0, 100);
+
+    if (itemsToCheck.length === 0) {
+      res.json({ results: [] });
+      return;
+    }
+
+    const candidates = getDriveCandidatesForReq(req);
+    const metaFields =
+      'id, name, mimeType, size, modifiedTime, parents, trashed, owners(displayName, emailAddress), webViewLink, thumbnailLink, shortcutDetails(targetId, targetMimeType), capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren)';
+    const searchFields =
+      'files(id, name, mimeType, size, modifiedTime, parents, trashed, owners(displayName, emailAddress), webViewLink, thumbnailLink, shortcutDetails(targetId, targetMimeType), capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren))';
+
+    const tryFindRelocatedCopy = async (item: {
+      id: string;
+      name?: string;
+      mimeType?: string;
+      size?: string;
+    }): Promise<drive_v3.Schema$File | null> => {
+      const targetName = (item.name || '').trim();
+      if (!targetName) return null;
+      const escaped = escapeDriveQueryString(targetName);
+      const isItemFolder = item.mimeType === FOLDER_MIME;
+      const queryParts = [`name = '${escaped}'`, 'trashed = false'];
+      if (isItemFolder) {
+        queryParts.push(`mimeType = '${FOLDER_MIME}'`);
+      }
+
+      try {
+        const { result: searchRes } = await runDriveReadWithFallback(candidates, ({ drive }) =>
+          drive.files.list({
+            q: queryParts.join(' and '),
+            fields: searchFields,
+            orderBy: 'modifiedTime desc',
+            pageSize: 25,
+            supportsAllDrives: true,
+            includeItemsFromAllDrives: true,
+          })
+        );
+
+        const matches = (searchRes.data.files || []).filter((f) => {
+          if (!f.id || f.id === item.id || f.trashed) return false;
+          if (isHiddenCollectionStorageFolderServer(f.name)) return false;
+          if (serverIsolatedItemIds.has(f.id)) return false;
+          if (f.parents?.some((p) => hiddenStorageFolderIds.has(p))) return false;
+          return true;
+        });
+
+        if (matches.length === 0) return null;
+
+        const targetSize = Number(item.size);
+        if (!isItemFolder && Number.isFinite(targetSize) && targetSize > 0) {
+          const exactSizeAndMime = matches.filter(
+            (f) => f.mimeType === item.mimeType && Number(f.size) === targetSize
+          );
+          if (exactSizeAndMime.length > 0) return exactSizeAndMime[0];
+
+          const exactSizeOnly = matches.filter((f) => Number(f.size) === targetSize);
+          if (exactSizeOnly.length > 0) return exactSizeOnly[0];
+
+          // When size was recorded, only allow fallback if mimeType matches and there is a single candidate
+          const sameMimeMatches = matches.filter((f) => f.mimeType === item.mimeType);
+          return sameMimeMatches.length === 1 ? sameMimeMatches[0] : null;
+        }
+
+        const sameMime = item.mimeType
+          ? matches.filter((f) => f.mimeType === item.mimeType)
+          : matches;
+        if (sameMime.length === 1) return sameMime[0];
+        if (sameMime.length > 1) return sameMime[0];
+        return matches.length === 1 ? matches[0] : null;
+      } catch {
+        return null;
+      }
+    };
+
+    type VerifyResult = {
+      oldId: string;
+      status: 'ok' | 'relocated' | 'missing' | 'unverified';
+      file?: drive_v3.Schema$File;
+    };
+
+    const results: VerifyResult[] = new Array(itemsToCheck.length);
+    let cursor = 0;
+    const workerCount = Math.min(4, itemsToCheck.length);
+
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < itemsToCheck.length) {
+          const idx = cursor;
+          cursor += 1;
+          const item = itemsToCheck[idx];
+          if (!isValidDriveId(item.id)) {
+            results[idx] = { oldId: item.id, status: 'missing' };
+            continue;
+          }
+          try {
+            const { result: metaRes } = await runDriveReadWithFallback(candidates, ({ drive }) =>
+              drive.files.get({
+                fileId: item.id,
+                fields: metaFields,
+                supportsAllDrives: true,
+              })
+            );
+            const liveFile = metaRes.data;
+            if (liveFile && !liveFile.trashed) {
+              cacheFileMetaList([liveFile]);
+              results[idx] = { oldId: item.id, status: 'ok', file: liveFile };
+              continue;
+            }
+            const relocated = await tryFindRelocatedCopy(item);
+            if (relocated) {
+              cacheFileMetaList([relocated]);
+              results[idx] = { oldId: item.id, status: 'relocated', file: relocated };
+            } else {
+              results[idx] = { oldId: item.id, status: 'missing' };
+            }
+          } catch (err) {
+            const parsed = extractDriveErrorMessage(err);
+            if (parsed.status === 404) {
+              const relocated = await tryFindRelocatedCopy(item);
+              if (relocated) {
+                cacheFileMetaList([relocated]);
+                results[idx] = { oldId: item.id, status: 'relocated', file: relocated };
+              } else {
+                results[idx] = { oldId: item.id, status: 'missing' };
+              }
+            } else if (isDriveOAuthErrorStatus(parsed.status, parsed.message)) {
+              results[idx] = { oldId: item.id, status: 'unverified' };
+            } else {
+              results[idx] = { oldId: item.id, status: 'unverified' };
+            }
+          }
+        }
+      })
+    );
+
+    res.json({ results });
   });
 
   // Thumbnail proxy for Grid View & fast crisp Preview Stage 1
@@ -2673,7 +2821,7 @@ async function startServer() {
           body: sourceStream,
         },
         fields:
-          'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), thumbnailLink, capabilities(canEdit, canRename, canTrash, canDelete)',
+          'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), webViewLink, thumbnailLink, shortcutDetails(targetId, targetMimeType), capabilities(canEdit, canRename, canTrash, canDelete)',
         supportsAllDrives: true,
       });
 
@@ -2692,13 +2840,27 @@ async function startServer() {
           `'${destParentId}' in parents and mimeType = '${FOLDER_MIME}' and trashed = false and name = '${escapeDriveQueryString(
             folderName
           )}'`,
-          'files(id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren))',
+          'files(id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), webViewLink, thumbnailLink, capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren))',
           undefined,
           5
         );
         return listRes.data.files?.[0] || null;
       } catch {
         return null;
+      }
+    };
+
+    const rawTrackedIds = Array.isArray(req.body?.trackedStarredIds)
+      ? (req.body.trackedStarredIds as unknown[]).filter(
+          (id): id is string => typeof id === 'string' && id.length > 0
+        )
+      : [];
+    const trackedStarredSet = new Set<string>(rawTrackedIds);
+    const idMap: Record<string, drive_v3.Schema$File> = {};
+    const recordIdMapping = (oldId: string | null | undefined, nextFile: drive_v3.Schema$File) => {
+      if (!oldId || !nextFile?.id) return;
+      if (Object.keys(idMap).length < 2000 || trackedStarredSet.has(oldId) || oldId === fileId) {
+        idMap[oldId] = nextFile;
       }
     };
 
@@ -2724,7 +2886,7 @@ async function startServer() {
               parents: [destParentId],
             },
             fields:
-              'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren)',
+              'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), webViewLink, thumbnailLink, capabilities(canEdit, canRename, canTrash, canDelete, canAddChildren)',
             supportsAllDrives: true,
           })
         ).data;
@@ -2732,6 +2894,7 @@ async function startServer() {
       if (!newFolderId) {
         throw new Error('Nie udało się utworzyć folderu docelowego.');
       }
+      recordIdMapping(srcFolderId, createdFolder);
 
       let pageToken: string | undefined;
       let hadPartialError = false;
@@ -2777,7 +2940,8 @@ async function startServer() {
               cursor += 1;
               const fileChild = fileChildren[idx];
               try {
-                await transferSingleFileStream(fileChild, newFolderId, readDrive);
+                const createdChild = await transferSingleFileStream(fileChild, newFolderId, readDrive);
+                recordIdMapping(fileChild.id, createdChild);
               } catch {
                 hadPartialError = true;
               }
@@ -2856,14 +3020,16 @@ async function startServer() {
             addParents: targetParentId,
             ...(effectiveSourceParent ? { removeParents: effectiveSourceParent } : {}),
             fields:
-              'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), thumbnailLink, capabilities(canEdit, canRename, canTrash, canDelete)',
+              'id, name, mimeType, size, modifiedTime, parents, owners(displayName, emailAddress), webViewLink, thumbnailLink, shortcutDetails(targetId, targetMimeType), capabilities(canEdit, canRename, canTrash, canDelete)',
             supportsAllDrives: true,
           });
           cacheFileMetaList([movedRes.data]);
+          recordIdMapping(fileId, movedRes.data);
           res.status(200).json({
             file: movedRes.data,
             mode,
             moveStatus: 'unlinked',
+            idMap,
           });
           return;
         } catch {
@@ -2893,6 +3059,7 @@ async function startServer() {
           file: createdFolder,
           mode,
           moveStatus,
+          idMap,
         });
         return;
       }
@@ -2902,6 +3069,7 @@ async function startServer() {
         targetParentId,
         readDrive
       );
+      recordIdMapping(fileId, createdFile);
 
       let moveStatus:
         | 'copied'
@@ -2917,6 +3085,7 @@ async function startServer() {
         file: createdFile,
         mode,
         moveStatus,
+        idMap,
       });
     } catch (err) {
       const parsed = extractDriveErrorMessage(err);

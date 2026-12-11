@@ -899,6 +899,150 @@ export async function handleBrowserDriveApi(
       });
     }
 
+    if (pathname === '/api/drive/verify-starred' && method === 'POST') {
+      const rawItems = Array.isArray(bodyObj.items) ? bodyObj.items : [];
+      const itemsToCheck = rawItems
+        .filter(
+          (it): it is { id: string; name?: string; mimeType?: string; size?: string } =>
+            Boolean(it && typeof it === 'object' && typeof (it as { id?: unknown }).id === 'string')
+        )
+        .slice(0, 100);
+
+      if (itemsToCheck.length === 0) {
+        return jsonResponse({ results: [] });
+      }
+
+      const defaultTokens = getCandidateTokens(ctx, explicitToken);
+      if (defaultTokens.length === 0) {
+        return jsonResponse({
+          results: itemsToCheck.map((it) => ({ oldId: it.id, status: 'unverified' })),
+        });
+      }
+
+      const metaFields =
+        'id,name,mimeType,size,modifiedTime,parents,trashed,owners(displayName,emailAddress),webViewLink,thumbnailLink,shortcutDetails(targetId,targetMimeType),capabilities(canEdit,canRename,canTrash,canDelete,canAddChildren)';
+
+      const tryFindRelocatedCopyBrowser = async (
+        item: { id: string; name?: string; mimeType?: string; size?: string },
+        tokens: string[]
+      ): Promise<DriveFile | null> => {
+        const targetName = (item.name || '').trim();
+        if (!targetName) return null;
+        const escaped = escapeDriveQuery(targetName);
+        const isItemFolder = item.mimeType === FOLDER_MIME;
+        const queryParts = [`name = '${escaped}'`, 'trashed = false'];
+        if (isItemFolder) {
+          queryParts.push(`mimeType = '${FOLDER_MIME}'`);
+        }
+        try {
+          const { result: searchRes, token: usedToken } = await runWithTokenFallback(
+            tokens,
+            (tok) =>
+              listFolderPageWithCorporaFallback(
+                queryParts.join(' and '),
+                `files(${metaFields})`,
+                tok,
+                undefined,
+                25
+              )
+          );
+          const matches = (searchRes.files || []).filter((f) => {
+            if (!f.id || f.id === item.id || (f as DriveFile & { trashed?: boolean }).trashed) {
+              return false;
+            }
+            return true;
+          });
+          if (matches.length === 0) return null;
+
+          const targetSize = Number(item.size);
+          let best: DriveFile | null = null;
+          if (!isItemFolder && Number.isFinite(targetSize) && targetSize > 0) {
+            best =
+              matches.find((f) => f.mimeType === item.mimeType && Number(f.size) === targetSize) ||
+              matches.find((f) => Number(f.size) === targetSize) ||
+              null;
+            if (!best) {
+              const sameMime = matches.filter((f) => f.mimeType === item.mimeType);
+              best = sameMime.length === 1 ? sameMime[0] : null;
+            }
+          } else {
+            const sameMime = item.mimeType
+              ? matches.filter((f) => f.mimeType === item.mimeType)
+              : matches;
+            best = sameMime[0] || (matches.length === 1 ? matches[0] : null);
+          }
+
+          if (best) cacheFilesMeta([best], usedToken);
+          return best;
+        } catch {
+          return null;
+        }
+      };
+
+      const results: Array<{
+        oldId: string;
+        status: 'ok' | 'relocated' | 'missing' | 'unverified';
+        file?: DriveFile;
+      }> = new Array(itemsToCheck.length);
+
+      let cursor = 0;
+      const workerCount = Math.min(4, itemsToCheck.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < itemsToCheck.length) {
+            const idx = cursor;
+            cursor += 1;
+            const item = itemsToCheck[idx];
+            const tokens = getCandidateTokens(ctx, explicitToken, item.id);
+            if (tokens.length === 0) {
+              results[idx] = { oldId: item.id, status: 'unverified' };
+              continue;
+            }
+            try {
+              const { result: liveFile, token: usedToken } = await runWithTokenFallback(
+                tokens,
+                (tok) =>
+                  driveFetchJson<DriveFile & { trashed?: boolean }>(
+                    `/files/${encodeURIComponent(
+                      item.id
+                    )}?fields=${encodeURIComponent(metaFields)}&supportsAllDrives=true`,
+                    tok
+                  )
+              );
+              if (liveFile && !liveFile.trashed) {
+                cacheFilesMeta([liveFile], usedToken);
+                results[idx] = { oldId: item.id, status: 'ok', file: liveFile };
+                continue;
+              }
+              const relocated = await tryFindRelocatedCopyBrowser(item, tokens);
+              if (relocated) {
+                results[idx] = { oldId: item.id, status: 'relocated', file: relocated };
+              } else {
+                results[idx] = { oldId: item.id, status: 'missing' };
+              }
+            } catch (err) {
+              const status =
+                err && typeof err === 'object' && typeof (err as { status?: number }).status === 'number'
+                  ? (err as { status: number }).status
+                  : 500;
+              if (status === 404) {
+                const relocated = await tryFindRelocatedCopyBrowser(item, tokens);
+                if (relocated) {
+                  results[idx] = { oldId: item.id, status: 'relocated', file: relocated };
+                } else {
+                  results[idx] = { oldId: item.id, status: 'missing' };
+                }
+              } else {
+                results[idx] = { oldId: item.id, status: 'unverified' };
+              }
+            }
+          }
+        })
+      );
+
+      return jsonResponse({ results });
+    }
+
     if (pathname === '/api/drive/accounts-storage' && method === 'POST') {
       const rawAccounts = Array.isArray(bodyObj.accounts)
         ? (bodyObj.accounts as Array<{
@@ -1517,7 +1661,7 @@ export async function handleBrowserDriveApi(
           const params = new URLSearchParams({
             addParents: targetParentId,
             supportsAllDrives: 'true',
-            fields: 'id,name,mimeType,size,modifiedTime,parents',
+            fields: 'id,name,mimeType,size,modifiedTime,parents,webViewLink,thumbnailLink,owners(displayName,emailAddress)',
           });
           if (effectiveSourceParent) {
             params.set('removeParents', effectiveSourceParent);
@@ -1528,7 +1672,7 @@ export async function handleBrowserDriveApi(
             { method: 'PATCH' }
           );
           cacheFilesMeta([moved], targetToken);
-          return jsonResponse({ file: moved, moveStatus: 'unlinked' });
+          return jsonResponse({ file: moved, moveStatus: 'unlinked', idMap: { [fileId]: moved } });
         } catch {
           // Fall back to stream transfer + delete source if fast move isn't allowed
         }
@@ -1654,6 +1798,20 @@ export async function handleBrowserDriveApi(
         }
       };
 
+      const rawTrackedIds = Array.isArray(bodyObj.trackedStarredIds)
+        ? (bodyObj.trackedStarredIds as unknown[]).filter(
+            (id): id is string => typeof id === 'string' && id.length > 0
+          )
+        : [];
+      const trackedStarredSet = new Set<string>(rawTrackedIds);
+      const idMap: Record<string, DriveFile> = {};
+      const recordBrowserIdMapping = (oldId: string | null | undefined, nextFile: DriveFile) => {
+        if (!oldId || !nextFile?.id) return;
+        if (Object.keys(idMap).length < 2000 || trackedStarredSet.has(oldId) || oldId === fileId) {
+          idMap[oldId] = nextFile;
+        }
+      };
+
       const transferBrowserFolderRecursive = async (
         srcFolderId: string,
         srcFolderName: string,
@@ -1667,7 +1825,7 @@ export async function handleBrowserDriveApi(
         const createdFolder =
           existingTarget ||
           (await driveFetchJson<DriveFile>(
-            '/files?supportsAllDrives=true&fields=id,name,mimeType,modifiedTime,parents',
+            '/files?supportsAllDrives=true&fields=id,name,mimeType,modifiedTime,parents,webViewLink,thumbnailLink,owners(displayName,emailAddress)',
             targetToken,
             {
               method: 'POST',
@@ -1679,6 +1837,7 @@ export async function handleBrowserDriveApi(
               }),
             }
           ));
+        recordBrowserIdMapping(srcFolderId, createdFolder);
 
         let nextPageToken: string | undefined;
         let hadPartialError = false;
@@ -1707,7 +1866,8 @@ export async function handleBrowserDriveApi(
               if (sub.hadPartialError) hadPartialError = true;
             } else {
               try {
-                await transferBrowserSingleFile(child, createdFolder.id);
+                const uploadedChild = await transferBrowserSingleFile(child, createdFolder.id);
+                recordBrowserIdMapping(child.id, uploadedChild);
               } catch {
                 hadPartialError = true;
               }
@@ -1726,22 +1886,23 @@ export async function handleBrowserDriveApi(
           targetParentId
         );
         if (mode === 'copy') {
-          return jsonResponse({ file: createdFolder, moveStatus: 'copied' }, 201);
+          return jsonResponse({ file: createdFolder, moveStatus: 'copied', idMap }, 201);
         }
         const moveStatus = hadPartialError
           ? 'copy_only_permission_denied'
           : await trashOrUnlinkBrowser(fileId, effectiveSourceParent);
-        return jsonResponse({ file: createdFolder, moveStatus }, 201);
+        return jsonResponse({ file: createdFolder, moveStatus, idMap }, 201);
       }
 
       const uploaded = await transferBrowserSingleFile(sourceMeta, targetParentId);
+      recordBrowserIdMapping(fileId, uploaded);
 
       if (mode === 'copy') {
-        return jsonResponse({ file: uploaded, moveStatus: 'copied' }, 201);
+        return jsonResponse({ file: uploaded, moveStatus: 'copied', idMap }, 201);
       }
 
       const moveStatus = await trashOrUnlinkBrowser(fileId, effectiveSourceParent);
-      return jsonResponse({ file: uploaded, moveStatus }, 201);
+      return jsonResponse({ file: uploaded, moveStatus, idMap }, 201);
     }
 
     // 12b. Resolve relative folder path segments from configured root

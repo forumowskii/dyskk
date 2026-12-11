@@ -68,6 +68,7 @@ import {
   invalidateDriveOAuthToken,
   isAdminEmail,
   isBrowserOnlyDriveMode,
+  migrateStarredFileInRtdb,
   normalizeShareCode,
   pruneExpiredDriveOAuthTokens,
   publishSharedCollectionToPublicRtdb,
@@ -233,6 +234,9 @@ function AuthenticatedApp() {
   const [starredFiles, setStarredFiles] = useState<DriveFile[]>([]);
   const starredFilesRef = useRef<DriveFile[]>([]);
   starredFilesRef.current = starredFiles;
+  const [missingStarredIds, setMissingStarredIds] = useState<Set<string>>(() => new Set());
+  const starredVerifySigRef = useRef<string>('');
+  const starredVerifyRunningRef = useRef(false);
 
   const [sharedCollections, setSharedCollections] = useState<SharedCollection[]>([]);
   const sharedCollectionsRef = useRef<SharedCollection[]>([]);
@@ -1501,6 +1505,238 @@ function AuthenticatedApp() {
     }
   };
 
+  const resolveAccountMetaForDriveFile = useCallback(
+    (
+      file: DriveFile,
+      preferred?: { id?: string; name?: string; email?: string }
+    ): { accountId?: string; accountName?: string; accountEmail?: string } => {
+      if (preferred?.id) {
+        const matchedPref = accountsRef.current.find((a) => a.id === preferred.id);
+        return {
+          accountId: preferred.id,
+          accountName: preferred.name || matchedPref?.name,
+          accountEmail: preferred.email || matchedPref?.email,
+        };
+      }
+      const parents = Array.isArray(file.parents) ? file.parents : [];
+      for (const acc of accountsRef.current) {
+        const rootId = extractFolderIdFromInput(acc.folderId);
+        const subIds = (acc.additionalFolders || []).map((lf) =>
+          extractFolderIdFromInput(lf.folderId)
+        );
+        if (parents.some((p) => p === rootId || subIds.includes(p))) {
+          return {
+            accountId: acc.id,
+            accountName: acc.name,
+            accountEmail: acc.email,
+          };
+        }
+      }
+      const ownerEmail = file.owners?.[0]?.emailAddress?.trim().toLowerCase() || '';
+      if (ownerEmail) {
+        const byEmail = accountsRef.current.find(
+          (a) => a.email.trim().toLowerCase() === ownerEmail
+        );
+        if (byEmail) {
+          return {
+            accountId: byEmail.id,
+            accountName: byEmail.name,
+            accountEmail: byEmail.email,
+          };
+        }
+      }
+      return {
+        accountId: file.sourceAccountId,
+        accountName: file.sourceAccountName,
+        accountEmail: file.sourceAccountEmail || file.owners?.[0]?.emailAddress,
+      };
+    },
+    []
+  );
+
+  const migrateStarredItemsAfterMove = useCallback(
+    async (
+      mappings: Array<{ oldId: string; newFile?: DriveFile | null }>,
+      targetAccMeta?: { accountId?: string; accountName?: string; accountEmail?: string }
+    ) => {
+      if (!authUserUid || mappings.length === 0) return;
+      const currentStarred = starredFilesRef.current;
+      if (currentStarred.length === 0) return;
+
+      const byOldId = new Map<string, DriveFile>();
+      for (const entry of mappings) {
+        if (entry.oldId && entry.newFile?.id) {
+          byOldId.set(entry.oldId, entry.newFile);
+        }
+      }
+      if (byOldId.size === 0) return;
+
+      const replacements = new Map<string, DriveFile>();
+      for (const starred of currentStarred) {
+        const effStarredId = getEffectiveDriveId(starred);
+        const nextRaw =
+          byOldId.get(starred.id) || (effStarredId ? byOldId.get(effStarredId) : undefined);
+        if (!nextRaw?.id) continue;
+
+        const resolvedAcc = resolveAccountMetaForDriveFile(nextRaw, {
+          id: targetAccMeta?.accountId,
+          name: targetAccMeta?.accountName,
+          email: targetAccMeta?.accountEmail,
+        });
+        const migrated: DriveFile = {
+          ...starred,
+          ...nextRaw,
+          id: nextRaw.id,
+          name: nextRaw.name || starred.name,
+          mimeType: nextRaw.mimeType || starred.mimeType,
+          sourceAccountId: resolvedAcc.accountId || starred.sourceAccountId,
+          sourceAccountName: resolvedAcc.accountName || starred.sourceAccountName,
+          sourceAccountEmail: resolvedAcc.accountEmail || starred.sourceAccountEmail,
+          starredAt: starred.starredAt || Date.now(),
+        };
+        replacements.set(starred.id, migrated);
+      }
+
+      if (replacements.size === 0) return;
+
+      setStarredFiles((prev) => {
+        const seen = new Set<string>();
+        const nextList: DriveFile[] = [];
+        for (const item of prev) {
+          const replacement = replacements.get(item.id) || item;
+          if (!replacement.id || seen.has(replacement.id)) continue;
+          seen.add(replacement.id);
+          nextList.push(replacement);
+        }
+        return nextList;
+      });
+
+      setMissingStarredIds((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Set(prev);
+        for (const [oldId, migrated] of replacements.entries()) {
+          next.delete(oldId);
+          next.delete(migrated.id);
+        }
+        return next;
+      });
+
+      await Promise.all(
+        Array.from(replacements.entries()).map(([oldId, migrated]) =>
+          migrateStarredFileInRtdb(
+            authUserUid,
+            oldId,
+            migrated,
+            rtdbUrl,
+            migrated.starredAt
+          ).catch(() => {})
+        )
+      );
+    },
+    [authUserUid, rtdbUrl, resolveAccountMetaForDriveFile]
+  );
+
+  const verifyAndHealStarredFiles = useCallback(
+    async (force = false) => {
+      if (!authUserUid || !sessionReady || starredVerifyRunningRef.current) return;
+      const checkable = starredFilesRef.current.filter(
+        (f) => f.id && f.storageOrigin !== 'external' && !f.id.startsWith('ext-')
+      );
+      if (checkable.length === 0) {
+        setMissingStarredIds(new Set());
+        return;
+      }
+      const sig = checkable
+        .map((f) => f.id)
+        .sort()
+        .join('|');
+      if (!force && starredVerifySigRef.current === sig) return;
+      starredVerifySigRef.current = sig;
+      starredVerifyRunningRef.current = true;
+
+      try {
+        const res = await authorizedFetch('/api/drive/verify-starred', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            items: checkable.map((f) => ({
+              id: f.id,
+              name: f.name,
+              mimeType: f.mimeType,
+              size: f.size,
+              sourceAccountId: f.sourceAccountId,
+            })),
+          }),
+        });
+        if (!res.ok) return;
+        const data = await readJsonSafe<{
+          results?: Array<{
+            oldId: string;
+            status: 'ok' | 'relocated' | 'missing' | 'unverified';
+            file?: DriveFile;
+          }>;
+        }>(res, '');
+        if (!Array.isArray(data.results) || data.results.length === 0) return;
+
+        const relocatedMappings: Array<{ oldId: string; newFile?: DriveFile | null }> = [];
+        const metadataUpdates = new Map<string, DriveFile>();
+        const nextMissing = new Set<string>();
+
+        for (const r of data.results) {
+          const existing = starredFilesRef.current.find((f) => f.id === r.oldId);
+          if (!existing) continue;
+          if (r.status === 'relocated' && r.file?.id) {
+            relocatedMappings.push({ oldId: r.oldId, newFile: r.file });
+          } else if (r.status === 'ok' && r.file?.id) {
+            const accMeta = resolveAccountMetaForDriveFile(r.file);
+            const updated: DriveFile = {
+              ...existing,
+              ...r.file,
+              sourceAccountId: accMeta.accountId || existing.sourceAccountId,
+              sourceAccountName: accMeta.accountName || existing.sourceAccountName,
+              sourceAccountEmail: accMeta.accountEmail || existing.sourceAccountEmail,
+              starredAt: existing.starredAt || Date.now(),
+            };
+            const changed =
+              updated.name !== existing.name ||
+              updated.thumbnailLink !== existing.thumbnailLink ||
+              updated.modifiedTime !== existing.modifiedTime ||
+              updated.size !== existing.size ||
+              updated.sourceAccountId !== existing.sourceAccountId;
+            if (changed) {
+              metadataUpdates.set(existing.id, updated);
+            }
+          } else if (r.status === 'missing') {
+            nextMissing.add(r.oldId);
+          }
+        }
+
+        setMissingStarredIds(nextMissing);
+
+        if (relocatedMappings.length > 0) {
+          await migrateStarredItemsAfterMove(relocatedMappings);
+          starredVerifySigRef.current = '';
+        }
+
+        if (metadataUpdates.size > 0) {
+          setStarredFiles((prev) =>
+            prev.map((item) => metadataUpdates.get(item.id) || item)
+          );
+          await Promise.all(
+            Array.from(metadataUpdates.values()).map((updated) =>
+              saveStarredToRtdb(authUserUid, updated, rtdbUrl, updated.starredAt).catch(() => {})
+            )
+          );
+        }
+      } catch {
+        // Ignore silent background verification errors
+      } finally {
+        starredVerifyRunningRef.current = false;
+      }
+    },
+    [authUserUid, sessionReady, rtdbUrl, migrateStarredItemsAfterMove, resolveAccountMetaForDriveFile]
+  );
+
   const handleToggleStar = useCallback(
     async (file: DriveFile) => {
       if (!authUserUid) return;
@@ -1508,6 +1744,12 @@ function AuthenticatedApp() {
       try {
         if (alreadyStarred) {
           await removeStarredFromRtdb(authUserUid, file.id, rtdbUrl);
+          setMissingStarredIds((prev) => {
+            if (!prev.has(file.id)) return prev;
+            const next = new Set(prev);
+            next.delete(file.id);
+            return next;
+          });
           addToast({
             type: 'info',
             title: `Usunięto gwiazdkę: ${file.name}`,
@@ -1529,6 +1771,19 @@ function AuthenticatedApp() {
     },
     [authUserUid, rtdbUrl, addToast]
   );
+
+  useEffect(() => {
+    if (!authUserUid || !sessionReady || starredFiles.length === 0) return;
+    if (unifiedNav !== 'saved' || unifiedBreadcrumbs.length > 0) return;
+    void verifyAndHealStarredFiles(false);
+  }, [
+    authUserUid,
+    sessionReady,
+    starredFiles,
+    unifiedNav,
+    unifiedBreadcrumbs.length,
+    verifyAndHealStarredFiles,
+  ]);
 
   const handleSaveAccountsFromModal = (newAccounts: DriveAccountConfig[]) => {
     void persistAccounts(newAccounts);
@@ -3220,14 +3475,36 @@ function AuthenticatedApp() {
               sameAccount: false,
               permanentDeleteSource: true,
               sourceOAuthToken: entry.ownerToken,
+              trackedStarredIds: starredFilesRef.current.map((f) => f.id),
             }),
           });
-          const data = await readJsonSafe<{ error?: string }>(
+          const data = await readJsonSafe<{
+            file?: DriveFile;
+            idMap?: Record<string, DriveFile>;
+            moveStatus?: string;
+            error?: string;
+          }>(
             res,
             'Nie udało się przenieść pliku na docelowe konto.'
           );
           if (!res.ok) {
             throw new Error(data.error || 'Nie udało się przenieść pliku.');
+          }
+          if (data.moveStatus !== 'copy_only_permission_denied' && (data.file || data.idMap)) {
+            const mappings: Array<{ oldId: string; newFile?: DriveFile | null }> = [];
+            if (data.idMap) {
+              for (const [oldId, newFile] of Object.entries(data.idMap)) {
+                mappings.push({ oldId, newFile });
+              }
+            }
+            if (data.file) {
+              mappings.push({ oldId: entry.file.id, newFile: data.file });
+            }
+            await migrateStarredItemsAfterMove(mappings, {
+              accountId: entry.targetAcc.id,
+              accountName: entry.targetAcc.name,
+              accountEmail: entry.targetAcc.email,
+            });
           }
           movedCount += 1;
         } catch {
@@ -4182,11 +4459,13 @@ function AuthenticatedApp() {
               mergeExisting: Boolean(opts.preservePath && itemIsFolder),
               sourceOAuthToken: sourceToken || undefined,
               sameAccount,
+              trackedStarredIds: starredFilesRef.current.map((f) => f.id),
             }),
           });
 
           const data = await readJsonSafe<{
             file?: DriveFile;
+            idMap?: Record<string, DriveFile>;
             moveStatus?: 'copied' | 'deleted' | 'trashed' | 'unlinked' | 'copy_only_permission_denied';
             error?: string;
             code?: string;
@@ -4218,8 +4497,23 @@ function AuthenticatedApp() {
           if (data.file) lastCreatedFolder = data.file;
           if (opts.mode === 'move' && data.moveStatus === 'copy_only_permission_denied') {
             copyOnlyPermissionDenied += 1;
-          } else if (opts.mode === 'move' && itemIsFolder) {
-            movedFolderIds.push(unit.fileId);
+          } else if (opts.mode === 'move') {
+            if (itemIsFolder) movedFolderIds.push(unit.fileId);
+            const mappings: Array<{ oldId: string; newFile?: DriveFile | null }> = [];
+            if (data.idMap) {
+              for (const [oldId, newFile] of Object.entries(data.idMap)) {
+                mappings.push({ oldId, newFile });
+              }
+            }
+            if (data.file) {
+              mappings.push({ oldId: unit.fileId, newFile: data.file });
+              mappings.push({ oldId: item.id, newFile: data.file });
+            }
+            await migrateStarredItemsAfterMove(mappings, {
+              accountId: opts.targetAccountId,
+              accountName: targetAccInfo.account?.name,
+              accountEmail: targetAccInfo.accountEmail,
+            });
           }
         }
 
@@ -4675,11 +4969,13 @@ function AuthenticatedApp() {
             permanentDeleteSource: opts.permanentDeleteSource,
             sourceOAuthToken: sourceToken || undefined,
             sameAccount: false,
+            trackedStarredIds: starredFilesRef.current.map((f) => f.id),
           }),
         });
 
         const data = await readJsonSafe<{
           file?: DriveFile;
+          idMap?: Record<string, DriveFile>;
           moveStatus?: 'copied' | 'deleted' | 'trashed' | 'unlinked' | 'copy_only_permission_denied';
           error?: string;
           code?: string;
@@ -4711,6 +5007,22 @@ function AuthenticatedApp() {
         } else {
           movedFolderIds.push(member.folderId);
           if (data.moveStatus === 'deleted') anyDeletedPermanently = true;
+          const mappings: Array<{ oldId: string; newFile?: DriveFile | null }> = [];
+          if (data.idMap) {
+            for (const [oldId, newFile] of Object.entries(data.idMap)) {
+              mappings.push({ oldId, newFile });
+            }
+          }
+          if (data.file) {
+            mappings.push({ oldId: member.folderId, newFile: data.file });
+            mappings.push({ oldId: folderFile.id, newFile: data.file });
+            mappings.push({ oldId: effId, newFile: data.file });
+          }
+          await migrateStarredItemsAfterMove(mappings, {
+            accountId: targetAccountId,
+            accountName: targetAcc.name,
+            accountEmail: targetAcc.email,
+          });
         }
       }
 
@@ -5220,6 +5532,25 @@ function AuthenticatedApp() {
               authUserUid,
               { ...matchedGrp, name, updatedAt: Date.now() },
               rtdbUrl
+            ).catch(() => {});
+          }
+        }
+
+        if (authUserUid) {
+          const effTargetId = getEffectiveDriveId(target);
+          const starredMatch = starredFilesRef.current.find(
+            (f) => f.id === target.id || f.id === effTargetId
+          );
+          if (starredMatch) {
+            const updatedStarred = { ...starredMatch, name };
+            setStarredFiles((prev) =>
+              prev.map((f) => (f.id === starredMatch.id ? updatedStarred : f))
+            );
+            void saveStarredToRtdb(
+              authUserUid,
+              updatedStarred,
+              rtdbUrl,
+              starredMatch.starredAt
             ).catch(() => {});
           }
         }
@@ -6798,6 +7129,7 @@ function AuthenticatedApp() {
           files={unifiedFiles}
           sharedFiles={sharedFiles}
           starredFiles={starredFiles}
+          missingStarredIds={missingStarredIds}
           sharedCollections={sharedCollections}
           hiddenItemIds={isolatedCollectionItemIds}
           splitFolders={splitFolders}
@@ -6817,6 +7149,9 @@ function AuthenticatedApp() {
             setUnifiedBreadcrumbs([]);
             if (nav !== 'shared') {
               setActiveCollectionId(null);
+            }
+            if (nav === 'saved') {
+              void verifyAndHealStarredFiles(true);
             }
           }}
           onSelectCollection={(colId) => {
@@ -6903,6 +7238,9 @@ function AuthenticatedApp() {
           onRefresh={() => {
             void fetchUnifiedFiles();
             void refreshAccountsStorage();
+            if (unifiedNav === 'saved') {
+              void verifyAndHealStarredFiles(true);
+            }
           }}
           onRefreshStorage={() => void refreshAccountsStorage()}
           onUpdateAccountLimits={(updatedAccounts) => {
@@ -6975,46 +7313,6 @@ function AuthenticatedApp() {
               accountId
             )
           }
-          onOpenSavedFolder={(folder) => {
-            const matched =
-              accounts.find((a) => a.id === folder.accountId) ||
-              accounts.find((a) => a.folderId === folder.id) ||
-              null;
-            const accId = matched?.id || folder.accountId || '';
-            const accName = matched?.name || 'Folder';
-            const extraTargets = resolveTargetsForFolder(folder.id, accId, accName);
-            setUnifiedNav('drive');
-            setUnifiedAccountFilter('all');
-            setUnifiedSearchQuery('');
-            if (matched && matched.folderId && matched.folderId !== folder.id) {
-              setUnifiedBreadcrumbs([
-                {
-                  id: matched.folderId,
-                  name: matched.name,
-                  accountId: matched.id,
-                  accountName: matched.name,
-                },
-                {
-                  id: folder.id,
-                  name: folder.name,
-                  accountId: accId,
-                  accountName: accName,
-                  ...(extraTargets.length > 1 ? { extraTargets } : {}),
-                },
-              ]);
-            } else {
-              setUnifiedBreadcrumbs([
-                {
-                  id: folder.id,
-                  name: folder.name,
-                  accountId: accId,
-                  accountName: accName,
-                  ...(extraTargets.length > 1 ? { extraTargets } : {}),
-                },
-              ]);
-            }
-          }}
-          onRemoveSavedFolder={(folderId) => void handleRemoveSavedFolder(folderId)}
         />
       </main>
 
