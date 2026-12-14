@@ -10,12 +10,14 @@ import {
   Lock,
   Mail,
 } from 'lucide-react';
+import type { User } from 'firebase/auth';
 import type { AuthUserSummary } from '../firebase';
 import {
   registerWithEmail,
   resetPasswordWithEmail,
   signInWithEmail,
   signInWithGoogle,
+  signInWithGoogleRedirect,
   translateAuthError,
 } from '../firebase';
 import { AppLogo } from './AppLogo';
@@ -23,9 +25,10 @@ import { AppLogo } from './AppLogo';
 interface LoginScreenProps {
   authLoading: boolean;
   cachedUser: AuthUserSummary | null;
+  onAuthSuccess?: (user: User) => void;
 }
 
-export function LoginScreen({ authLoading, cachedUser }: LoginScreenProps) {
+export function LoginScreen({ authLoading, cachedUser, onAuthSuccess }: LoginScreenProps) {
   const [authTab, setAuthTab] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState(() => cachedUser?.email || '');
   const [password, setPassword] = useState('');
@@ -46,10 +49,25 @@ export function LoginScreen({ authLoading, cachedUser }: LoginScreenProps) {
     setErrorInfo(null);
     setResetSentMsg(null);
     try {
-      await signInWithGoogle();
+      const user = await signInWithGoogle();
+      if (user) {
+        onAuthSuccess?.(user);
+      }
     } catch (err) {
       setErrorInfo(translateAuthError(err));
     } finally {
+      setSigningInGoogle(false);
+    }
+  };
+
+  const handleGoogleRedirectSignIn = async () => {
+    setSigningInGoogle(true);
+    setErrorInfo(null);
+    setResetSentMsg(null);
+    try {
+      await signInWithGoogleRedirect();
+    } catch (err) {
+      setErrorInfo(translateAuthError(err));
       setSigningInGoogle(false);
     }
   };
@@ -74,10 +92,12 @@ export function LoginScreen({ authLoading, cachedUser }: LoginScreenProps) {
 
     setSubmittingEmail(true);
     try {
-      if (authTab === 'login') {
-        await signInWithEmail(trimmedEmail, password);
-      } else {
-        await registerWithEmail(trimmedEmail, password);
+      const user =
+        authTab === 'login'
+          ? await signInWithEmail(trimmedEmail, password)
+          : await registerWithEmail(trimmedEmail, password);
+      if (user) {
+        onAuthSuccess?.(user);
       }
     } catch (err) {
       setErrorInfo(translateAuthError(err));
@@ -291,6 +311,15 @@ export function LoginScreen({ authLoading, cachedUser }: LoginScreenProps) {
               <span>{signingInGoogle ? 'Logowanie...' : 'Zaloguj się przez Google'}</span>
             </button>
 
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleGoogleRedirectSignIn()}
+              className="w-full text-center text-[11px] font-medium text-[#0B57D0] hover:underline disabled:opacity-50 md:hidden"
+            >
+              Problem z oknem na telefonie? Zaloguj w tej karcie
+            </button>
+
             {resetSentMsg && (
               <div className="flex items-start gap-2 rounded-xl border border-[#CEEAD6] bg-[#E6F4EA] p-3 text-xs text-[#137333]">
                 <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#188038]" />
@@ -304,6 +333,21 @@ export function LoginScreen({ authLoading, cachedUser }: LoginScreenProps) {
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#D93025]" />
                   <div className="min-w-0 flex-1 space-y-2">
                     <p className="font-medium">{errorInfo.message}</p>
+
+                    {(errorInfo.code === 'auth/popup-blocked' ||
+                      errorInfo.code === 'auth/popup-closed-by-user' ||
+                      errorInfo.code === 'auth/cancelled-popup-request' ||
+                      errorInfo.code === 'auth/operation-not-supported-in-this-environment' ||
+                      errorInfo.code === 'auth/internal-error') && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleGoogleRedirectSignIn()}
+                        className="inline-flex items-center justify-center rounded-full bg-[#0B57D0] px-3.5 py-1.5 text-[11px] font-medium text-white hover:bg-[#0842A0] disabled:opacity-60"
+                      >
+                        Zaloguj w tej karcie (tryb mobilny)
+                      </button>
+                    )}
 
                     {errorInfo.code === 'auth/unauthorized-domain' && currentHostname && (
                       <div className="rounded-lg border border-[#F4C7C3] bg-white p-2.5 text-[11px] text-[#444746]">

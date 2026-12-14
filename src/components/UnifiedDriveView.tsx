@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
@@ -804,7 +804,7 @@ function ItemContextMenu({
   return typeof document !== 'undefined' ? createPortal(menuContent, document.body) : menuContent;
 }
 
-function UnifiedThumbnail({
+const UnifiedThumbnail = memo(function UnifiedThumbnail({
   file,
   isMissing = false,
 }: {
@@ -1036,7 +1036,7 @@ function UnifiedThumbnail({
       )}
     </div>
   );
-}
+});
 
 function StorageLimitsModal({
   accounts,
@@ -1939,24 +1939,33 @@ export function UnifiedDriveView({
       });
     };
 
+    let scheduledRaf = 0;
+    const scheduleDockUpdate = () => {
+      if (scheduledRaf !== 0) return;
+      scheduledRaf = window.requestAnimationFrame(() => {
+        scheduledRaf = 0;
+        updateDockPosition();
+      });
+    };
+
     const rafId = window.requestAnimationFrame(updateDockPosition);
-    updateDockPosition();
-    window.addEventListener('scroll', updateDockPosition, { passive: true, capture: true });
-    document.addEventListener('scroll', updateDockPosition, { passive: true, capture: true });
-    window.addEventListener('resize', updateDockPosition, { passive: true });
+    window.addEventListener('scroll', scheduleDockUpdate, { passive: true, capture: true });
+    window.addEventListener('resize', scheduleDockUpdate, { passive: true });
     const headerEl = document.querySelector('header');
     const ro =
       typeof ResizeObserver !== 'undefined'
-        ? new ResizeObserver(updateDockPosition)
+        ? new ResizeObserver(scheduleDockUpdate)
         : null;
     if (ro && sectionRef.current) ro.observe(sectionRef.current);
     if (ro && headerEl) ro.observe(headerEl);
 
     return () => {
       window.cancelAnimationFrame(rafId);
-      window.removeEventListener('scroll', updateDockPosition, true);
-      document.removeEventListener('scroll', updateDockPosition, true);
-      window.removeEventListener('resize', updateDockPosition);
+      if (scheduledRaf !== 0) {
+        window.cancelAnimationFrame(scheduledRaf);
+      }
+      window.removeEventListener('scroll', scheduleDockUpdate, true);
+      window.removeEventListener('resize', scheduleDockUpdate);
       ro?.disconnect();
     };
   }, [selectedItems.length, activeNav, breadcrumbs.length, draggingItemIds.size]);
@@ -4638,7 +4647,9 @@ export function UnifiedDriveView({
                             }
                             return;
                           }
-                          setIsDraggingOver(true);
+                          if (!isDraggingOver) {
+                            setIsDraggingOver(true);
+                          }
                           if (dragTargetFolder?.id !== folder.id) {
                             setDragTargetFolder({
                               id: folder.id,
@@ -5034,7 +5045,9 @@ export function UnifiedDriveView({
                                 }
                                 return;
                               }
-                              setIsDraggingOver(true);
+                              if (!isDraggingOver) {
+                                setIsDraggingOver(true);
+                              }
                               if (dragTargetFolder?.id !== item.id) {
                                 setDragTargetFolder({
                                   id: item.id,

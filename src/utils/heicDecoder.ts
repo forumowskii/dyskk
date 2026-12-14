@@ -1,4 +1,4 @@
-const MAX_CONCURRENT_HEIC_DECODES = 2;
+const MAX_CONCURRENT_HEIC_DECODES = 1;
 
 let activeHeicDecodes = 0;
 const decodeQueue: Array<() => void> = [];
@@ -198,6 +198,17 @@ export async function convertHeicBlobToJpeg(
 
   await acquireDecodeSlot();
   try {
+    if (options?.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    await new Promise<void>((resolve) => {
+      if (typeof window !== 'undefined') {
+        window.setTimeout(resolve, 16);
+      } else {
+        resolve();
+      }
+    });
     if (options?.signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }

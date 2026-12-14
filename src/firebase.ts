@@ -6,6 +6,7 @@ import {
   browserSessionPersistence,
   createUserWithEmailAndPassword,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   indexedDBLocalPersistence,
   initializeAuth,
@@ -14,6 +15,7 @@ import {
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
 } from 'firebase/auth';
 import type { Auth, User } from 'firebase/auth';
@@ -326,6 +328,28 @@ export function subscribeDriveOAuthTokens(listener: () => void): () => void {
   };
 }
 
+export function getDriveTokensSignature(): string {
+  const parts: string[] = [];
+  if (isTokenValid(defaultDriveToken)) {
+    parts.push(`def:${defaultDriveToken.email}:${defaultDriveToken.accessToken.slice(-8)}`);
+  }
+  const accKeys = Array.from(driveTokensByAccountId.keys()).sort();
+  for (const k of accKeys) {
+    const v = driveTokensByAccountId.get(k);
+    if (isTokenValid(v)) {
+      parts.push(`a:${k}:${v.accessToken.slice(-8)}`);
+    }
+  }
+  const emailKeys = Array.from(driveTokensByEmail.keys()).sort();
+  for (const k of emailKeys) {
+    const v = driveTokensByEmail.get(k);
+    if (isTokenValid(v)) {
+      parts.push(`e:${k}:${v.accessToken.slice(-8)}`);
+    }
+  }
+  return parts.join('|');
+}
+
 let googleSignInBarrier: Promise<void> | null = null;
 
 function buildDriveTokenEntry(
@@ -581,8 +605,8 @@ export function getFirebaseAuth(): Auth {
     try {
       cachedAuth = initializeAuth(app, {
         persistence: [
-          indexedDBLocalPersistence,
           browserLocalPersistence,
+          indexedDBLocalPersistence,
           browserSessionPersistence,
         ],
         popupRedirectResolver: browserPopupRedirectResolver,
@@ -637,6 +661,70 @@ export function clearCachedAuthUser(): void {
   }
 }
 
+let redirectResultPromise: Promise<User | null> | null = null;
+
+function isStandalonePwaMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const nav = window.navigator as Navigator & { standalone?: boolean };
+    if (nav.standalone === true) return true;
+    return Boolean(window.matchMedia?.('(display-mode: standalone)').matches);
+  } catch {
+    return false;
+  }
+}
+
+function buildGoogleAuthProvider(): GoogleAuthProvider {
+  const provider = new GoogleAuthProvider();
+  for (const scope of DRIVE_OAUTH_SCOPES) {
+    provider.addScope(scope);
+  }
+  provider.setCustomParameters({ prompt: 'select_account' });
+  return provider;
+}
+
+function saveGoogleDriveCredentialForUser(
+  user: User,
+  accessToken: string | null | undefined
+): void {
+  if (!accessToken) return;
+  const entry = buildDriveTokenEntry(
+    accessToken,
+    user.email || '',
+    user.displayName || ''
+  );
+  if (entry.email) {
+    driveTokensByEmail.set(entry.email.toLowerCase(), entry);
+  }
+  defaultDriveToken = entry;
+  persistDriveOAuthState(user.uid);
+  notifyDriveTokenListeners();
+}
+
+export function resolvePendingGoogleRedirect(): Promise<User | null> {
+  if (redirectResultPromise) return redirectResultPromise;
+  const auth = getFirebaseAuth();
+  const timeoutPromise = new Promise<null>((resolve) => {
+    if (typeof window !== 'undefined') {
+      window.setTimeout(() => resolve(null), 3000);
+    } else {
+      resolve(null);
+    }
+  });
+  redirectResultPromise = Promise.race([
+    getRedirectResult(auth)
+      .then((cred) => {
+        if (!cred?.user) return null;
+        const credential = GoogleAuthProvider.credentialFromResult(cred);
+        saveGoogleDriveCredentialForUser(cred.user, credential?.accessToken);
+        return cred.user;
+      })
+      .catch(() => null),
+    timeoutPromise,
+  ]);
+  return redirectResultPromise;
+}
+
 export function subscribeAuthState(onChange: (user: User | null) => void): () => void {
   const auth = getFirebaseAuth();
   let active = true;
@@ -644,18 +732,26 @@ export function subscribeAuthState(onChange: (user: User | null) => void): () =>
   const authWithReady = auth as Auth & { authStateReady?: () => Promise<void> };
   const readyPromise =
     typeof authWithReady.authStateReady === 'function'
-      ? authWithReady.authStateReady().catch(() => {})
+      ? Promise.race([
+          authWithReady.authStateReady().catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+        ])
       : Promise.resolve();
 
-  void readyPromise.then(() => {
+  void Promise.all([readyPromise, resolvePendingGoogleRedirect()]).then(([, redirectUser]) => {
     if (!active) return;
+    let initialHandled = false;
     unsub = onAuthStateChanged(auth, (user) => {
+      initialHandled = true;
       void (async () => {
         if (user && googleSignInBarrier) {
-          await googleSignInBarrier;
+          await Promise.race([
+            googleSignInBarrier,
+            new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+          ]);
         }
         if (!active) return;
-        const resolvedUser = user || auth.currentUser;
+        const resolvedUser = user || auth.currentUser || redirectUser;
         if (!resolvedUser) {
           clearAllDriveOAuthTokens(true);
           onChange(null);
@@ -665,6 +761,11 @@ export function subscribeAuthState(onChange: (user: User | null) => void): () =>
         onChange(resolvedUser);
       })();
     });
+
+    if (!initialHandled && redirectUser && active) {
+      restoreDriveOAuthTokensForUid(redirectUser.uid);
+      onChange(redirectUser);
+    }
   });
 
   return () => {
@@ -673,13 +774,21 @@ export function subscribeAuthState(onChange: (user: User | null) => void): () =>
   };
 }
 
+export async function signInWithGoogleRedirect(): Promise<never> {
+  const auth = getFirebaseAuth();
+  const provider = buildGoogleAuthProvider();
+  await signInWithRedirect(auth, provider);
+  return new Promise<never>(() => {});
+}
+
 export async function signInWithGoogle(): Promise<User> {
   const auth = getFirebaseAuth();
-  const provider = new GoogleAuthProvider();
-  for (const scope of DRIVE_OAUTH_SCOPES) {
-    provider.addScope(scope);
+  const provider = buildGoogleAuthProvider();
+
+  if (isStandalonePwaMode()) {
+    await signInWithRedirect(auth, provider);
+    return new Promise<User>(() => {});
   }
-  provider.setCustomParameters({ prompt: 'select_account' });
 
   let resolveBarrier!: () => void;
   googleSignInBarrier = new Promise<void>((resolve) => {
@@ -689,20 +798,21 @@ export async function signInWithGoogle(): Promise<User> {
   try {
     const cred = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(cred);
-    if (credential?.accessToken) {
-      const entry = buildDriveTokenEntry(
-        credential.accessToken,
-        cred.user.email || '',
-        cred.user.displayName || ''
-      );
-      if (entry.email) {
-        driveTokensByEmail.set(entry.email.toLowerCase(), entry);
-      }
-      defaultDriveToken = entry;
-      persistDriveOAuthState(cred.user.uid);
-      notifyDriveTokenListeners();
-    }
+    saveGoogleDriveCredentialForUser(cred.user, credential?.accessToken);
     return cred.user;
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment' ||
+      code === 'auth/web-storage-unsupported'
+    ) {
+      resolveBarrier();
+      googleSignInBarrier = null;
+      await signInWithRedirect(auth, provider);
+      return new Promise<User>(() => {});
+    }
+    throw err;
   } finally {
     resolveBarrier();
     googleSignInBarrier = null;
@@ -852,13 +962,15 @@ export async function authorizedFetch(
         res.status === 405 ||
         (isHtmlResponse && res.status < 500);
       if (isStaticHostFallback) {
-        browserOnlyMode = true;
+        if (urlStr === '/api/drive/status') {
+          browserOnlyMode = true;
+        }
         return handleBrowserDriveApi(urlStr, init, getBrowserDriveContext());
       }
       if (isHtmlResponse && res.status >= 500) {
         return handleBrowserDriveApi(urlStr, init, getBrowserDriveContext());
       }
-      if (urlStr === '/api/drive/status' && cType.includes('application/json')) {
+      if (cType.includes('application/json')) {
         browserOnlyMode = false;
       }
     }
@@ -866,8 +978,7 @@ export async function authorizedFetch(
     return res;
   } catch (err) {
     if (isApiCall) {
-      if (urlStr === '/api/drive/status' || browserOnlyMode === true) {
-        browserOnlyMode = true;
+      if (browserOnlyMode === true) {
         return handleBrowserDriveApi(urlStr, init, getBrowserDriveContext());
       }
     }

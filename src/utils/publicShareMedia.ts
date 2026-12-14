@@ -420,7 +420,7 @@ export async function syncSharedCollectionPublicMedia(
     if (missing.length === 0) return;
 
     let cursor = 0;
-    const workerCount = Math.min(4, missing.length);
+    const workerCount = Math.min(2, missing.length);
 
     const processItem = async (item: SharedCollectionItem) => {
       const effId = getEffectiveDriveId(item);
@@ -557,6 +557,7 @@ export async function syncSharedCollectionPublicMedia(
           } catch {
             // Non-fatal: item remains accessible if server still holds credentials
           }
+          await new Promise<void>((resolve) => setTimeout(resolve, 30));
         }
       })
     );

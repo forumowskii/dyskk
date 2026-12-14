@@ -52,6 +52,7 @@ import {
   type SplitUploadAssignment,
   type UploadTargetDecision,
 } from './components/UploadTargetModal';
+import type { User } from 'firebase/auth';
 import {
   authorizedFetch,
   connectDriveAccountOAuth,
@@ -62,6 +63,7 @@ import {
   getCurrentIdToken,
   getDefaultDriveOAuthToken,
   getDriveOAuthTokenForAccount,
+  getDriveTokensSignature,
   getExplicitDriveOAuthForAccount,
   getSavedRtdbUrl,
   getStrictDriveOAuthForAccount,
@@ -78,6 +80,7 @@ import {
   removeSharedCollectionFromRtdb,
   removeSplitFolderGroupFromRtdb,
   removeStarredFromRtdb,
+  restoreDriveOAuthTokensForUid,
   saveAccountsToRtdb,
   saveCachedAuthUser,
   saveShareToRtdb,
@@ -473,6 +476,46 @@ function AuthenticatedApp() {
     };
   }, []);
 
+  const syncBackendAuthSession = useCallback((user: User) => {
+    if (isBrowserOnlyDriveMode()) return;
+    void (async () => {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer =
+        controller && typeof window !== 'undefined'
+          ? window.setTimeout(() => controller.abort(), 4000)
+          : null;
+      try {
+        const idToken = await user.getIdToken();
+        await authorizedFetch('/api/auth/session', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ idToken }),
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+      } catch {
+        // Bearer token fallback covers API fetch calls
+      } finally {
+        if (timer !== null && typeof window !== 'undefined') {
+          window.clearTimeout(timer);
+        }
+      }
+    })();
+  }, []);
+
+  const handleDirectAuthSuccess = useCallback(
+    (user: User) => {
+      restoreDriveOAuthTokensForUid(user.uid);
+      const summary = saveCachedAuthUser(user);
+      setAuthUser(summary);
+      setAuthLoading(false);
+      setSessionReady(true);
+      syncBackendAuthSession(user);
+    },
+    [syncBackendAuthSession]
+  );
+
   // Restore & track Firebase Authentication session
   useEffect(() => {
     let active = true;
@@ -502,34 +545,15 @@ function AuthenticatedApp() {
       const summary = saveCachedAuthUser(user);
       setAuthUser(summary);
       setAuthLoading(false);
-
-      void (async () => {
-        try {
-          if (!isBrowserOnlyDriveMode()) {
-            const idToken = await user.getIdToken();
-            await authorizedFetch('/api/auth/session', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({ idToken }),
-            });
-          }
-        } catch {
-          // Bearer token fallback still covers API fetch calls
-        } finally {
-          if (active) {
-            setSessionReady(true);
-          }
-        }
-      })();
+      setSessionReady(true);
+      syncBackendAuthSession(user);
     });
 
     return () => {
       active = false;
       unsub();
     };
-  }, []);
+  }, [syncBackendAuthSession]);
 
   const handleLogout = useCallback(async () => {
     try {
@@ -761,88 +785,105 @@ function AuthenticatedApp() {
     )
     .join('|');
 
-  const refreshAccountsStorage = useCallback(async () => {
+  const storageRefreshInflightRef = useRef<Promise<void> | null>(null);
+  const lastStorageRefreshAtRef = useRef(0);
+
+  const refreshAccountsStorage = useCallback(async (force = false) => {
     const valid = accountsRef.current.filter((a) => a.folderId.trim().length > 0);
     if (valid.length === 0) {
       setAccountStorageMap({});
       return;
     }
 
-    setStorageLoading(true);
-    setAccountStorageMap((prev) => {
-      const next = { ...prev };
-      for (const acc of valid) {
-        const limitBytes = Math.round((acc.quotaLimitGb || 15) * 1024 * 1024 * 1024);
-        const extraBytes = Math.round((acc.extraUsedGb || 0) * 1024 * 1024 * 1024);
-        const bufferBytes = Math.round((acc.bufferGb || 0) * 1024 * 1024 * 1024);
-        next[acc.id] = next[acc.id]
-          ? {
-              ...next[acc.id],
-              bufferBytes,
-              limitBytes,
-              freeBytes: Math.max(
-                0,
-                limitBytes - (next[acc.id].usedBytes ?? extraBytes) - bufferBytes
-              ),
-              loading: true,
-            }
-          : {
-              accountId: acc.id,
-              folderId: acc.folderId,
-              folderBytes: 0,
-              usedBytes: extraBytes,
-              bufferBytes,
-              limitBytes,
-              freeBytes: Math.max(0, limitBytes - extraBytes - bufferBytes),
-              fileCount: 0,
-              folderCount: 0,
-              canUpload: true,
-              loading: true,
-            };
-      }
-      return next;
-    });
+    if (storageRefreshInflightRef.current) {
+      return storageRefreshInflightRef.current;
+    }
+    if (!force && Date.now() - lastStorageRefreshAtRef.current < 1500) {
+      return;
+    }
 
-    try {
-      const res = await authorizedFetch('/api/drive/accounts-storage', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          accounts: valid.map((a) => ({
-            id: a.id,
-            folderId: extractFolderIdFromInput(a.folderId),
-            additionalFolderIds: (a.additionalFolders || [])
-              .map((lf) => extractFolderIdFromInput(lf.folderId))
-              .filter(Boolean),
-            quotaLimitGb: a.quotaLimitGb || 15,
-            extraUsedGb: a.extraUsedGb || 0,
-            bufferGb: a.bufferGb || 0,
-            oauthToken: resolveAccountInfo(a.id).explicitToken || undefined,
-          })),
-        }),
-      });
-      const data = await readJsonSafe<{ storage?: AccountStorageInfo[] }>(
-        res,
-        'Nie udało się odczytać zajętości miejsca.'
-      );
-      if (res.ok && Array.isArray(data.storage)) {
-        const nextMap: Record<string, AccountStorageInfo> = {};
-        for (const item of data.storage) {
-          nextMap[item.accountId] = { ...item, loading: false };
-        }
-        setAccountStorageMap(nextMap);
-      }
-    } catch {
+    const run = (async () => {
+      lastStorageRefreshAtRef.current = Date.now();
+      setStorageLoading(true);
       setAccountStorageMap((prev) => {
-        const next: Record<string, AccountStorageInfo> = {};
-        for (const [k, v] of Object.entries(prev)) {
-          next[k] = { ...v, loading: false };
+        const next = { ...prev };
+        for (const acc of valid) {
+          const limitBytes = Math.round((acc.quotaLimitGb || 15) * 1024 * 1024 * 1024);
+          const extraBytes = Math.round((acc.extraUsedGb || 0) * 1024 * 1024 * 1024);
+          const bufferBytes = Math.round((acc.bufferGb || 0) * 1024 * 1024 * 1024);
+          next[acc.id] = next[acc.id]
+            ? {
+                ...next[acc.id],
+                bufferBytes,
+                limitBytes,
+                freeBytes: Math.max(
+                  0,
+                  limitBytes - (next[acc.id].usedBytes ?? extraBytes) - bufferBytes
+                ),
+                loading: true,
+              }
+            : {
+                accountId: acc.id,
+                folderId: acc.folderId,
+                folderBytes: 0,
+                usedBytes: extraBytes,
+                bufferBytes,
+                limitBytes,
+                freeBytes: Math.max(0, limitBytes - extraBytes - bufferBytes),
+                fileCount: 0,
+                folderCount: 0,
+                canUpload: true,
+                loading: true,
+              };
         }
         return next;
       });
-    } finally {
-      setStorageLoading(false);
-    }
+
+      try {
+        const res = await authorizedFetch('/api/drive/accounts-storage', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            accounts: valid.map((a) => ({
+              id: a.id,
+              folderId: extractFolderIdFromInput(a.folderId),
+              additionalFolderIds: (a.additionalFolders || [])
+                .map((lf) => extractFolderIdFromInput(lf.folderId))
+                .filter(Boolean),
+              quotaLimitGb: a.quotaLimitGb || 15,
+              extraUsedGb: a.extraUsedGb || 0,
+              bufferGb: a.bufferGb || 0,
+              oauthToken: resolveAccountInfo(a.id).explicitToken || undefined,
+            })),
+          }),
+        });
+        const data = await readJsonSafe<{ storage?: AccountStorageInfo[] }>(
+          res,
+          'Nie udało się odczytać zajętości miejsca.'
+        );
+        if (res.ok && Array.isArray(data.storage)) {
+          const nextMap: Record<string, AccountStorageInfo> = {};
+          for (const item of data.storage) {
+            nextMap[item.accountId] = { ...item, loading: false };
+          }
+          setAccountStorageMap(nextMap);
+        }
+      } catch {
+        setAccountStorageMap((prev) => {
+          const next: Record<string, AccountStorageInfo> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            next[k] = { ...v, loading: false };
+          }
+          return next;
+        });
+      } finally {
+        setStorageLoading(false);
+        storageRefreshInflightRef.current = null;
+      }
+    })();
+
+    storageRefreshInflightRef.current = run;
+    return run;
   }, []);
 
   useEffect(() => {
@@ -1266,15 +1307,33 @@ function AuthenticatedApp() {
     return () => clearTimeout(timer);
   }, [status?.configured, accountsStorageKey, unifiedCrumbKey, unifiedSearchQuery, fetchUnifiedFiles]);
 
-  // Refresh file list, status & storage whenever a Drive OAuth token is connected/changed
+  const lastDriveTokenSigRef = useRef<string>(getDriveTokensSignature());
+
+  // Refresh file list, status & storage whenever Drive OAuth tokens genuinely change (debounced)
   useEffect(() => {
     if (!authUserUid || !sessionReady || !isAccessApproved) return;
-    return subscribeDriveOAuthTokens(() => {
-      setDriveTokensVersion((v) => v + 1);
-      void fetchStatus();
-      void fetchUnifiedFiles();
-      void refreshAccountsStorage();
+    let debounceTimer: number | null = null;
+    const unsub = subscribeDriveOAuthTokens(() => {
+      const nextSig = getDriveTokensSignature();
+      if (nextSig === lastDriveTokenSigRef.current) return;
+      lastDriveTokenSigRef.current = nextSig;
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        setDriveTokensVersion((v) => v + 1);
+        void fetchStatus();
+        void fetchUnifiedFiles();
+        void refreshAccountsStorage();
+      }, 150);
     });
+    return () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      unsub();
+    };
   }, [authUserUid, sessionReady, isAccessApproved, fetchStatus, fetchUnifiedFiles, refreshAccountsStorage]);
 
   // Proactively detect expired Google Drive OAuth tokens when tab regains focus or periodically
@@ -1298,36 +1357,66 @@ function AuthenticatedApp() {
     };
   }, [authUserUid, sessionReady, isAccessApproved]);
 
-  // Keep backend & dysk-public Firebase synced with user's collections and cached media once hydrated
+  const collectionsMetaSyncSig = sharedCollections
+    .map((c) => `${c.id}:${c.updatedAt || 0}:${c.items.length}`)
+    .join('|');
+  const syncedPublicCollectionSignaturesRef = useRef<Map<string, string>>(new Map());
+
+  // Keep backend & dysk-public Firebase synced in deferred sequential background batches
   useEffect(() => {
     if (!authUserUid || !sessionReady || !isAccessApproved || !sharedCollectionsHydrated) return;
     if (sharedCollections.length === 0) return;
-    const tokenMap: Record<string, string> = {};
-    for (const acc of accounts) {
-      const tok =
-        getExplicitDriveOAuthForAccount(acc.id, acc.email)?.accessToken ||
-        getDriveOAuthTokenForAccount(acc.id, acc.email)?.accessToken;
-      if (tok) {
-        tokenMap[acc.id] = tok;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      const snapshotCollections = sharedCollectionsRef.current;
+      const snapshotAccounts = accountsRef.current;
+      const tokenMap: Record<string, string> = {};
+      for (const acc of snapshotAccounts) {
+        const tok =
+          getExplicitDriveOAuthForAccount(acc.id, acc.email)?.accessToken ||
+          getDriveOAuthTokenForAccount(acc.id, acc.email)?.accessToken;
+        if (tok) {
+          tokenMap[acc.id] = tok;
+        }
       }
-    }
-    void syncSharedCollectionsToServer(sharedCollections, tokenMap);
-    for (const col of sharedCollections) {
-      void publishSharedCollectionToPublicRtdb(col).catch(() => {});
-      void syncSharedCollectionPublicMedia(col, {
-        resolveToken: (accId, accEmail) => {
-          if (accId && tokenMap[accId]) return tokenMap[accId];
-          return getDriveOAuthTokenForAccount(accId, accEmail)?.accessToken ?? null;
-        },
-      });
-    }
+      void syncSharedCollectionsToServer(snapshotCollections, tokenMap);
+
+      void (async () => {
+        for (const col of snapshotCollections) {
+          if (cancelled) return;
+          const colSig = `${col.updatedAt || 0}:${driveTokensVersion}`;
+          if (syncedPublicCollectionSignaturesRef.current.get(col.id) === colSig) {
+            continue;
+          }
+          await publishSharedCollectionToPublicRtdb(col).catch(() => {});
+          if (cancelled) return;
+          await syncSharedCollectionPublicMedia(col, {
+            resolveToken: (accId, accEmail) => {
+              if (accId && tokenMap[accId]) return tokenMap[accId];
+              return getDriveOAuthTokenForAccount(accId, accEmail)?.accessToken ?? null;
+            },
+          }).catch(() => {});
+          if (!cancelled) {
+            syncedPublicCollectionSignaturesRef.current.set(col.id, colSig);
+          }
+        }
+      })();
+    }, 1800);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     authUserUid,
     sessionReady,
     isAccessApproved,
     sharedCollectionsHydrated,
-    sharedCollections,
-    accounts,
+    collectionsMetaSyncSig,
+    accountsStorageKey,
     driveTokensVersion,
   ]);
 
@@ -5709,6 +5798,7 @@ function AuthenticatedApp() {
       <LoginScreen
         authLoading={authLoading || (Boolean(authUser) && !sessionReady)}
         cachedUser={cachedUserHint}
+        onAuthSuccess={handleDirectAuthSuccess}
       />
     );
   }
