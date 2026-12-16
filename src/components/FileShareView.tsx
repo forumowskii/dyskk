@@ -94,6 +94,7 @@ export function FileShareView({
     connectionState,
     peers,
     nickname,
+    deviceCode,
     roomCode,
     autoAccept,
     pendingOffers,
@@ -101,8 +102,8 @@ export function FileShareView({
     messages,
     updateNickname,
     randomizeNickname,
+    regenerateDeviceCode,
     updateRoomCode,
-    createQrRoom,
     setAutoAccept,
     sendFilesToPeer,
     acceptOffer,
@@ -115,12 +116,12 @@ export function FileShareView({
   const [editingNick, setEditingNick] = useState(false);
   const [nickDraft, setNickDraft] = useState(nickname);
   const [roomInput, setRoomInput] = useState(roomCode);
-  const [showRoomJoinInput, setShowRoomJoinInput] = useState(false);
 
   const [qrModalOpen, setQrModalOpen] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedOwnCode, setCopiedOwnCode] = useState(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
 
   const [dragTargetPeerId, setDragTargetPeerId] = useState<string | null>(null);
@@ -141,9 +142,10 @@ export function FileShareView({
     setRoomInput(roomCode);
   }, [roomCode]);
 
+  const qrTargetCode = roomCode || deviceCode;
   const shareUrl =
     typeof window !== 'undefined'
-      ? `${window.location.origin}/fileshare${roomCode ? `?room=${encodeURIComponent(roomCode)}` : ''}`
+      ? `${window.location.origin}/fileshare${qrTargetCode ? `?room=${encodeURIComponent(qrTargetCode)}` : ''}`
       : '';
 
   useEffect(() => {
@@ -179,21 +181,25 @@ export function FileShareView({
   };
 
   const handleOpenQrConnect = () => {
-    const code = roomCode || createQrRoom();
-    setRoomInput(code);
     setQrModalOpen(true);
   };
 
   const handleJoinRoomSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const normalized = normalizeRoomCode(roomInput);
-    updateRoomCode(normalized);
-    setShowRoomJoinInput(false);
-    if (normalized) {
-      onToast?.(`Dołączono do pokoju „${normalized}”.`);
-    } else {
-      onToast?.('Przełączono na automatyczną sieć lokalną.');
+    if (!normalized) {
+      updateRoomCode('');
+      onToast?.('Rozłączono kod — działa automatyczne wykrywanie oraz Twój własny kod.');
+      return;
     }
+    if (normalized === deviceCode) {
+      onToast?.(
+        `To jest kod tego urządzenia (${deviceCode}). Wpisz kod drugiego urządzenia albo podaj ${deviceCode} na drugim urządzeniu.`
+      );
+      return;
+    }
+    updateRoomCode(normalized);
+    onToast?.(`Szukanie urządzenia po kodzie „${normalized}”...`);
   };
 
   const handleSendQueuedDriveItemsToPeer = async (peer: FileSharePeerInfo) => {
@@ -452,7 +458,7 @@ export function FileShareView({
               </div>
             </div>
 
-            {/* Room / QR / Auto-Accept Controls */}
+            {/* QR / Auto-Accept Controls */}
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -460,36 +466,8 @@ export function FileShareView({
                 className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0B57D0] px-3.5 text-[13px] font-medium text-white transition-colors hover:bg-[#0842A0]"
               >
                 <QrCode className="h-4 w-4" />
-                Kod QR / Połącz telefon
+                Kod QR / Link
               </button>
-
-              <button
-                type="button"
-                onClick={() => setShowRoomJoinInput((v) => !v)}
-                className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 text-[13px] font-medium transition-colors ${
-                  roomCode
-                    ? 'border-[#C2E7FF] bg-[#EDF2FA] text-[#0B57D0]'
-                    : 'border-[#E1E3E1] bg-white text-[#444746] hover:bg-[#EDF2FA]'
-                }`}
-              >
-                <Wifi className="h-4 w-4" />
-                {roomCode ? `Pokój: ${roomCode}` : 'Wpisz kod pokoju'}
-              </button>
-
-              {roomCode && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    updateRoomCode('');
-                    onToast?.('Wrócono do automatycznego wykrywania w sieci.');
-                  }}
-                  title="Wróć do sieci lokalnej"
-                  className="inline-flex h-9 items-center gap-1 whitespace-nowrap rounded-lg border border-[#E1E3E1] bg-white px-2.5 text-[12px] font-medium text-[#444746] hover:bg-[#EDF2FA]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                  Auto
-                </button>
-              )}
 
               <label className="inline-flex h-9 cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg border border-[#E1E3E1] bg-white px-3 text-[12px] font-medium text-[#444746] select-none hover:bg-[#EDF2FA]">
                 <input
@@ -503,37 +481,87 @@ export function FileShareView({
             </div>
           </div>
 
-          {showRoomJoinInput && (
-            <form
-              onSubmit={handleJoinRoomSubmit}
-              className="mt-3 flex flex-wrap items-center gap-2 border-t border-[#E1E3E1] pt-3"
-            >
-              <span className="text-[12px] text-[#5F6368]">
-                Kod pokoju (zostaw puste dla sieci lokalnej):
+          {/* Always-visible Device Code & Pair by Code Bar */}
+          <div className="mt-4 flex flex-col gap-3 border-t border-[#E1E3E1] pt-3.5 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[12px] font-medium text-[#5F6368]">
+                Kod tego urządzenia:
               </span>
-              <input
-                type="text"
-                value={roomInput}
-                onChange={(e) => setRoomInput(e.target.value.toUpperCase())}
-                placeholder="np. FISH42"
-                maxLength={20}
-                className="h-9 w-40 rounded-lg border border-[#E1E3E1] bg-white px-3 font-mono text-[13px] uppercase text-[#1F1F1F] focus:border-[#0B57D0] focus:outline-none"
-              />
+              <span className="inline-flex h-9 items-center rounded-lg border border-[#C2E7FF] bg-white px-3 font-mono text-[15px] font-bold tracking-wider text-[#0B57D0] tabular-nums">
+                {deviceCode}
+              </span>
               <button
-                type="submit"
-                className="inline-flex h-9 items-center whitespace-nowrap rounded-lg bg-[#0B57D0] px-3.5 text-[13px] font-medium text-white hover:bg-[#0842A0]"
+                type="button"
+                onClick={() => {
+                  void handleCopyText(deviceCode, `Skopiowano kod „${deviceCode}”.`);
+                  setCopiedOwnCode(true);
+                  window.setTimeout(() => setCopiedOwnCode(false), 1800);
+                }}
+                className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#E1E3E1] bg-white px-3 text-[12px] font-medium text-[#444746] hover:bg-[#EDF2FA]"
               >
-                Połącz
+                {copiedOwnCode ? (
+                  <Check className="h-3.5 w-3.5 text-[#137333]" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copiedOwnCode ? 'Skopiowano' : 'Kopiuj'}
               </button>
               <button
                 type="button"
-                onClick={() => setShowRoomJoinInput(false)}
-                className="inline-flex h-9 items-center whitespace-nowrap rounded-lg border border-[#E1E3E1] bg-white px-3 text-[13px] font-medium text-[#444746] hover:bg-[#EDF2FA]"
+                onClick={() => {
+                  const next = regenerateDeviceCode();
+                  onToast?.(`Nowy kod tego urządzenia: „${next}”.`);
+                }}
+                title="Wylosuj nowy kod urządzenia"
+                className="inline-flex h-9 items-center gap-1 whitespace-nowrap rounded-lg border border-[#E1E3E1] bg-white px-2.5 text-[12px] font-medium text-[#444746] hover:bg-[#EDF2FA]"
               >
-                Zamknij
+                <Dices className="h-3.5 w-3.5 text-[#0B57D0]" />
+                Nowy kod
               </button>
+            </div>
+
+            <form
+              onSubmit={handleJoinRoomSubmit}
+              className="flex flex-wrap items-center gap-2"
+            >
+              <label
+                htmlFor="fileshare-partner-code"
+                className="text-[12px] font-medium text-[#5F6368]"
+              >
+                Połącz po kodzie:
+              </label>
+              <input
+                id="fileshare-partner-code"
+                type="text"
+                value={roomInput}
+                onChange={(e) => setRoomInput(e.target.value.toUpperCase())}
+                placeholder="Kod drugiego urządzenia"
+                maxLength={20}
+                className="h-9 w-48 rounded-lg border border-[#E1E3E1] bg-white px-3 font-mono text-[13px] uppercase text-[#1F1F1F] placeholder:font-sans placeholder:normal-case placeholder:text-[#80868B] focus:border-[#0B57D0] focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#0B57D0] px-3.5 text-[13px] font-medium text-white hover:bg-[#0842A0]"
+              >
+                <Wifi className="h-3.5 w-3.5" />
+                Połącz
+              </button>
+              {roomCode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateRoomCode('');
+                    setRoomInput('');
+                    onToast?.('Rozłączono kod pokoju.');
+                  }}
+                  className="inline-flex h-9 items-center gap-1 whitespace-nowrap rounded-lg border border-[#C2E7FF] bg-[#EDF2FA] px-3 text-[12px] font-medium text-[#0B57D0] hover:bg-[#D3E3FD]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Rozłącz ({roomCode})
+                </button>
+              )}
             </form>
-          )}
+          </div>
         </div>
 
         {/* Queued Drive Items Banner */}
@@ -639,23 +667,42 @@ export function FileShareView({
             </div>
             <span className="text-[12px] text-[#5F6368]">
               {roomCode
-                ? `Widoczne urządzenia w pokoju ${roomCode}`
-                : 'Automatycznie: ta sama sieć lub Twoje konto'}
+                ? `Połączono z kodem ${roomCode} · działa w każdej sieci`
+                : 'Działa po kodzie (dowolna sieć), Wi-Fi lub Twoim koncie'}
             </span>
           </div>
 
           {peers.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[#C4C7C5] bg-[#F8FAFD] px-6 py-12 text-center">
-              <div className="flex h-16 w-16 items-center justify-center rounded-full border border-[#C2E7FF] bg-[#EDF2FA] text-[#0B57D0]">
-                <Radio className="h-7 w-7" />
+            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[#C4C7C5] bg-[#F8FAFD] px-6 py-10 text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-full border border-[#C2E7FF] bg-[#EDF2FA] text-[#0B57D0]">
+                <Radio className="h-6 w-6" />
               </div>
               <h4 className="mt-4 text-[16px] font-semibold text-[#1F1F1F]">
-                Oczekiwanie na drugie urządzenie
+                {roomCode
+                  ? `Szukanie urządzenia z kodem ${roomCode}...`
+                  : 'Oczekiwanie na drugie urządzenie'}
               </h4>
-              <p className="mt-1.5 max-w-md text-[13px] leading-relaxed text-[#5F6368]">
-                Otwórz DualDrive FileShare na drugim telefonie lub komputerze w tej samej sieci Wi-Fi,
-                zaloguj się na to samo konto albo zeskanuj kod QR, aby połączyć dowolne dwa urządzenia.
+              <p className="mt-1.5 max-w-lg text-[13px] leading-relaxed text-[#5F6368]">
+                {roomCode
+                  ? `Upewnij się, że na drugim urządzeniu otwarty jest FileShare i jego kod to ${roomCode} (lub oba urządzenia wpisały ten sam kod). Działa z dowolnej sieci, nie tylko Wi-Fi.`
+                  : `Wpisz kod drugiego urządzenia powyżej albo na drugim urządzeniu wpisz kod ${deviceCode} — połączenie działa przez internet z dowolnej sieci, także poza Wi-Fi.`}
               </p>
+
+              <div className="mt-4 inline-flex items-center gap-2 rounded-xl border border-[#C2E7FF] bg-white px-4 py-2">
+                <span className="text-[12px] text-[#5F6368]">Twój kod:</span>
+                <span className="font-mono text-[16px] font-bold tracking-wider text-[#0B57D0] tabular-nums">
+                  {deviceCode}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleCopyText(deviceCode, `Skopiowano kod „${deviceCode}”.`)}
+                  className="ml-1 inline-flex h-7 items-center gap-1 rounded-md border border-[#E1E3E1] px-2 text-[12px] font-medium text-[#444746] hover:bg-[#EDF2FA]"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Kopiuj
+                </button>
+              </div>
+
               <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
                 <button
                   type="button"
@@ -727,7 +774,11 @@ export function FileShareView({
                         </p>
                         <p className="mt-0.5 truncate text-[12px] text-[#5F6368]">
                           {peer.osLabel} · {peer.browserLabel}
-                          {peer.sameAccount ? ' · Twoje konto' : ''}
+                          {peer.matchVia === 'code'
+                            ? ' · Po kodzie'
+                            : peer.sameAccount
+                            ? ' · Twoje konto'
+                            : ' · Wi-Fi'}
                         </p>
                       </div>
                     </div>
@@ -1055,7 +1106,7 @@ export function FileShareView({
               {qrDataUrl ? (
                 <img
                   src={qrDataUrl}
-                  alt={`Kod QR pokoju ${roomCode}`}
+                  alt={`Kod QR połączenia ${qrTargetCode}`}
                   referrerPolicy="no-referrer"
                   className="h-56 w-56 rounded-xl border border-[#E1E3E1] bg-white p-2"
                 />
@@ -1066,14 +1117,14 @@ export function FileShareView({
               )}
 
               <div className="mt-4 flex items-center gap-2">
-                <span className="text-[12px] text-[#5F6368]">Kod pokoju:</span>
+                <span className="text-[12px] text-[#5F6368]">Kod urządzenia:</span>
                 <span className="font-mono text-[18px] font-bold tracking-wider text-[#1F1F1F]">
-                  {roomCode}
+                  {qrTargetCode}
                 </span>
                 <button
                   type="button"
                   onClick={() => {
-                    void handleCopyText(roomCode, 'Skopiowano kod pokoju.');
+                    void handleCopyText(qrTargetCode, 'Skopiowano kod.');
                     setCopiedCode(true);
                     window.setTimeout(() => setCopiedCode(false), 1800);
                   }}

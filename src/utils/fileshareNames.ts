@@ -126,14 +126,31 @@ export function sanitizeNickname(raw: string): string {
 export function normalizeRoomCode(raw: string): string {
   return raw
     .toUpperCase()
-    .replace(/[^A-Z0-9_-]/g, '')
+    .replace(/[^A-Z0-9]/g, '')
     .slice(0, 20);
 }
 
 export function generateRandomRoomCode(): string {
-  const words = ['FISH', 'BISON', 'FOX', 'OWL', 'LYNX', 'HAWK', 'ORCA', 'SEAL'];
+  const words = [
+    'FISH',
+    'BISON',
+    'FOX',
+    'OWL',
+    'LYNX',
+    'HAWK',
+    'ORCA',
+    'SEAL',
+    'WOLF',
+    'BEAR',
+    'DEER',
+    'PUMA',
+    'SWAN',
+    'FROG',
+    'DUCK',
+    'CRAB',
+  ];
   const word = words[Math.floor(Math.random() * words.length)];
-  const num = Math.floor(10 + Math.random() * 89);
+  const num = Math.floor(100 + Math.random() * 900);
   return `${word}${num}`;
 }
 

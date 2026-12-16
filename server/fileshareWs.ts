@@ -17,8 +17,10 @@ interface PeerPublicInfo {
   deviceType: FileShareDeviceType;
   osLabel: string;
   browserLabel: string;
+  deviceCode: string;
   roomCode: string;
   sameAccount?: boolean;
+  matchVia?: 'code' | 'wifi' | 'account';
 }
 
 interface ServerFileSharePeer {
@@ -30,6 +32,7 @@ interface ServerFileSharePeer {
   deviceType: FileShareDeviceType;
   osLabel: string;
   browserLabel: string;
+  deviceCode: string;
   roomCode: string;
   isAlive: boolean;
   connectedAt: number;
@@ -126,8 +129,14 @@ function normalizeRoomCode(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   return raw
     .toUpperCase()
-    .replace(/[^A-Z0-9_-]/g, '')
+    .replace(/[^A-Z0-9]/g, '')
     .slice(0, 20);
+}
+
+function sanitizeClientId(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  return /^[a-zA-Z0-9_-]{8,64}$/.test(trimmed) ? trimmed : '';
 }
 
 function extractClientIpKey(req: IncomingMessage): string {
@@ -195,29 +204,45 @@ function generateUniqueNickname(existingNames: Set<string>): string {
   return `${adj} ${animal} ${Math.floor(10 + Math.random() * 89)}`;
 }
 
-function canPeersSeeEachOther(a: ServerFileSharePeer, b: ServerFileSharePeer): boolean {
-  if (a.id === b.id) return false;
-  if (a.roomCode || b.roomCode) {
-    return Boolean(a.roomCode && a.roomCode === b.roomCode);
+function matchPeersReason(
+  a: ServerFileSharePeer,
+  b: ServerFileSharePeer
+): 'code' | 'wifi' | 'account' | null {
+  if (a.id === b.id) return null;
+  if (a.deviceCode && b.roomCode && a.deviceCode === b.roomCode) {
+    return 'code';
+  }
+  if (b.deviceCode && a.roomCode && b.deviceCode === a.roomCode) {
+    return 'code';
+  }
+  if (a.roomCode && b.roomCode && a.roomCode === b.roomCode) {
+    return 'code';
   }
   if (a.ipKey !== 'unknown' && a.ipKey === b.ipKey) {
-    return true;
+    return 'wifi';
   }
   if (a.uid && b.uid && a.uid === b.uid) {
-    return true;
+    return 'account';
   }
-  return false;
+  return null;
+}
+
+function canPeersSeeEachOther(a: ServerFileSharePeer, b: ServerFileSharePeer): boolean {
+  return matchPeersReason(a, b) !== null;
 }
 
 function toPublicPeer(target: ServerFileSharePeer, viewer?: ServerFileSharePeer): PeerPublicInfo {
+  const matchVia = viewer ? matchPeersReason(viewer, target) ?? undefined : undefined;
   return {
     id: target.id,
     nickname: target.nickname,
     deviceType: target.deviceType,
     osLabel: target.osLabel,
     browserLabel: target.browserLabel,
+    deviceCode: target.deviceCode,
     roomCode: target.roomCode,
     ...(viewer?.uid && target.uid && viewer.uid === target.uid ? { sameAccount: true } : {}),
+    ...(matchVia ? { matchVia } : {}),
   };
 }
 
@@ -297,12 +322,17 @@ export function attachFileShareWsServer(
   });
 
   wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
-    const peerId = crypto.randomUUID();
     const ipKey = extractClientIpKey(req);
     const detected = detectDeviceFromUa(req.headers['user-agent']);
 
     const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const requestedClientId = sanitizeClientId(reqUrl.searchParams.get('clientId'));
+    const peerId =
+      requestedClientId && !peers.has(requestedClientId)
+        ? requestedClientId
+        : crypto.randomUUID();
     const initialRoom = normalizeRoomCode(reqUrl.searchParams.get('room') || '');
+    const initialDeviceCode = normalizeRoomCode(reqUrl.searchParams.get('deviceCode') || '');
     const initialNick = sanitizeNickname(reqUrl.searchParams.get('nickname') || '');
 
     const tempPeer: ServerFileSharePeer = {
@@ -314,6 +344,7 @@ export function attachFileShareWsServer(
       deviceType: detected.deviceType,
       osLabel: detected.osLabel,
       browserLabel: detected.browserLabel,
+      deviceCode: initialDeviceCode,
       roomCode: initialRoom,
       isAlive: true,
       connectedAt: Date.now(),
@@ -403,6 +434,10 @@ export function attachFileShareWsServer(
         const nick = sanitizeNickname(msg.nickname);
         if (nick) tempPeer.nickname = nick;
 
+        if (typeof msg.deviceCode === 'string') {
+          tempPeer.deviceCode = normalizeRoomCode(msg.deviceCode);
+        }
+
         if (typeof msg.roomCode === 'string') {
           tempPeer.roomCode = normalizeRoomCode(msg.roomCode);
         }
@@ -441,6 +476,31 @@ export function attachFileShareWsServer(
             })
             .finally(applySync);
         } else {
+          applySync();
+        }
+        return;
+      }
+
+      if (type === 'auth:sync') {
+        const affected = findInterestedPeersSnapshot(tempPeer);
+        const idToken = typeof msg.idToken === 'string' ? msg.idToken.trim() : '';
+        const applySync = () => {
+          for (const other of findInterestedPeersSnapshot(tempPeer)) {
+            affected.add(other);
+          }
+          broadcastSyncTo(affected);
+        };
+        if (idToken) {
+          void options
+            .verifyIdToken(idToken)
+            .then((user) => {
+              tempPeer.uid = user.uid;
+            })
+            .catch(() => {
+              tempPeer.uid = null;
+            })
+            .finally(applySync);
+        } else {
           tempPeer.uid = null;
           applySync();
         }
@@ -465,6 +525,9 @@ export function attachFileShareWsServer(
 
       if (type === 'peer:set-room') {
         const affected = findInterestedPeersSnapshot(tempPeer);
+        if (typeof msg.deviceCode === 'string') {
+          tempPeer.deviceCode = normalizeRoomCode(msg.deviceCode);
+        }
         tempPeer.roomCode = normalizeRoomCode(msg.roomCode);
         for (const other of findInterestedPeersSnapshot(tempPeer)) {
           affected.add(other);

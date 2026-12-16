@@ -6,8 +6,12 @@ export interface FileSharePeerInfo {
   deviceType: FileShareDeviceType;
   osLabel: string;
   browserLabel: string;
+  deviceCode?: string;
   roomCode: string;
   sameAccount?: boolean;
+  matchVia?: 'code' | 'wifi' | 'account';
+  transport?: 'ws' | 'cloud';
+  cloudRoomKey?: string;
 }
 
 export interface FileShareFileMeta {
