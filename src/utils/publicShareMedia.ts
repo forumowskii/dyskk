@@ -1,5 +1,14 @@
 import { zipSync } from 'fflate';
 import {
+  completeDownloadTask,
+  failDownloadTask,
+  formatDownloadByteProgress,
+  readResponseBlobWithStreamProgress,
+  startDownloadTask,
+  updateDownloadTask,
+} from './downloadTracker';
+import { saveBlobOnDevice } from './mobileDownload';
+import {
   authorizedFetch,
   fetchPublicSharedMediaChunksFromRtdb,
   fetchPublicSharedMediaItemFromRtdb,
@@ -679,13 +688,31 @@ function ensureUniqueZipPath(pathStr: string, used: Set<string>): string {
   }
 }
 
+function countLeafFilesRecursive(items: SharedCollectionItem[]): number {
+  let total = 0;
+  for (const item of items) {
+    if (isFolder(item.mimeType, item.shortcutDetails)) {
+      if (Array.isArray(item.children)) {
+        total += countLeafFilesRecursive(item.children);
+      }
+    } else {
+      total += 1;
+    }
+  }
+  return total;
+}
+
 export async function buildPublicSharedZipBlob(
   rawCode: string,
-  rootItems: SharedCollectionItem[]
+  rootItems: SharedCollectionItem[],
+  onProgress?: (info: { loaded: number; total: number; pct: number; message?: string }) => void
 ): Promise<Blob> {
   const norm = normalizeShareCode(rawCode);
   const archiveFiles: Record<string, Uint8Array> = {};
   const usedPaths = new Set<string>();
+  const totalCount = Math.max(1, countLeafFilesRecursive(rootItems));
+  let processedCount = 0;
+  let totalBytesCollected = 0;
 
   const collect = async (items: SharedCollectionItem[], prefix: string) => {
     for (const item of items) {
@@ -698,6 +725,14 @@ export async function buildPublicSharedZipBlob(
         }
         continue;
       }
+
+      processedCount += 1;
+      onProgress?.({
+        loaded: totalBytesCollected,
+        total: 0,
+        pct: Math.min(92, Math.round((processedCount / totalCount) * 85)),
+        message: `Pakowanie ${processedCount}/${totalCount}: ${item.name || 'plik'}`,
+      });
 
       let bytes: Uint8Array | null = null;
       const rtdbBlob = await loadPublicMediaBlob(norm, item.id, {
@@ -720,6 +755,7 @@ export async function buildPublicSharedZipBlob(
       }
 
       if (bytes && bytes.length > 0) {
+        totalBytesCollected += bytes.length;
         const uniquePath = ensureUniqueZipPath(nextPath, usedPaths);
         archiveFiles[uniquePath] = bytes;
       }
@@ -731,7 +767,19 @@ export async function buildPublicSharedZipBlob(
     throw new Error('Brak dostępnych plików do spakowania w archiwum ZIP.');
   }
 
+  onProgress?.({
+    loaded: totalBytesCollected,
+    total: totalBytesCollected,
+    pct: 95,
+    message: 'Tworzenie archiwum ZIP...',
+  });
   const zipped = zipSync(archiveFiles, { level: 0 });
+  onProgress?.({
+    loaded: zipped.byteLength,
+    total: zipped.byteLength,
+    pct: 100,
+    message: 'Gotowe',
+  });
   return new Blob([zipped.buffer as ArrayBuffer], { type: 'application/zip' });
 }
 
@@ -742,7 +790,8 @@ export async function fetchPublicSharedFileBlob(
     mimeType?: string;
     shortcutDetails?: { targetId?: string; targetMimeType?: string };
     storageOrigin?: string;
-  }
+  },
+  onProgress?: (info: { loaded: number; total: number; pct: number }) => void
 ): Promise<Blob | null> {
   const norm = normalizeShareCode(rawCode);
   const effMime =
@@ -755,7 +804,10 @@ export async function fetchPublicSharedFileBlob(
     preferThumb: false,
     mimeType: effMime,
   }).catch(() => null);
-  if (rtdbBlob) return rtdbBlob;
+  if (rtdbBlob) {
+    onProgress?.({ loaded: rtdbBlob.size, total: rtdbBlob.size, pct: 100 });
+    return rtdbBlob;
+  }
 
   if (!isBrowserOnlyDriveMode()) {
     try {
@@ -770,7 +822,7 @@ export async function fetchPublicSharedFileBlob(
       );
       const cType = (res.headers.get('content-type') || '').toLowerCase();
       if (res.ok && !cType.includes('text/html')) {
-        return await res.blob();
+        return await readResponseBlobWithStreamProgress(res, onProgress);
       }
     } catch {
       // Ignore network/CORS errors without navigating
@@ -780,10 +832,53 @@ export async function fetchPublicSharedFileBlob(
   return null;
 }
 
+export async function downloadPublicSharedFile(
+  rawCode: string,
+  item: {
+    id: string;
+    name: string;
+    mimeType?: string;
+    shortcutDetails?: { targetId?: string; targetMimeType?: string };
+    storageOrigin?: string;
+  }
+): Promise<boolean> {
+  const taskId = startDownloadTask({
+    fileName: item.name || 'plik',
+    targetLabel: 'Pobieranie pliku',
+    message: 'Przygotowywanie pobierania...',
+    progress: -1,
+  });
+
+  try {
+    const blob = await fetchPublicSharedFileBlob(rawCode, item, ({ loaded, total, pct }) => {
+      updateDownloadTask(taskId, {
+        progress: pct,
+        message: formatDownloadByteProgress(loaded, total, 'Pobieranie'),
+      });
+    });
+    if (!blob) {
+      failDownloadTask(taskId, `Nie udało się pobrać pliku „${item.name}”.`);
+      return false;
+    }
+    saveBlobOnDevice(blob, item.name);
+    completeDownloadTask(taskId, 'Pobrano plik');
+    return true;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : `Nie udało się pobrać pliku „${item.name}”.`;
+    failDownloadTask(taskId, message);
+    return false;
+  }
+}
+
 export async function fetchPublicSharedZipBlob(
   rawCode: string,
   rootItems: SharedCollectionItem[],
-  opts?: { folderId?: string; ids?: string[]; zipName?: string }
+  opts?: {
+    folderId?: string;
+    ids?: string[];
+    zipName?: string;
+    onProgress?: (info: { loaded: number; total: number; pct: number; message?: string }) => void;
+  }
 ): Promise<Blob> {
   const norm = normalizeShareCode(rawCode);
 
@@ -803,12 +898,59 @@ export async function fetchPublicSharedZipBlob(
       );
       const cType = (res.headers.get('content-type') || '').toLowerCase();
       if (res.ok && !cType.includes('text/html')) {
-        return await res.blob();
+        return await readResponseBlobWithStreamProgress(res, (info) => {
+          opts?.onProgress?.({
+            ...info,
+            message: formatDownloadByteProgress(info.loaded, info.total, 'Pakowanie i pobieranie ZIP'),
+          });
+        });
       }
     } catch {
       // Fall back to client-side ZIP assembly from RTDB/public cache
     }
   }
 
-  return buildPublicSharedZipBlob(norm, rootItems);
+  return buildPublicSharedZipBlob(norm, rootItems, opts?.onProgress);
+}
+
+export async function downloadPublicSharedZip(
+  rawCode: string,
+  rootItems: SharedCollectionItem[],
+  opts: {
+    folderId?: string;
+    ids?: string[];
+    zipName: string;
+    itemCount?: number;
+  }
+): Promise<Blob> {
+  const safeZipName = opts.zipName.toLowerCase().endsWith('.zip')
+    ? opts.zipName
+    : `${opts.zipName}.zip`;
+  const taskId = startDownloadTask({
+    fileName: safeZipName,
+    targetLabel: opts.itemCount ? `Pakowanie ZIP (${opts.itemCount} elem.)` : 'Pakowanie ZIP',
+    message: 'Pakowanie plików do archiwum ZIP...',
+    progress: -1,
+  });
+
+  try {
+    const blob = await fetchPublicSharedZipBlob(rawCode, rootItems, {
+      folderId: opts.folderId,
+      ids: opts.ids,
+      zipName: opts.zipName.replace(/\.zip$/i, ''),
+      onProgress: ({ loaded, total, pct, message }) => {
+        updateDownloadTask(taskId, {
+          progress: pct,
+          message: message || formatDownloadByteProgress(loaded, total, 'Pakowanie i pobieranie ZIP'),
+        });
+      },
+    });
+    saveBlobOnDevice(blob, safeZipName);
+    completeDownloadTask(taskId, 'Spakowano i pobrano ZIP');
+    return blob;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Błąd tworzenia archiwum ZIP.';
+    failDownloadTask(taskId, msg);
+    throw err;
+  }
 }

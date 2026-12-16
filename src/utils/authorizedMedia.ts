@@ -7,6 +7,14 @@ import {
   prewarmHeicDecoder,
 } from './heicDecoder';
 import { saveBlobOnDevice } from './mobileDownload';
+import {
+  completeDownloadTask,
+  failDownloadTask,
+  formatDownloadByteProgress,
+  readResponseBlobWithStreamProgress,
+  startDownloadTask,
+  updateDownloadTask,
+} from './downloadTracker';
 
 const MAX_MEDIA_CACHE = 2500;
 const MAX_CONCURRENT_THUMB_FETCHES = 6;
@@ -345,12 +353,33 @@ export function useAuthorizedMediaUrl(
 }
 
 export async function downloadAuthorizedFile(url: string, filename: string): Promise<void> {
-  const res = await authorizedFetch(url);
-  if (!res.ok) {
-    throw new Error(`Nie udało się pobrać pliku (${res.status}).`);
+  const taskId = startDownloadTask({
+    fileName: filename || 'plik',
+    targetLabel: 'Pobieranie pliku',
+    message: 'Łączenie z Dyskiem...',
+    progress: -1,
+  });
+
+  try {
+    const res = await authorizedFetch(url);
+    if (!res.ok) {
+      throw new Error(`Nie udało się pobrać pliku (${res.status}).`);
+    }
+
+    const blob = await readResponseBlobWithStreamProgress(res, ({ loaded, total, pct }) => {
+      updateDownloadTask(taskId, {
+        progress: pct,
+        message: formatDownloadByteProgress(loaded, total, 'Pobieranie'),
+      });
+    });
+
+    saveBlobOnDevice(blob, filename);
+    completeDownloadTask(taskId, `Pobrano (${formatDownloadByteProgress(blob.size, blob.size, 'Gotowe').replace('Gotowe · ', '')})`);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Nie udało się pobrać pliku.';
+    failDownloadTask(taskId, message);
+    throw err;
   }
-  const blob = await res.blob();
-  saveBlobOnDevice(blob, filename);
 }
 
 export async function downloadItemsAsZip(params: {
@@ -364,6 +393,7 @@ export async function downloadItemsAsZip(params: {
   }>;
   zipName: string;
   tokensByAccountId?: Record<string, string>;
+  onProgress?: (info: { loaded: number; total: number; pct: number }) => void;
 }): Promise<void> {
   const safeZipName = params.zipName.toLowerCase().endsWith('.zip')
     ? params.zipName
@@ -388,7 +418,7 @@ export async function downloadItemsAsZip(params: {
     }
     throw new Error(errMessage);
   }
-  const blob = await res.blob();
+  const blob = await readResponseBlobWithStreamProgress(res, params.onProgress);
   saveBlobOnDevice(blob, safeZipName);
 }
 

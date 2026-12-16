@@ -18,6 +18,7 @@ import {
 } from './components/ActionModals';
 import { AppLogo } from './components/AppLogo';
 import { FaceIdLockScreen } from './components/FaceIdLockScreen';
+import { FileShareView } from './components/FileShareView';
 import { GlobalSearchPanel } from './components/GlobalSearchPanel';
 import { LoginScreen } from './components/LoginScreen';
 import { ReadyDownloadBanner } from './components/MultiFileDownloadModal';
@@ -103,6 +104,11 @@ import {
   upsertSplitFolderGroupInRtdb,
 } from './firebase';
 import { downloadItemsAsZip } from './utils/authorizedMedia';
+import {
+  dismissDownloadTask,
+  formatDownloadByteProgress,
+  useDownloadProgressItems,
+} from './utils/downloadTracker';
 import { uploadFileDirectlyToGoogleDrive } from './utils/driveBrowserApi';
 import { saveBlobOnDevice } from './utils/mobileDownload';
 import {
@@ -131,6 +137,7 @@ import type {
   TransferProgressItem,
   ViewMode,
 } from './types/drive';
+import type { FileShareQueuedDriveItem } from './types/fileshare';
 import {
   extractFolderIdFromInput,
   FOLDER_MIME,
@@ -184,11 +191,65 @@ function isPublicSharedLocation(): boolean {
   );
 }
 
-export default function App() {
-  const [isPublicRoute, setIsPublicRoute] = useState<boolean>(isPublicSharedLocation);
+function isFileShareLocation(): boolean {
+  if (typeof window === 'undefined') return false;
+  const path = window.location.pathname;
+  const hash = window.location.hash || '';
+  return (
+    path === '/fileshare' ||
+    path.startsWith('/fileshare/') ||
+    hash === '#/fileshare' ||
+    hash.startsWith('#/fileshare/') ||
+    hash.startsWith('#/fileshare?')
+  );
+}
+
+function FileShareStandalonePage({ onBackToDrive }: { onBackToDrive: () => void }) {
+  const [authUid, setAuthUid] = useState<string | null>(() => getCachedAuthUser()?.uid || null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    const syncRoute = () => setIsPublicRoute(isPublicSharedLocation());
+    const unsubscribe = subscribeAuthState((user) => {
+      setAuthUid(user?.uid || null);
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    if (!toastMsg) return;
+    const t = window.setTimeout(() => setToastMsg(null), 3200);
+    return () => window.clearTimeout(t);
+  }, [toastMsg]);
+
+  return (
+    <>
+      <FileShareView
+        authUid={authUid}
+        standalone
+        isAuthenticated={Boolean(authUid)}
+        onBackToDrive={onBackToDrive}
+        onToast={(msg) => setToastMsg(msg)}
+      />
+      {toastMsg && (
+        <div className="pointer-events-none fixed bottom-20 left-1/2 z-50 max-w-[92vw] -translate-x-1/2 rounded-full bg-[#1F1F1F] px-4 py-2 text-xs font-medium text-white shadow-lg">
+          {toastMsg}
+        </div>
+      )}
+      <ReadyDownloadBanner />
+      <OfflineIndicator />
+    </>
+  );
+}
+
+export default function App() {
+  const [isPublicRoute, setIsPublicRoute] = useState<boolean>(isPublicSharedLocation);
+  const [isFileShareRoute, setIsFileShareRoute] = useState<boolean>(isFileShareLocation);
+
+  useEffect(() => {
+    const syncRoute = () => {
+      setIsPublicRoute(isPublicSharedLocation());
+      setIsFileShareRoute(isFileShareLocation());
+    };
     window.addEventListener('popstate', syncRoute);
     window.addEventListener('hashchange', syncRoute);
     return () => {
@@ -203,6 +264,16 @@ export default function App() {
         <PublicSharedView />
         <OfflineIndicator />
       </>
+    );
+  }
+  if (isFileShareRoute) {
+    return (
+      <FileShareStandalonePage
+        onBackToDrive={() => {
+          window.history.pushState({}, '', '/');
+          setIsFileShareRoute(false);
+        }}
+      />
     );
   }
   return <AuthenticatedApp />;
@@ -328,6 +399,9 @@ function AuthenticatedApp() {
   const [unifiedNav, setUnifiedNav] = useState<UnifiedNavTab>('home');
   const [unifiedAccountFilter, setUnifiedAccountFilter] = useState<string>('all');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [queuedFileShareItems, setQueuedFileShareItems] = useState<FileShareQueuedDriveItem[]>(
+    []
+  );
 
   const [pendingUpload, setPendingUpload] = useState<{
     batch: ExtractedUploadBatch;
@@ -429,7 +503,9 @@ function AuthenticatedApp() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const downloadItems = useDownloadProgressItems();
   const dismissTransfer = useCallback((id: string) => {
+    dismissDownloadTask(id);
     setTransfers((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
@@ -5799,6 +5875,10 @@ function AuthenticatedApp() {
         authLoading={authLoading || (Boolean(authUser) && !sessionReady)}
         cachedUser={cachedUserHint}
         onAuthSuccess={handleDirectAuthSuccess}
+        onOpenFileShare={() => {
+          window.history.pushState({}, '', '/fileshare');
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        }}
       />
     );
   }
@@ -6931,6 +7011,21 @@ function AuthenticatedApp() {
         const zipBlob = await fetchPublicSharedZipBlob(zipCollection.code, rootNodes, {
           ids: rootNodes.map((n) => n.id),
           zipName: cleanZipName,
+          onProgress: ({ loaded, total, pct, message }) => {
+            setTransfers((prev) =>
+              prev.map((t) =>
+                t.id === transferId
+                  ? {
+                      ...t,
+                      progress: pct,
+                      message:
+                        message ||
+                        formatDownloadByteProgress(loaded, total, 'Pakowanie i pobieranie ZIP'),
+                    }
+                  : t
+              )
+            );
+          },
         });
         saveBlobOnDevice(zipBlob, `${cleanZipName}.zip`);
 
@@ -6994,6 +7089,19 @@ function AuthenticatedApp() {
         items: expandedZipItems,
         zipName: cleanZipName,
         tokensByAccountId,
+        onProgress: ({ loaded, total, pct }) => {
+          setTransfers((prev) =>
+            prev.map((t) =>
+              t.id === transferId
+                ? {
+                    ...t,
+                    progress: pct,
+                    message: formatDownloadByteProgress(loaded, total, 'Pakowanie i pobieranie ZIP'),
+                  }
+                : t
+            )
+          );
+        },
       });
 
       setTransfers((prev) => prev.filter((t) => t.id !== transferId));
@@ -7194,6 +7302,39 @@ function AuthenticatedApp() {
         <UnifiedDriveView
           serviceConfigured={Boolean(status?.configured)}
           userEmail={authUser.email}
+          authUid={authUser.uid}
+          queuedFileShareItems={queuedFileShareItems}
+          onClearQueuedFileShareItems={() => setQueuedFileShareItems([])}
+          onSendViaFileShare={(items) => {
+            const validFiles = items.filter((f) => !isFolder(f.mimeType, f.shortcutDetails));
+            if (validFiles.length === 0) {
+              addToast({
+                type: 'info',
+                title: 'Wybierz pliki do wysłania',
+                description: 'Przez FileShare można wysyłać pliki (bez folderów).',
+              });
+              return;
+            }
+            setQueuedFileShareItems(
+              validFiles.map((f) => ({
+                id: f.id,
+                name: f.name,
+                mimeType: f.mimeType,
+                size: f.size,
+                sourceAccountId: f.sourceAccountId,
+                sharedCollectionCode: f.sharedCollectionCode,
+                storageOrigin: f.storageOrigin,
+              }))
+            );
+            setUnifiedNav('fileshare');
+            setUnifiedBreadcrumbs([]);
+            setActiveCollectionId(null);
+            addToast({
+              type: 'success',
+              title: 'Gotowe do wysłania przez FileShare',
+              description: `Kliknij wybrane urządzenie, aby wysłać (${validFiles.length}).`,
+            });
+          }}
           needsDriveOAuth={
             unifiedNeedsOAuth ||
             ((Boolean(status?.oauthRequired) ||
@@ -7938,8 +8079,9 @@ function AuthenticatedApp() {
                     folderPrepareState.message || 'Wczytywanie zawartości folderu...',
                 },
                 ...transfers,
+                ...downloadItems,
               ]
-            : transfers
+            : [...transfers, ...downloadItems]
         }
         toasts={toasts}
         onDismissToast={dismissToast}

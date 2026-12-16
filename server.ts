@@ -12,6 +12,7 @@ import path from 'path';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
 import { Zip, ZipPassThrough } from 'fflate';
+import { attachFileShareWsServer } from './server/fileshareWs.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -5233,6 +5234,9 @@ async function startServer() {
   });
 
   const httpServer = http.createServer(app);
+  attachFileShareWsServer(httpServer, {
+    verifyIdToken: verifyFirebaseIdToken,
+  });
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(__dirname, 'dist');

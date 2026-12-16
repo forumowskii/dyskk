@@ -41,7 +41,10 @@ import {
 import { fetchRawFileBlobForItem } from '../utils/contentPreview';
 import { convertHeicBlobToJpeg, isRawHeicBlob, prewarmHeicDecoder } from '../utils/heicDecoder';
 import { saveBlobOnDevice } from '../utils/mobileDownload';
-import { fetchPublicSharedFileBlob, loadPublicMediaBlob } from '../utils/publicShareMedia';
+import {
+  downloadPublicSharedFile,
+  loadPublicMediaBlob,
+} from '../utils/publicShareMedia';
 import { GoogleDriveAudioPlayer } from './GoogleDriveAudioPlayer';
 import {
   ArchiveExplorerView,
@@ -436,11 +439,8 @@ export function PreviewModal({
     void (async () => {
       try {
         if (file.sharedCollectionCode && extCodeNorm) {
-          const blob = await fetchPublicSharedFileBlob(extCodeNorm, file);
-          if (blob) {
-            saveBlobOnDevice(blob, file.name);
-            return;
-          }
+          const ok = await downloadPublicSharedFile(extCodeNorm, file);
+          if (ok) return;
           throw new Error('Nie udało się pobrać pliku.');
         }
         await downloadAuthorizedFile(downloadUrl, file.name);

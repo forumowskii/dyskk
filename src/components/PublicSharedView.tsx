@@ -22,10 +22,15 @@ import {
   normalizeShareCode,
 } from '../firebase';
 import {
+  downloadPublicSharedFile,
+  downloadPublicSharedZip,
   fetchPublicSharedFileBlob,
-  fetchPublicSharedZipBlob,
   loadPublicMediaBlob,
 } from '../utils/publicShareMedia';
+import {
+  dismissDownloadTask,
+  useDownloadProgressItems,
+} from '../utils/downloadTracker';
 import type { PublicSharedCollection, SharedCollectionItem } from '../types/drive';
 import {
   formatBytes,
@@ -58,6 +63,7 @@ import {
   ReadyDownloadBanner,
   type NonZipDownloadTarget,
 } from './MultiFileDownloadModal';
+import { TransferToastBar } from './TransferToastBar';
 import {
   ArchiveExplorerView,
   CoverSnapshotCard,
@@ -1011,6 +1017,7 @@ export function PublicSharedView() {
     title: string;
     items: NonZipDownloadTarget[];
   } | null>(null);
+  const downloadTransfers = useDownloadProgressItems();
 
   const autoAttemptedRef = useRef(false);
 
@@ -1141,12 +1148,12 @@ export function PublicSharedView() {
           }
           rootItems = picked;
         }
-        const blob = await fetchPublicSharedZipBlob(normCode, rootItems, {
+        await downloadPublicSharedZip(normCode, rootItems, {
           folderId: opts?.folderId,
           ids: opts?.ids,
           zipName: zipBaseName,
+          itemCount: rootItems.length,
         });
-        saveBlobOnDevice(blob, zipFileName);
       } catch (err) {
         setZipError(err instanceof Error ? err.message : 'Błąd pobierania archiwum ZIP.');
       } finally {
@@ -1163,12 +1170,10 @@ export function PublicSharedView() {
 
     void (async () => {
       try {
-        const blob = await fetchPublicSharedFileBlob(normCode, item);
-        if (!blob) {
+        const ok = await downloadPublicSharedFile(normCode, item);
+        if (!ok) {
           setZipError(`Nie udało się pobrać pliku „${item.name}”.`);
-          return;
         }
-        saveBlobOnDevice(blob, item.name);
       } catch (err) {
         setZipError(
           err instanceof Error ? err.message : `Nie udało się pobrać pliku „${item.name}”.`
@@ -1646,6 +1651,12 @@ export function PublicSharedView() {
         />
       )}
 
+      <TransferToastBar
+        transfers={downloadTransfers}
+        toasts={[]}
+        onDismissToast={() => {}}
+        onDismissTransfer={dismissDownloadTask}
+      />
       <ReadyDownloadBanner />
     </div>
   );

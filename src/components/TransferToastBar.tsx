@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Download,
   ExternalLink,
   Info,
   Loader2,
@@ -50,7 +51,9 @@ export function TransferToastBar({
                 : transfers[0].mode === 'move'
                 ? `Przenoszenie: ${transfers[0].fileName}`
                 : transfers[0].mode === 'download'
-                ? `Pobieranie: ${transfers[0].fileName}`
+                ? transfers[0].message?.toLowerCase().includes('pakowanie')
+                  ? `Pakowanie: ${transfers[0].fileName}`
+                  : `Pobieranie: ${transfers[0].fileName}`
                 : `Kopiowanie: ${transfers[0].fileName}`}
             </span>
             <button
@@ -78,7 +81,7 @@ export function TransferToastBar({
                     : item.mode === 'move'
                     ? `Przenoszenie → ${item.targetLabel}`
                     : item.mode === 'download'
-                    ? `Archiwum ZIP · ${item.targetLabel}`
+                    ? item.targetLabel
                     : `Kopiowanie → ${item.targetLabel}`;
 
                 return (
@@ -91,6 +94,8 @@ export function TransferToastBar({
                           <AlertCircle className="h-4 w-4 shrink-0 text-[#D93025]" />
                         ) : item.mode === 'upload' ? (
                           <UploadCloud className="h-4 w-4 shrink-0 text-[#188038]" />
+                        ) : item.mode === 'download' ? (
+                          <Download className="h-4 w-4 shrink-0 text-[#188038]" />
                         ) : (
                           <ArrowRightLeft className="h-4 w-4 shrink-0 text-[#188038]" />
                         )}

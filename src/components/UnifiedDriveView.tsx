@@ -31,6 +31,7 @@ import {
   MoreVertical,
   Pencil,
   Plus,
+  Radio,
   RefreshCw,
   Search,
   Share2,
@@ -87,6 +88,7 @@ import {
 import { prewarmHeicDecoder } from '../utils/heicDecoder';
 import {
   dataUrlToBlob,
+  downloadPublicSharedFile,
   fetchPublicSharedFileBlob,
   getCachedPublicMediaEntry,
   loadPublicMediaBlob,
@@ -98,7 +100,9 @@ import {
 } from './MultiFileDownloadModal';
 import { PWAInstallButton } from './PWAInstallButton';
 import { CoverSnapshotCard } from './RichFileContentViews';
+import { FileShareView } from './FileShareView';
 import { buildPublicSharedUrl } from './SharedCollectionModal';
+import type { FileShareQueuedDriveItem } from '../types/fileshare';
 import {
   fetchCoverSnapshotForItem,
   getCachedCoverSnapshot,
@@ -121,11 +125,16 @@ export type UnifiedNavTab =
   | 'shared'
   | 'recent'
   | 'saved'
+  | 'fileshare'
   | 'storage';
 
 interface UnifiedDriveViewProps {
   serviceConfigured: boolean;
   userEmail?: string;
+  authUid?: string | null;
+  queuedFileShareItems?: FileShareQueuedDriveItem[];
+  onClearQueuedFileShareItems?: () => void;
+  onSendViaFileShare?: (items: DriveFile[]) => void;
   needsDriveOAuth?: boolean;
   accountErrors?: Record<string, { needsOAuth?: boolean; error?: string }>;
   onConnectDriveOAuth?: (targetAccountId?: string) => void;
@@ -280,6 +289,7 @@ function ItemContextMenu({
   onDownloadAsZip,
   onDownloadWithoutZip,
   onAddToSharedCollection,
+  onSendViaFileShare,
   onRemoveFromCollection,
   onDeleteItem,
 }: {
@@ -308,6 +318,7 @@ function ItemContextMenu({
   onDownloadAsZip?: () => void;
   onDownloadWithoutZip?: () => void;
   onAddToSharedCollection?: () => void;
+  onSendViaFileShare?: () => void;
   onRemoveFromCollection?: () => void;
   onDeleteItem: () => void;
 }) {
@@ -463,11 +474,7 @@ function ItemContextMenu({
           onClick={() => {
             onClose();
             if (item.sharedCollectionCode) {
-              void fetchPublicSharedFileBlob(item.sharedCollectionCode, item).then((blob) => {
-                if (blob) {
-                  saveBlobOnDevice(blob, item.name);
-                }
-              });
+              void downloadPublicSharedFile(item.sharedCollectionCode, item);
               return;
             }
             void downloadAuthorizedFile(
@@ -548,6 +555,20 @@ function ItemContextMenu({
         >
           <FolderHeart className="h-4 w-4 shrink-0 text-[#0B57D0]" />
           <span>Dodaj do folderu z kodem</span>
+        </button>
+      )}
+
+      {!folder && onSendViaFileShare && (
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            onSendViaFileShare();
+          }}
+          className="flex w-full items-center gap-3 px-3.5 py-2 text-left hover:bg-[#F0F4F9]"
+        >
+          <Radio className="h-4 w-4 shrink-0 text-[#0B57D0]" />
+          <span>Wyślij przez FileShare</span>
         </button>
       )}
 
@@ -1284,6 +1305,10 @@ function StorageLimitsModal({
 export function UnifiedDriveView({
   serviceConfigured,
   userEmail,
+  authUid,
+  queuedFileShareItems = [],
+  onClearQueuedFileShareItems,
+  onSendViaFileShare,
   needsDriveOAuth = false,
   accountErrors = {},
   onConnectDriveOAuth,
@@ -1871,6 +1896,7 @@ export function UnifiedDriveView({
       !isStarredRoot &&
       !isInsideCollection &&
       activeNav !== 'storage' &&
+      activeNav !== 'fileshare' &&
       !(isDriveRoot && validAccounts.length > 0 && !searchQuery.trim() && selectedAccountFilter === 'all') &&
       (needsDriveOAuth ||
         Boolean(targetAccountError?.needsOAuth) ||
@@ -1902,7 +1928,7 @@ export function UnifiedDriveView({
 
   // Dock selection action pill bar just below top header whenever user scrolls down past Row 2
   useEffect(() => {
-    if (selectedItems.length === 0 || activeNav === 'storage') {
+    if (selectedItems.length === 0 || activeNav === 'storage' || activeNav === 'fileshare') {
       setStickySelectionDock((prev) => (prev.docked ? { ...prev, docked: false } : prev));
       return;
     }
@@ -2085,10 +2111,8 @@ export function UnifiedDriveView({
 
   const triggerSingleItemDownload = (item: DriveFile) => {
     if (item.sharedCollectionCode) {
-      void fetchPublicSharedFileBlob(item.sharedCollectionCode, item).then((blob) => {
-        if (blob) {
-          saveBlobOnDevice(blob, item.name);
-        } else {
+      void downloadPublicSharedFile(item.sharedCollectionCode, item).then((ok) => {
+        if (!ok) {
           onCopyText?.('', `Nie udało się pobrać pliku „${item.name}”.`);
         }
       });
@@ -2630,6 +2654,18 @@ export function UnifiedDriveView({
               </span>
             )}
           </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onChangeNav('fileshare');
+              onCloseMobileSidebar();
+            }}
+            className={navItemClass(activeNav === 'fileshare')}
+          >
+            <Radio className="h-[18px] w-[18px] shrink-0 text-[#0B57D0]" />
+            <span className="flex-1 truncate text-left">FileShare (po sieci)</span>
+          </button>
         </nav>
 
         {/* Drive Account Drop Targets & Quick Switcher */}
@@ -2755,6 +2791,8 @@ export function UnifiedDriveView({
       ? 'Oznaczone gwiazdką'
       : activeNav === 'shared'
       ? 'Udostępnione'
+      : activeNav === 'fileshare'
+      ? 'FileShare'
       : activeNav === 'storage'
       ? 'Miejsce na dane'
       : activeNav === 'home'
@@ -3311,58 +3349,60 @@ export function UnifiedDriveView({
                 })}
             </nav>
 
-            <div className="flex items-center gap-2 shrink-0">
-              {/* Google Drive View Toggle Pill [ ≡ | ✓ ⊞ ] */}
-              <div
-                className="flex h-8 items-center overflow-hidden rounded-full border border-[#747775]"
-                role="group"
-                aria-label="Widok"
-              >
+            {activeNav !== 'fileshare' && (
+              <div className="flex items-center gap-2 shrink-0">
+                {/* Google Drive View Toggle Pill [ ≡ | ✓ ⊞ ] */}
+                <div
+                  className="flex h-8 items-center overflow-hidden rounded-full border border-[#747775]"
+                  role="group"
+                  aria-label="Widok"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSetViewMode('list')}
+                    title="Widok listy"
+                    className={`flex h-full items-center gap-1.5 px-3.5 text-xs font-medium transition-colors ${
+                      viewMode === 'list'
+                        ? 'bg-[#C2E7FF] text-[#001D35]'
+                        : 'bg-white text-[#444746] hover:bg-[#F0F4F9]'
+                    }`}
+                  >
+                    {viewMode === 'list' && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
+                    <Menu className="h-4 w-4" />
+                  </button>
+                  <div className="h-full w-px bg-[#747775]" />
+                  <button
+                    type="button"
+                    onClick={() => onSetViewMode('grid')}
+                    title="Widok siatki"
+                    className={`flex h-full items-center gap-1.5 px-3.5 text-xs font-medium transition-colors ${
+                      viewMode === 'grid'
+                        ? 'bg-[#C2E7FF] text-[#001D35]'
+                        : 'bg-white text-[#444746] hover:bg-[#F0F4F9]'
+                    }`}
+                  >
+                    {viewMode === 'grid' && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
+                    <LayoutGrid className="h-4 w-4" />
+                  </button>
+                </div>
+
                 <button
                   type="button"
-                  onClick={() => onSetViewMode('list')}
-                  title="Widok listy"
-                  className={`flex h-full items-center gap-1.5 px-3.5 text-xs font-medium transition-colors ${
-                    viewMode === 'list'
-                      ? 'bg-[#C2E7FF] text-[#001D35]'
-                      : 'bg-white text-[#444746] hover:bg-[#F0F4F9]'
-                  }`}
+                  onClick={() =>
+                    validAccounts.length > 0 ? setLimitsModalOpen(true) : onOpenSetupModal()
+                  }
+                  title="Szczegóły miejsca na dyskach"
+                  aria-label="Szczegóły"
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-[#444746] hover:bg-[#F0F4F9]"
                 >
-                  {viewMode === 'list' && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
-                  <Menu className="h-4 w-4" />
-                </button>
-                <div className="h-full w-px bg-[#747775]" />
-                <button
-                  type="button"
-                  onClick={() => onSetViewMode('grid')}
-                  title="Widok siatki"
-                  className={`flex h-full items-center gap-1.5 px-3.5 text-xs font-medium transition-colors ${
-                    viewMode === 'grid'
-                      ? 'bg-[#C2E7FF] text-[#001D35]'
-                      : 'bg-white text-[#444746] hover:bg-[#F0F4F9]'
-                  }`}
-                >
-                  {viewMode === 'grid' && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
-                  <LayoutGrid className="h-4 w-4" />
+                  <Info className="h-[18px] w-[18px]" />
                 </button>
               </div>
-
-              <button
-                type="button"
-                onClick={() =>
-                  validAccounts.length > 0 ? setLimitsModalOpen(true) : onOpenSetupModal()
-                }
-                title="Szczegóły miejsca na dyskach"
-                aria-label="Szczegóły"
-                className="flex h-8 w-8 items-center justify-center rounded-full text-[#444746] hover:bg-[#F0F4F9]"
-              >
-                <Info className="h-[18px] w-[18px]" />
-              </button>
-            </div>
+            )}
           </div>
 
           {/* Row 2: Selection Action Pill Bar (when selected) OR Filter Pills */}
-          {activeNav !== 'storage' && (
+          {activeNav !== 'storage' && activeNav !== 'fileshare' && (
             selectedItems.length > 0 ? (
               <div ref={selectionSentinelRef} className="mt-3 min-h-[40px]">
                 <div
@@ -3522,6 +3562,20 @@ export function UnifiedDriveView({
                     <FolderHeart className="h-[17px] w-[17px]" />
                   </button>
                 )}
+
+                {/* Wyślij przez FileShare */}
+                {onSendViaFileShare &&
+                  selectedItems.some((f) => !isFolder(f.mimeType, f.shortcutDetails)) && (
+                    <button
+                      type="button"
+                      onClick={() => onSendViaFileShare(selectedItems)}
+                      title="Wyślij przez FileShare po sieci"
+                      aria-label="Wyślij przez FileShare"
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#0B57D0] transition-colors hover:bg-[#D3E3FD]"
+                    >
+                      <Radio className="h-[17px] w-[17px]" />
+                    </button>
+                  )}
 
                 {/* Przenieś na inne konto */}
                 <div className="relative shrink-0">
@@ -4023,6 +4077,7 @@ export function UnifiedDriveView({
 
           {/* Row 3: Sort indicator "Nazwa ↑" */}
           {activeNav !== 'storage' &&
+            activeNav !== 'fileshare' &&
             viewMode === 'grid' &&
             filteredFiles.length > 0 && (
               <div className="mt-3 flex items-center gap-2">
@@ -4373,6 +4428,14 @@ export function UnifiedDriveView({
                 )}
               </div>
             </div>
+          ) : activeNav === 'fileshare' ? (
+            <FileShareView
+              authUid={authUid}
+              isAuthenticated={Boolean(userEmail)}
+              queuedDriveItems={queuedFileShareItems}
+              onClearQueuedDriveItems={onClearQueuedFileShareItems}
+              onToast={(msg) => onCopyText?.('', msg)}
+            />
           ) : activeNav === 'storage' ? (
             <div className="max-w-3xl space-y-4 py-2">
               <div className="flex items-center justify-between">
@@ -5273,7 +5336,7 @@ export function UnifiedDriveView({
       </section>
 
       {/* Mobile Floating Action Button (+ Nowy) anchored above iPhone home indicator */}
-      {activeNav !== 'storage' && (
+      {activeNav !== 'storage' && activeNav !== 'fileshare' && (
         <div
           className="fixed right-4 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-30 md:hidden"
           onClick={(e) => e.stopPropagation()}
@@ -5397,6 +5460,11 @@ export function UnifiedDriveView({
           onAddToSharedCollection={
             onAddItemsToSharedCollection
               ? () => onAddItemsToSharedCollection([openCardMenu.item])
+              : undefined
+          }
+          onSendViaFileShare={
+            onSendViaFileShare && !menuIsFolder
+              ? () => onSendViaFileShare([openCardMenu.item])
               : undefined
           }
           onRemoveFromCollection={

@@ -9,6 +9,7 @@ import {
   Loader2,
   Lock,
   Mail,
+  Radio,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type { AuthUserSummary } from '../firebase';
@@ -26,9 +27,15 @@ interface LoginScreenProps {
   authLoading: boolean;
   cachedUser: AuthUserSummary | null;
   onAuthSuccess?: (user: User) => void;
+  onOpenFileShare?: () => void;
 }
 
-export function LoginScreen({ authLoading, cachedUser, onAuthSuccess }: LoginScreenProps) {
+export function LoginScreen({
+  authLoading,
+  cachedUser,
+  onAuthSuccess,
+  onOpenFileShare,
+}: LoginScreenProps) {
   const [authTab, setAuthTab] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState(() => cachedUser?.email || '');
   const [password, setPassword] = useState('');
@@ -397,6 +404,23 @@ export function LoginScreen({ authLoading, cachedUser, onAuthSuccess }: LoginScr
             )}
           </div>
         )}
+
+        <div className="mt-5 border-t border-[#E1E3E1] pt-4 text-center">
+          <button
+            type="button"
+            onClick={() => {
+              if (onOpenFileShare) {
+                onOpenFileShare();
+              } else if (typeof window !== 'undefined') {
+                window.location.href = '/fileshare';
+              }
+            }}
+            className="inline-flex items-center justify-center gap-2 rounded-full border border-[#C2E7FF] bg-[#EDF2FA] px-4 py-2 text-xs font-medium text-[#0B57D0] transition-colors hover:bg-[#D3E3FD]"
+          >
+            <Radio className="h-3.5 w-3.5" />
+            Otwórz FileShare (wysyłanie po sieci)
+          </button>
+        </div>
       </div>
     </div>
   );
